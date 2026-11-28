@@ -293,14 +293,21 @@ export interface GatewayApiKey {
   expiresAt?: string
   tokenQuota: number
   dailyTokenQuota: number
+  /** 光子积分限额；与 tokenQuota / dailyTokenQuota 互斥，0 表示不限。 */
+  photonQuota: number
   status: "active" | "disabled" | "expired" | "quota_exhausted" | string
   requestCount: number
   totalTokens: number
   todayRequests: number
   todayTokens: number
   lastUsedAt?: string
+  /** 服务端判定的生效限额单位：光子 / Token / 空（不限）。 */
+  quotaUnit: "TOKEN" | "PHOTON" | ""
+  /** 该 Key 已落账的光子积分消耗（含服务端定价估算）。 */
+  photonUsed: number
   remainingQuota?: number
   remainingDailyQuota?: number
+  remainingPhotonQuota?: number
 }
 
 export interface GatewayConfigView {
@@ -434,6 +441,8 @@ export interface UsageSummary {
   cachedTokens: number
   totalTokens: number
   weightedTokens?: number
+  photonPriced: number
+  photonSettled: number
   avgFirstTokenMs?: number
   avgDurationMs: number
   activeKeys: number
@@ -453,6 +462,8 @@ export interface TimeSeriesBucket {
   cachedTokens: number
   totalTokens: number
   weightedTokens?: number
+  photonPriced: number
+  photonSettled: number
 }
 
 export interface DimensionUsage {
@@ -467,6 +478,8 @@ export interface DimensionUsage {
   cachedTokens: number
   totalTokens: number
   weightedTokens?: number
+  photonPriced: number
+  photonSettled: number
   avgDurationMs: number
   sharePercent: number
 }
@@ -547,6 +560,15 @@ export interface GatewayUsageLogItem {
   reasoningTokens: number
   cachedTokens: number
   totalTokens: number
+  /** SciX 上游 runId，用于与服务端结算记录对齐。 */
+  runId?: string
+  /**
+   * 光子积分消耗。settled 为服务端已结算整数；priced 为服务端定价估算（可能为小数）；
+   * pending 尚未结算；unknown 表示超时未取得，禁止按 0 处理；shared 表示成本由同轮另一请求承载。
+   */
+  photonCost?: number
+  photonState?: "pending" | "priced" | "settled" | "unknown" | "shared"
+  photonCurrency?: "PHOTON"
   error?: string
 }
 

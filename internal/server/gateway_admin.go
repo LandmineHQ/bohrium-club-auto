@@ -487,7 +487,7 @@ func (s *Server) handleGatewayPlayground(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if body.MaxTokens <= 0 {
-		body.MaxTokens = 1024
+		body.MaxTokens = 4096
 	}
 
 	var (

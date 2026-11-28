@@ -16,6 +16,7 @@ import {
 } from "lucide-react"
 import { apiRequest } from "@/lib/api"
 import {
+  cn,
   copyClipboard,
   formatNum,
   formatTime,
@@ -51,6 +52,9 @@ interface KeyManagementTabProps {
   onRefresh: () => Promise<void>
 }
 
+/** 限额类型与服务端的 quotaUnit 一一对应：Token 限额与光子积分限额互斥。 */
+type QuotaType = "none" | "token" | "photon"
+
 interface KeyFormState {
   name: string
   enabled: boolean
@@ -60,8 +64,10 @@ interface KeyFormState {
   rateLimit: string
   concurrencyLimit: string
   expiresAt: string
+  quotaType: QuotaType
   tokenQuota: string
   dailyTokenQuota: string
+  photonQuota: string
 }
 
 const EMPTY_FORM: KeyFormState = {
@@ -73,9 +79,17 @@ const EMPTY_FORM: KeyFormState = {
   rateLimit: "0",
   concurrencyLimit: "0",
   expiresAt: "",
+  quotaType: "none",
   tokenQuota: "0",
   dailyTokenQuota: "0",
+  photonQuota: "0",
 }
+
+const QUOTA_TYPE_OPTIONS: Array<{ value: QuotaType; label: string; hint: string }> = [
+  { value: "none", label: "不限", hint: "不限制 Token 与光子积分用量。" },
+  { value: "token", label: "Token", hint: "按输入 + 输出 Token 计数，可另设每日额度。" },
+  { value: "photon", label: "光子积分", hint: "按服务端结算的光子积分计数，与 Token 限额互斥。" },
+]
 
 const selectClass =
   "h-9 w-full rounded-md border border-input bg-card px-3 text-xs text-foreground outline-none transition-colors focus:ring-2 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
@@ -86,6 +100,13 @@ function toLocalDateTimeInput(iso?: string): string {
   if (Number.isNaN(date.getTime())) return ""
   const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
   return local.toISOString().slice(0, 16)
+}
+
+function quotaTypeFromKey(key?: GatewayApiKey): QuotaType {
+  if (!key) return "none"
+  if ((key.photonQuota || 0) > 0) return "photon"
+  if ((key.tokenQuota || 0) > 0 || (key.dailyTokenQuota || 0) > 0) return "token"
+  return "none"
 }
 
 function formFromKey(key?: GatewayApiKey): KeyFormState {
@@ -99,8 +120,10 @@ function formFromKey(key?: GatewayApiKey): KeyFormState {
     rateLimit: String(key.rateLimit || 0),
     concurrencyLimit: String(key.concurrencyLimit || 0),
     expiresAt: toLocalDateTimeInput(key.expiresAt),
+    quotaType: quotaTypeFromKey(key),
     tokenQuota: String(key.tokenQuota || 0),
     dailyTokenQuota: String(key.dailyTokenQuota || 0),
+    photonQuota: String(key.photonQuota || 0),
   }
 }
 
@@ -152,6 +175,8 @@ export function KeyManagementTab({ data, onRefresh }: KeyManagementTabProps) {
       active: keys.filter((key) => (key.status || (key.enabled ? "active" : "disabled")) === "active").length,
       requests: keys.reduce((sum, key) => sum + (key.requestCount || 0), 0),
       tokens: keys.reduce((sum, key) => sum + (key.totalTokens || 0), 0),
+      photons: keys.reduce((sum, key) => sum + (key.photonUsed || 0), 0),
+      photonKeys: keys.filter((key) => key.quotaUnit === "PHOTON").length,
     }),
     [keys]
   )
@@ -182,6 +207,15 @@ export function KeyManagementTab({ data, onRefresh }: KeyManagementTabProps) {
 
   function patchForm<K extends keyof KeyFormState>(field: K, value: KeyFormState[K]) {
     setForm((current) => ({ ...current, [field]: value }))
+  }
+
+  // 切换限额类型时必须就地清零另一种货币的额度，否则服务端会以 400 拒绝互斥提交。
+  function selectQuotaType(next: QuotaType) {
+    setForm((current) => {
+      if (next === "token") return { ...current, quotaType: next, photonQuota: "0" }
+      if (next === "photon") return { ...current, quotaType: next, tokenQuota: "0", dailyTokenQuota: "0" }
+      return { ...current, quotaType: next, tokenQuota: "0", dailyTokenQuota: "0", photonQuota: "0" }
+    })
   }
 
   function openEditor(key?: GatewayApiKey) {
@@ -245,6 +279,10 @@ export function KeyManagementTab({ data, onRefresh }: KeyManagementTabProps) {
         if (Number.isNaN(date.getTime())) throw new Error("请选择有效的过期时间")
         expiresAt = date.toISOString()
       }
+      // 三种限额模式互斥：只提交当前模式使用的额度，其余显式置 0。
+      const tokenQuota = form.quotaType === "token" ? parseNonNegative(form.tokenQuota, "总 Token 额度") : 0
+      const dailyTokenQuota = form.quotaType === "token" ? parseNonNegative(form.dailyTokenQuota, "每日 Token 额度") : 0
+      const photonQuota = form.quotaType === "photon" ? parseNonNegative(form.photonQuota, "光子积分限额") : 0
       const payload = {
         name,
         enabled: form.enabled,
@@ -254,8 +292,9 @@ export function KeyManagementTab({ data, onRefresh }: KeyManagementTabProps) {
         rateLimit: parseNonNegative(form.rateLimit, "每分钟请求数"),
         concurrencyLimit: parseNonNegative(form.concurrencyLimit, "并发上限"),
         expiresAt,
-        tokenQuota: parseNonNegative(form.tokenQuota, "总 Token 额度"),
-        dailyTokenQuota: parseNonNegative(form.dailyTokenQuota, "每日 Token 额度"),
+        tokenQuota,
+        dailyTokenQuota,
+        photonQuota,
       }
       setSaving(true)
       const response = await apiRequest<{ key: GatewayApiKey }>(
@@ -342,7 +381,7 @@ export function KeyManagementTab({ data, onRefresh }: KeyManagementTabProps) {
             <h1 className="text-base font-semibold tracking-tight">API Key 管理</h1>
           </div>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            为每个客户端独立配置模型范围、滑动 60 秒速率、在途并发、有效期与 Token 额度。
+            为每个客户端独立配置模型范围、滑动 60 秒速率、在途并发、有效期与限额单位（不限 / Token / 光子积分）。
           </p>
         </div>
         <div className="flex gap-2">
@@ -357,12 +396,17 @@ export function KeyManagementTab({ data, onRefresh }: KeyManagementTabProps) {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 xl:grid-cols-5">
         {[
           { label: "Key 总数", value: formatNum(keys.length), note: `${keys.filter((k) => k.enabled).length} 个已启用` },
           { label: "当前可用", value: formatNum(totals.active), note: "排除停用、过期与额度耗尽" },
           { label: "累计 API 请求", value: formatNum(totals.requests), note: "按 Key 独立汇总" },
           { label: "累计 Token", value: formatNum(totals.tokens), note: "输入 + 输出，永久计数" },
+          {
+            label: "累计光子",
+            value: formatNum(totals.photons),
+            note: totals.photonKeys > 0 ? `${formatNum(totals.photonKeys)} 个 Key 按光子限额` : "暂无光子限额 Key",
+          },
         ].map((item) => (
           <Card key={item.label} className="p-4">
             <div className="text-[11px] font-medium text-muted-foreground">{item.label}</div>
@@ -460,6 +504,13 @@ export function KeyManagementTab({ data, onRefresh }: KeyManagementTabProps) {
                 const status = keyStatus(key)
                 const totalPercent = key.tokenQuota > 0 ? Math.min(100, (key.totalTokens / key.tokenQuota) * 100) : 0
                 const dailyPercent = key.dailyTokenQuota > 0 ? Math.min(100, (key.todayTokens / key.dailyTokenQuota) * 100) : 0
+                const photonQuota = key.photonQuota || 0
+                const photonUsed = key.photonUsed || 0
+                const remainingPhoton =
+                  typeof key.remainingPhotonQuota === "number"
+                    ? key.remainingPhotonQuota
+                    : Math.max(0, photonQuota - photonUsed)
+                const photonPercent = photonQuota > 0 ? Math.min(100, Math.max(0, (photonUsed / photonQuota) * 100)) : 0
                 return (
                   <TableRow key={key.id} className={!key.enabled ? "opacity-65" : undefined}>
                     <TableCell className="min-w-64">
@@ -493,16 +544,40 @@ export function KeyManagementTab({ data, onRefresh }: KeyManagementTabProps) {
                       <div className="mt-1 text-[11px] text-muted-foreground">{key.concurrencyLimit > 0 ? `并发 ${formatNum(key.concurrencyLimit)}` : "并发不限"}</div>
                     </TableCell>
                     <TableCell className="min-w-48 tabular-nums">
-                      <div className="flex items-center justify-between gap-2 text-[11px]">
-                        <span className="text-muted-foreground">累计</span>
-                        <span>{formatNum(key.totalTokens)} / {key.tokenQuota > 0 ? formatNum(key.tokenQuota) : "不限"}</span>
-                      </div>
-                      {key.tokenQuota > 0 && <Progress className="mt-1.5" value={totalPercent} />}
-                      <div className="mt-2 flex items-center justify-between gap-2 text-[11px]">
-                        <span className="text-muted-foreground">今日</span>
-                        <span>{formatNum(key.todayTokens)} / {key.dailyTokenQuota > 0 ? formatNum(key.dailyTokenQuota) : "不限"}</span>
-                      </div>
-                      {key.dailyTokenQuota > 0 && <Progress className="mt-1.5" value={dailyPercent} />}
+                      {key.quotaUnit === "PHOTON" ? (
+                        <>
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="text-muted-foreground">已用积分</span>
+                            <span>{formatNum(photonUsed)} / 限额 {formatNum(photonQuota)}</span>
+                          </div>
+                          <Progress className="mt-1.5" value={photonPercent} />
+                          <div className="mt-2 flex items-center justify-between gap-2 text-[11px]">
+                            <span className="text-muted-foreground">剩余积分</span>
+                            <span>{formatNum(remainingPhoton)}</span>
+                          </div>
+                        </>
+                      ) : key.quotaUnit === "TOKEN" ? (
+                        <>
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="text-muted-foreground">累计</span>
+                            <span>{formatNum(key.totalTokens)} / {key.tokenQuota > 0 ? formatNum(key.tokenQuota) : "不限"}</span>
+                          </div>
+                          {key.tokenQuota > 0 && <Progress className="mt-1.5" value={totalPercent} />}
+                          <div className="mt-2 flex items-center justify-between gap-2 text-[11px]">
+                            <span className="text-muted-foreground">今日</span>
+                            <span>{formatNum(key.todayTokens)} / {key.dailyTokenQuota > 0 ? formatNum(key.dailyTokenQuota) : "不限"}</span>
+                          </div>
+                          {key.dailyTokenQuota > 0 && <Progress className="mt-1.5" value={dailyPercent} />}
+                        </>
+                      ) : (
+                        <>
+                          <Badge variant="muted">不限</Badge>
+                          <div className="mt-1 text-[10px] text-muted-foreground">未设置 Token / 光子限额</div>
+                        </>
+                      )}
+                      {key.quotaUnit !== "PHOTON" && (
+                        <div className="mt-2 text-[11px] text-muted-foreground">累计光子 {formatNum(photonUsed)}</div>
+                      )}
                     </TableCell>
                     <TableCell className="whitespace-nowrap">
                       {key.expiresAt ? (
@@ -641,17 +716,55 @@ export function KeyManagementTab({ data, onRefresh }: KeyManagementTabProps) {
                   <Input id="key-concurrency" type="number" min={0} step={1} value={form.concurrencyLimit} onChange={(event) => patchForm("concurrencyLimit", event.target.value)} />
                   <p className="text-[10px] text-muted-foreground">覆盖整个流式请求生命周期；0 = 不限。</p>
                 </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="key-total-quota">累计 Token 额度</Label>
-                  <Input id="key-total-quota" type="number" min={0} step={1} value={form.tokenQuota} onChange={(event) => patchForm("tokenQuota", event.target.value)} />
-                  <p className="text-[10px] text-muted-foreground">输入 + 输出 Token；不受日志保留清理影响。</p>
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="key-daily-quota">每日 Token 额度</Label>
-                  <Input id="key-daily-quota" type="number" min={0} step={1} value={form.dailyTokenQuota} onChange={(event) => patchForm("dailyTokenQuota", event.target.value)} />
-                  <p className="text-[10px] text-muted-foreground">按调度器时区的自然日重置；0 = 不限。</p>
-                </div>
               </div>
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Label>限额类型</Label>
+                  <span className="text-[10px] text-muted-foreground">Token 与光子积分互斥，同一 Key 只启用一种</span>
+                </div>
+                <div className="grid grid-cols-3 gap-1 rounded-md border p-1" role="group" aria-label="限额类型">
+                  {QUOTA_TYPE_OPTIONS.map((option) => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      aria-pressed={form.quotaType === option.value}
+                      onClick={() => selectQuotaType(option.value)}
+                      className={cn(
+                        "rounded px-2 py-1.5 text-[11px] font-medium transition-colors",
+                        form.quotaType === option.value
+                          ? "bg-foreground text-background"
+                          : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                      )}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[10px] leading-relaxed text-muted-foreground">
+                  {QUOTA_TYPE_OPTIONS.find((option) => option.value === form.quotaType)?.hint}
+                </p>
+              </div>
+              {form.quotaType === "token" && (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="key-total-quota">总 Token 额度</Label>
+                    <Input id="key-total-quota" type="number" min={0} step={1} value={form.tokenQuota} onChange={(event) => patchForm("tokenQuota", event.target.value)} />
+                    <p className="text-[10px] text-muted-foreground">输入 + 输出 Token；不受日志保留清理影响。</p>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="key-daily-quota">每日 Token 额度</Label>
+                    <Input id="key-daily-quota" type="number" min={0} step={1} value={form.dailyTokenQuota} onChange={(event) => patchForm("dailyTokenQuota", event.target.value)} />
+                    <p className="text-[10px] text-muted-foreground">按调度器时区的自然日重置；0 = 不限。</p>
+                  </div>
+                </div>
+              )}
+              {form.quotaType === "photon" && (
+                <div className="space-y-1.5">
+                  <Label htmlFor="key-photon-quota">光子积分限额</Label>
+                  <Input id="key-photon-quota" type="number" min={0} step={1} value={form.photonQuota} onChange={(event) => patchForm("photonQuota", event.target.value)} />
+                  <p className="text-[10px] text-muted-foreground">按服务端结算的光子积分累计；0 = 不限。启用光子积分限额会自动清零 Token 额度。</p>
+                </div>
+              )}
               <div className="space-y-1.5">
                 <Label htmlFor="key-expires">过期时间</Label>
                 <div className="flex flex-col gap-2 sm:flex-row">
@@ -663,7 +776,7 @@ export function KeyManagementTab({ data, onRefresh }: KeyManagementTabProps) {
                 </div>
               </div>
               <div className="rounded-md border bg-muted/30 px-3 py-2.5 text-[11px] leading-relaxed text-muted-foreground">
-                额度按已完成请求落账；多个在途请求同时完成时，最后一次结算可能使实际用量略高于上限。
+                额度按已完成请求落账；多个在途请求同时完成时，最后一次结算可能使实际用量略高于上限。光子积分以服务端结算为准：结算前展示的定价估算可能随后被整数结算值覆盖。
               </div>
             </section>
           </div>

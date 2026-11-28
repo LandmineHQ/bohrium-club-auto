@@ -43,15 +43,15 @@
 | --- | --- | --- | --- |
 | <span class="api-method get">GET</span> | `/api/gateway/status` | 管理员 | 返回网关状态、模型目录、路由池权重明细（`pool`）、活跃绑定统计与账号列表 |
 | <span class="api-method get">GET</span> | `/api/gateway/analytics` | 管理员 | 按时间（`days`、`granularity`）、`apiKeyId`、`model`、`accountId` 聚合 Token 消耗、倍率折算、平均首字 TTFT 与调用统计（默认保留 180 天） |
-| <span class="api-method get">GET</span> | `/api/gateway/analytics/logs` | 管理员 | 分页检索详细使用记录（支持 `days`、`apiKeyId`、`model`、`accountId`、`status`、`stream`、`q`、`page`、`pageSize`），返回密钥、模型/别名、推理强度、端点/协议桥接、路由账号/Session Hash、计费预检策略/倍率、Token 明细、首字 TTFT/总耗时、IP 与 User-Agent |
+| <span class="api-method get">GET</span> | `/api/gateway/analytics/logs` | 管理员 | 分页检索详细使用记录（支持 `days`、`apiKeyId`、`model`、`accountId`、`status`、`stream`、`q`、`page`、`pageSize`），返回密钥、模型/别名、推理强度、端点/协议桥接、路由账号/Session Hash、计费预检策略/倍率、Token 明细、光子消耗与结算状态（`settled` / `priced` / `pending` / `unknown` / `shared`）、首字 TTFT/总耗时、IP 与 User-Agent |
 | <span class="api-method post">POST</span> | `/api/gateway/analytics/purge` | 管理员 | 立即按保留天数清理过期记录（或传 `{"clearAll":true}` 清空全部用量历史） |
 | <span class="api-method put">PUT</span> | `/api/gateway/settings` | 管理员 | 更新网关开关、默认模型、Preflight 开关、SciMaster 提示词开关与数据保留天数（`analyticsRetentionDays`） |
 | <span class="api-method put">PUT</span> | `/api/gateway/pool` | 管理员 | 手动编排 OpenAI 路由池成员与顺序（Body: `{"accountIds":["acc_1","acc_2"]}`） |
 | <span class="api-method get">GET</span> | `/api/gateway/bindings` | 管理员 | 查看 SQLite 中所有未过期的 7 天会话绑定（`sessionHash`、归属账号、命中次数、到期时间） |
 | <span class="api-method delete">DELETE</span> | `/api/gateway/bindings/{hash}` | 管理员 | 手动解绑单个会话哈希 |
 | <span class="api-method delete">DELETE</span> | `/api/gateway/bindings` | 管理员 | 清空全部会话绑定缓存 |
-| <span class="api-method get">GET</span> | `/api/gateway/keys` | 管理员 | 列出 API Key、派生状态、每 Key 策略与 SQLite 累计/今日 Token 用量 |
-| <span class="api-method post">POST</span> | `/api/gateway/keys` | 管理员 | 创建新的 `sk-brm-...` API Key，可同时设置默认模型、模型白名单、速率、并发、有效期与累计/每日 Token 额度 |
+| <span class="api-method get">GET</span> | `/api/gateway/keys` | 管理员 | 列出 API Key、派生状态、策略与 SQLite 累计/今日 Token 及累计光子用量（含 `quotaUnit`、`photonUsed` 与光子限额下的 `remainingPhotonQuota`） |
+| <span class="api-method post">POST</span> | `/api/gateway/keys` | 管理员 | 创建新的 `sk-brm-...` API Key，可设置默认模型、白名单、速率、并发、有效期及 Token 或光子积分限额（`photonQuota`，`0` 表示不限；与 Token 额度互斥，冲突返回 HTTP `400`） |
 | <span class="api-method patch">PATCH</span> | `/api/gateway/keys/{id}` | 管理员 | 部分更新指定 Key；缺省字段不修改，`0` 清除数值限制，`expiresAt: ""` 清除过期时间 |
 | <span class="api-method post">POST</span> | `/api/gateway/keys/{id}/regenerate` | 管理员 | 轮换密钥并保留 Key ID、策略和历史用量，旧密钥立即失效 |
 | <span class="api-method delete">DELETE</span> | `/api/gateway/keys/{id}` | 管理员 | 吊销并删除指定 API Key，保留历史用量供审计 |

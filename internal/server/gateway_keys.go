@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -19,14 +20,17 @@ import (
 // fields flat and backward compatible.
 type gatewayAPIKeyView struct {
 	config.APIKey
-	Status              string     `json:"status"`
-	RequestCount        int64      `json:"requestCount"`
-	TotalTokens         int64      `json:"totalTokens"`
-	TodayRequests       int64      `json:"todayRequests"`
-	TodayTokens         int64      `json:"todayTokens"`
-	LastUsedAt          *time.Time `json:"lastUsedAt,omitempty"`
-	RemainingQuota      *int64     `json:"remainingQuota,omitempty"`
-	RemainingDailyQuota *int64     `json:"remainingDailyQuota,omitempty"`
+	Status               string     `json:"status"`
+	QuotaUnit            string     `json:"quotaUnit"`
+	RequestCount         int64      `json:"requestCount"`
+	TotalTokens          int64      `json:"totalTokens"`
+	TodayRequests        int64      `json:"todayRequests"`
+	TodayTokens          int64      `json:"todayTokens"`
+	PhotonUsed           float64    `json:"photonUsed"`
+	LastUsedAt           *time.Time `json:"lastUsedAt,omitempty"`
+	RemainingQuota       *int64     `json:"remainingQuota,omitempty"`
+	RemainingDailyQuota  *int64     `json:"remainingDailyQuota,omitempty"`
+	RemainingPhotonQuota *float64   `json:"remainingPhotonQuota,omitempty"`
 }
 
 func deriveGatewayKeyStatus(key config.APIKey, usage store.GatewayKeyUsage, now time.Time) string {
@@ -35,6 +39,9 @@ func deriveGatewayKeyStatus(key config.APIKey, usage store.GatewayKeyUsage, now 
 	}
 	if key.Expired(now) {
 		return "expired"
+	}
+	if key.PhotonQuota > 0 && usage.PhotonTotal >= float64(key.PhotonQuota) {
+		return "quota_exhausted"
 	}
 	if key.TokenQuota > 0 && usage.TotalTokens >= key.TokenQuota {
 		return "quota_exhausted"
@@ -55,11 +62,17 @@ func (s *Server) gatewayAPIKeyViews(keys []config.APIKey) []gatewayAPIKeyView {
 		view := gatewayAPIKeyView{
 			APIKey:        key,
 			Status:        deriveGatewayKeyStatus(key, usage, now),
+			QuotaUnit:     key.QuotaUnit(),
 			RequestCount:  usage.RequestCount,
 			TotalTokens:   usage.TotalTokens,
 			TodayRequests: usage.TodayRequests,
 			TodayTokens:   usage.TodayTokens,
+			PhotonUsed:    usage.PhotonTotal,
 			LastUsedAt:    usage.LastUsedAt,
+		}
+		if key.PhotonQuota > 0 {
+			remaining := math.Max(0, float64(key.PhotonQuota)-usage.PhotonTotal)
+			view.RemainingPhotonQuota = &remaining
 		}
 		if key.TokenQuota > 0 {
 			remaining := max(int64(0), key.TokenQuota-usage.TotalTokens)
@@ -90,6 +103,7 @@ type gatewayAPIKeyRequest struct {
 	ExpiresAt        *string   `json:"expiresAt"`
 	TokenQuota       *int64    `json:"tokenQuota"`
 	DailyTokenQuota  *int64    `json:"dailyTokenQuota"`
+	PhotonQuota      *int64    `json:"photonQuota"`
 }
 
 type gatewayKeyNotFoundError struct{}
@@ -114,6 +128,10 @@ func normalizeAllowedModels(models []string) []string {
 }
 
 func applyGatewayAPIKeyRequest(key *config.APIKey, body gatewayAPIKeyRequest, now time.Time) error {
+	if body.PhotonQuota != nil && *body.PhotonQuota > 0 &&
+		((body.TokenQuota != nil && *body.TokenQuota > 0) || (body.DailyTokenQuota != nil && *body.DailyTokenQuota > 0)) {
+		return &badInputError{"光子积分限额与 Token 限额互斥，请只保留一种限额"}
+	}
 	if body.Name != nil {
 		name := strings.TrimSpace(*body.Name)
 		if name == "" {
@@ -180,6 +198,21 @@ func applyGatewayAPIKeyRequest(key *config.APIKey, body gatewayAPIKeyRequest, no
 			return &badInputError{"每日 Token 额度不能为负数；0 表示不限"}
 		}
 		key.DailyTokenQuota = *body.DailyTokenQuota
+	}
+	if body.PhotonQuota != nil {
+		if *body.PhotonQuota < 0 {
+			return &badInputError{"光子积分限额不能为负数；0 表示不限"}
+		}
+		if *body.PhotonQuota > 0 {
+			// Photon mode is exclusive: clear token limits in the same mutation so a
+			// key can never be billed in two currencies at once.
+			key.TokenQuota = 0
+			key.DailyTokenQuota = 0
+		}
+		key.PhotonQuota = *body.PhotonQuota
+	}
+	if key.PhotonQuota > 0 && (key.TokenQuota > 0 || key.DailyTokenQuota > 0) {
+		return &badInputError{"光子积分限额与 Token 限额互斥，请只保留一种限额"}
 	}
 	key.UpdatedAt = now.UTC().Format(time.RFC3339)
 	return nil

@@ -114,6 +114,7 @@ func runServer() {
 	sched.Start()
 
 	srv := server.New(Version, cfgMgr, st, httpCli, acctMgr, sched)
+	defer srv.Gateway().Close()
 	addr := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.Port))
 	httpSrv := &http.Server{
 		Addr:              addr,

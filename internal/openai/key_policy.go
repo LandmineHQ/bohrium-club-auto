@@ -190,9 +190,10 @@ func isTokenGeneratingEndpoint(path string) bool {
 }
 
 // enforceKeyQuota checks already persisted usage immediately before request
-// execution. Token usage is settled by RecordRequest after the upstream call.
+// execution. Usage is settled by RecordRequest (tokens) and by the photon
+// tracker (photons) after the upstream call.
 func (g *Gateway) enforceKeyQuota(w http.ResponseWriter, r *http.Request, key config.APIKey) bool {
-	if key.TokenQuota <= 0 && key.DailyTokenQuota <= 0 {
+	if key.PhotonQuota <= 0 && key.TokenQuota <= 0 && key.DailyTokenQuota <= 0 {
 		return true
 	}
 	if !isTokenGeneratingEndpoint(r.URL.Path) {
@@ -201,6 +202,19 @@ func (g *Gateway) enforceKeyQuota(w http.ResponseWriter, r *http.Request, key co
 	if g.mgr == nil || g.mgr.Store() == nil {
 		WriteError(w, http.StatusInternalServerError, "server_error", "store_error", publicMsgStoreError)
 		return false
+	}
+	if key.PhotonQuota > 0 {
+		used, err := g.mgr.Store().GatewayKeyPhotonUsageForAdmission(key.ID)
+		if err != nil {
+			WriteError(w, http.StatusInternalServerError, "server_error", "store_error", publicMsgStoreError)
+			return false
+		}
+		if used >= float64(key.PhotonQuota) {
+			WriteError(w, http.StatusTooManyRequests, "insufficient_quota", "photon_quota_exceeded",
+				fmt.Sprintf("API key photon quota exhausted (%.2f/%d photons)", used, key.PhotonQuota))
+			return false
+		}
+		return true
 	}
 	timezone := g.cfg.Get().Schedule.Timezone
 	total, today, err := g.mgr.Store().GatewayKeyUsageForAdmission(key.ID, time.Now().UTC(), timezone)

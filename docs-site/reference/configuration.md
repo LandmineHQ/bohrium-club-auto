@@ -24,6 +24,9 @@
 | `BOHRIUM_GATEWAY_CORS_ORIGINS` | `*` | `/v1/*` 响应的 `Access-Control-Allow-Origin` |
 | `BOHRIUM_GATEWAY_PREFLIGHT` | `true` | 是否在新用户轮次前调用 `/billing/preflight`（与客户端一致，工具续跑步骤自动跳过） |
 | `BOHRIUM_GATEWAY_SCIMASTER_PROMPT` | `true` | 是否在主模型请求中自动前置 Bohrium 客户端原生 SciMaster 系统提示词（关闭后纯透传原始 Prompt） |
+| `BOHRIUM_GATEWAY_SESSION_MIRROR` | `true` | 是否同步写入只读会话镜像 |
+| `BOHRIUM_GATEWAY_SESSION_TITLE` | `true` | 是否在会话首轮自动生成标题（计入同轮光子） |
+| `BOHRIUM_GATEWAY_OTLP_TRACES` | `true` | 是否开启 OTLP 请求与工具轨迹上报 |
 | `BOHRIUM_GATEWAY_RETENTION_DAYS` | `180` | OpenAI 用量看板 SQLite 记录保留天数（范围 1–3650，超过自动清理） |
 
 ## `data/config.json` 示例

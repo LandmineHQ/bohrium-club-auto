@@ -29,7 +29,8 @@
         "concurrencyLimit": 0,
         "expiresAt": "",
         "tokenQuota": 0,
-        "dailyTokenQuota": 0
+        "dailyTokenQuota": 0,
+        "photonQuota": 0
       }
     ],
     "defaultModel": "dspro-high",
@@ -37,6 +38,9 @@
     "corsOrigins": "*",
     "preflightMode": true,
     "sciMasterPrompt": true,
+    "sessionMirror": true,
+    "sessionTitle": true,
+    "otlpTraces": true,
     "analyticsRetentionDays": 180,
     "storeId": ""
   },

@@ -26,9 +26,10 @@ Follow these rules strictly on every change:
    - **Task 4 (`bohrium_academic_writing`)**: Pick a random prompt from `academic_writing_prompts.json`, submit chat with `Referer: https://www.bohrium.com/academic-writing`, report `query-events`, and immediately cancel the workflow.
 5. **No CAPTCHA Bypass**: Password login (`platform.bohrium.com/api/account/v3/login`) is only attempted when `/api/captcha/check_user` explicitly returns `skip: true`. Never implement CAPTCHA solving or bypass logic; guide users to WeChat QR login or `brmToken` import.
 6. **Admin Authentication Gate**: Keep all operational `/api/*` endpoints behind `requireAdmin` in `internal/server/server.go`. Only `/healthz`, static SPA assets, and `/api/auth/{status,login,logout}` are publicly reachable.
-7. **No Vendored Upstream Recon or Runtime Secrets**: Never commit `/recon/`, `/data/`, tokens, passwords, or downloaded upstream bundles to Git.
+7. **No Vendored Upstream Recon or Runtime Secrets**: Never commit `/recon/`, `/bohrium/`, `/data/`, tokens, passwords, or downloaded upstream bundles to Git.
 8. **Pure-Go Static Builds (`CGO_ENABLED=0`)**: Only pure-Go dependencies (specifically `modernc.org/sqlite` pinned for Go 1.24 compatibility) are permitted so `CGO_ENABLED=0` static cross-compilation across all 5 OS/arch targets and minimal Alpine Docker builds remain fast, reproducible, and self-contained.
 9. **Explicit OpenAI Pool Opt-In & 7-Day Binding Cap**: Newly authenticated or migrated accounts MUST default to `poolEnabled = false`. SQLite `session_bindings` MUST strictly enforce a 7-day hard TTL (`created_at + 7d`, physically purged on expiry) and per-account isolated `storeId`.
+10. **Run-Level Photon Accounting**: Keep tool continuations in the same root run and call `rounds/finish` only when the turn completes, fails, or is cancelled. The optional first-session title call MUST complete before settlement. Count each `(api_key_id, run_id)` once, preserve settled amounts against stale pricing, distinguish unknown costs from known zero, and retain key totals when analytics logs are cleared. Scope local session and tool state by API key and account without changing upstream session IDs.
 
 ## 3. Repository Layout
 
@@ -36,7 +37,7 @@ Follow these rules strictly on every change:
 cmd/bohrium-club-auto/main.go     CLI entry point (serve, recon pull, recon diff, version)
 internal/chromehttp/              Chrome UA & Client Hints HTTP client wrapper + tests
 internal/config/                  Atomic config.json management, env overrides, first-boot password
-internal/store/                   Pure-Go SQLite (data/bohrium.db) multi-account, 7d session bindings, responses & logs store + lossless legacy state.json migration
+internal/store/                   Pure-Go SQLite (data/bohrium.db) multi-account, 7d session bindings, photon accounting, session/tool state, responses & logs store + lossless legacy state.json migration
 internal/prompts/                 go:embed loader for prompt corpora & 100-paper catalog + tests
   data/science_space_prompts.json     330 scientific prompts (Task 1)
   data/academic_writing_prompts.json  320 academic writing prompts (Task 4)
@@ -55,7 +56,10 @@ internal/bohrium/                 Upstream Bohrium API client & multi-account Ma
   desktop_task.go                     Task #2 Bohrium desktop client executor (full 16 tools + SciMaster + immediate stream cancel + query-events)
   executor.go                         4-task execution orchestration, query-events telemetry (3-attempt retry), immediate cancel
   scix_llm.go                         Bohrium desktop SciX Sigma LLM client (/models, /billing/preflight, /chat/completions, /responses, per-account storeId)
-internal/openai/                  OpenAI-compatible /v1/* gateway (weighted-balance PoolRouter, SQLite 7d bindings, failover, bidirectional bridge, SSE stream + tests)
+  scix_billing.go                     Run settlement (rounds/finish), billing session polling, and first-turn session title generation
+  scix_mirror.go                      Optional read-only local session/event mirror client (gateway.sessionMirror)
+  scix_traces.go                      Optional OTLP span trace reporter (gateway.otlpTraces)
+internal/openai/                  OpenAI-compatible /v1/* gateway (weighted-balance PoolRouter, SQLite 7d bindings, failover, per-key token/photon quotas, run-level billing/mirror/traces, bidirectional bridge, SSE stream + tests)
 internal/scheduler/               Multi-account randomized daily scheduler (Asia/Shanghai, per-account jitter + anti-burst gap) + token refresh + balance sync + binding TTL purge
 internal/recon/                   Frontend snapshot/diff engine + contract marker scanner + tests
 internal/server/                  Admin cookie/header auth, rate limiter, REST API, embedded SPA router + tests
@@ -84,9 +88,10 @@ docs-site/                        VitePress documentation site (independent npm 
 - **Bohrium Desktop SciX LLM Gateway (`www.bohrium.com/bohrapi/v1/sigma-search/api/v1/scix/llm`)**:
   - Model catalog: `GET /models?tag=shrimp-brain-v2` with `Authorization: Bearer <brmToken>`.
   - Billing preflight: `POST /billing/preflight` with `{"model":"<id>"}`.
-  - Completions & Responses: `POST /chat/completions` and `POST /responses` require `Authorization: Bearer <brmToken>`, `traceparent` (`00-<32hex>-<16hex>-01`), and unpadded-base64url `x-scix-execution` JSON with `"version":1` and `"scenario":"local_agent"` plus canonical UUIDs (`storeId`, `rootSessionId`, `sessionId`, `callId`, `rootRunId`, `runId`, `purpose`, `recoveryAttempt`, `sessionCreatedAt`, `question`).
+  - Completions & Responses: `POST /chat/completions?tag=shrimp-brain-v2` and `POST /responses?tag=shrimp-brain-v2` require `Authorization: Bearer <brmToken>`, `traceparent` (`00-<32hex>-<16hex>-01`), and unpadded-base64url `x-scix-execution` JSON with `"version":1` and `"scenario":"local_agent"` plus canonical UUIDs (`storeId`, `rootSessionId`, `sessionId`, `callId`, `rootRunId`, `runId`, `purpose`, `recoveryAttempt`, `sessionCreatedAt`, `question`).
   - Upstream enforces per-model endpoint routing (`api: "chat_completions"` models reject `/responses`, omitted `api` models speak stateless `/responses` with `store: false`); `internal/openai` transparently bridges both directions while keeping upstream requests 100% native.
   - Streaming LLM calls MUST use `chromehttp.Client.DoStream` (`Timeout: 0`, `ResponseHeaderTimeout: 3m`) so long reasoning/generation streams are never terminated by the 45s non-streaming timeout.
+  - Run settlement & optional telemetry: finish root runs via `POST /rounds/finish` and poll `GET /billing/sessions?rootRunIds=...`; optional session mirror (`gateway.sessionMirror`), first-turn title call (`gateway.sessionTitle`), and OTLP traces (`gateway.otlpTraces`) default to enabled and can be disabled individually.
 
 ## 5. Build, Test, and Verification
 
@@ -117,7 +122,7 @@ docker compose up -d --build
 
 ## 6. Repository Maintenance Gotchas
 
-- **Keep root-anchored ignore patterns**: In both `.gitignore` and `.dockerignore`, `/data/`, `/recon/`, `/dist/`, and `/bin/` MUST retain their leading slash so `internal/prompts/data/` and `internal/recon/` stay tracked in Git and included in Docker build contexts.
+- **Keep root-anchored ignore patterns**: In both `.gitignore` and `.dockerignore`, `/data/`, `/recon/`, `/bohrium/`, `/dist/`, and `/bin/` MUST retain their leading slash so `internal/prompts/data/`, `internal/bohrium/`, and `internal/recon/` stay tracked in Git and included in Docker build contexts.
 - **GitHub Actions macOS runners**: Keep `macos-15-intel` and `macos-15` in `build-binaries.yml` for native smoke testing (`macos-13` and `macos-14` are retired), while `publish-binaries.yml` cross-compiles all 5 pure-Go `CGO_ENABLED=0` targets on `ubuntu-latest` to avoid hosted macOS arm64 runner capacity timeouts.
 - **Timezone data**: `cmd/bohrium-club-auto/main.go` imports `_ "time/tzdata"` so `Asia/Shanghai` works reliably across minimal containers and Windows without host tzdata.
 - **UI Safety**: React JSX automatically escapes rendered values; never use `dangerouslySetInnerHTML` with upstream strings in `web/src/`.

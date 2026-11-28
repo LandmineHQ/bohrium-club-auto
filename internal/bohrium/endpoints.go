@@ -15,11 +15,11 @@ import (
 )
 
 const (
-	DefaultClubBaseURL     = "https://club.bohrium.com"
-	DefaultPlatformBaseURL = "https://platform.bohrium.com"
-	DefaultWWWBaseURL      = "https://www.bohrium.com"
-	DefaultSBCloudBaseURL  = "https://sb-cloud.dp.tech"
-	DefaultAgentBaseURL    = "https://agent.bohrium.com"
+	DefaultClubBaseURL            = "https://club.bohrium.com"
+	DefaultPlatformBaseURL        = "https://platform.bohrium.com"
+	DefaultWWWBaseURL             = "https://www.bohrium.com"
+	DefaultSBCloudBaseURL         = "https://sb-cloud.dp.tech"
+	DefaultAgentBaseURL           = "https://agent.bohrium.com"
 	DefaultSigmaLLMBaseURL        = "https://www.bohrium.com/bohrapi/v1/sigma-search/api/v1/scix/llm"
 	DefaultPlatformGatewayBaseURL = "https://platform-gateway.dp.tech"
 
@@ -31,9 +31,13 @@ const (
 
 	SciXModelCatalogTag   = "shrimp-brain-v2"
 	SciXExecutionScenario = "local_agent"
-	SciXExecutionHeader   = "x-scix-execution"
-	SciXRuntimeHeader     = "x-scix-runtime"
-	SciXRuntimeValue      = "scix_local"
+
+	// SciXClientVersion is the desktop client build whose telemetry contract the
+	// gateway reproduces. Bump it together with the installed client.
+	SciXClientVersion   = "0.11.0"
+	SciXExecutionHeader = "x-scix-execution"
+	SciXRuntimeHeader   = "x-scix-runtime"
+	SciXRuntimeValue    = "scix_local"
 
 	PublisherCommunity        = "bohrium-user-community"
 	PlazaGatewayHeader        = "X-Plaza-Daily-Task-Gateway"

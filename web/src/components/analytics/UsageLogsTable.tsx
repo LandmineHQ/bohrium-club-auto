@@ -109,6 +109,41 @@ function tokensPerSecond(completionTokens: number, durationMs: number): string |
   return `${tps >= 100 ? tps.toFixed(0) : tps.toFixed(1)} tok/s`
 }
 
+// 光子积分消耗：settled 为服务端结算整数，priced 为服务端定价估算（保留 2 位），
+// pending 尚未结算，unknown 表示超时未取得，shared 表示同一轮（run）已由另一条
+// 请求承载结算额——不得显示为 0。
+function photonCostValue(item: GatewayUsageLogItem): number | null {
+  const raw = item.photonCost
+  if (raw === undefined || raw === null) return null
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+function photonSettledText(item: GatewayUsageLogItem): string {
+  return formatNum(Math.round(photonCostValue(item) ?? 0))
+}
+
+function photonPricedText(item: GatewayUsageLogItem): string {
+  return (photonCostValue(item) ?? 0).toFixed(2)
+}
+
+function photonStateMeta(state?: string): { label: string; variant: "ok" | "warn" | "info" | "muted" } | null {
+  switch (state) {
+    case "settled":
+      return { label: "已结算", variant: "ok" }
+    case "priced":
+      return { label: "服务端定价", variant: "warn" }
+    case "pending":
+      return { label: "结算中", variant: "info" }
+    case "unknown":
+      return { label: "未知", variant: "muted" }
+    case "shared":
+      return { label: "并入本轮", variant: "muted" }
+    default:
+      return null
+  }
+}
+
 function copyText(text: string, label: string) {
   if (!text) return
   void navigator.clipboard?.writeText(text).then(
@@ -200,7 +235,7 @@ export function UsageLogsTable({
               <Badge variant="mono">共 {formatNum(total)} 条</Badge>
             </div>
             <CardDescription>
-              记录每次 OpenAI 网关调用的密钥、模型与推理强度、端点/桥接类型、路由账号、计费策略与倍率、Token 明细、首字/总延迟、IP 与 User-Agent；点击任意行查看完整诊断详情。
+              记录每次 OpenAI 网关调用的密钥、模型与推理强度、端点/桥接类型、路由账号、计费策略与倍率、Token 明细、光子结算（估算/已结算/结算中/未知）、首字/总延迟、IP 与 User-Agent；点击任意行查看完整诊断详情。
             </CardDescription>
           </div>
 
@@ -270,6 +305,7 @@ export function UsageLogsTable({
                   <TableHead>路由账号 / 分组</TableHead>
                   <TableHead>计费策略 / 倍率</TableHead>
                   <TableHead className="text-right">Token 明细</TableHead>
+                  <TableHead className="text-right">光子</TableHead>
                   <TableHead className="text-right">延迟 / 速率</TableHead>
                   <TableHead>IP / User-Agent</TableHead>
                   <TableHead className="w-9 text-center">详情</TableHead>
@@ -278,7 +314,7 @@ export function UsageLogsTable({
               <TableBody>
                 {items.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={10} className="py-10 text-center text-xs text-muted-foreground">
+                    <TableCell colSpan={11} className="py-10 text-center text-xs text-muted-foreground">
                       {loading ? "正在加载使用记录..." : "当前筛选条件下暂无使用记录"}
                     </TableCell>
                   </TableRow>
@@ -449,6 +485,42 @@ export function UsageLogsTable({
                               )}
                             </div>
                           )}
+                        </TableCell>
+
+                        {/* 光子积分 */}
+                        <TableCell className="align-top text-right whitespace-nowrap tabular-nums">
+                          {item.photonState === "settled" && (
+                            <>
+                              <div className="text-xs font-semibold">{photonSettledText(item)}</div>
+                              <div className="text-[10px] text-muted-foreground">已结算</div>
+                            </>
+                          )}
+                          {item.photonState === "priced" && (
+                            <>
+                              <div className="flex items-center justify-end gap-1">
+                                <span className="text-xs font-semibold">{photonPricedText(item)}</span>
+                                <Badge variant="warn" className="px-1 py-0 text-[10px]">估</Badge>
+                              </div>
+                              <div className="text-[10px] text-muted-foreground">服务端定价</div>
+                            </>
+                          )}
+                          {item.photonState === "pending" && (
+                            <span className="text-[11px] text-muted-foreground">结算中</span>
+                          )}
+                          {item.photonState === "shared" && (
+                            <span className="text-[11px] text-muted-foreground" title="同一轮的光子成本由另一条请求统一承载">
+                              并入本轮
+                            </span>
+                          )}
+                          {item.photonState === "unknown" && (
+                            <span
+                              className="text-[11px] text-muted-foreground"
+                              title="服务端结算超时，未取到光子消耗"
+                            >
+                              未知
+                            </span>
+                          )}
+                          {!photonStateMeta(item.photonState) && <span className="text-muted-foreground">—</span>}
                         </TableCell>
 
                         {/* 延迟 / 速率 */}
@@ -686,6 +758,51 @@ export function UsageLogsTable({
                         >
                           <Copy className="h-3 w-3" />
                         </Button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="text-[10px] text-muted-foreground">SciX Run ID</div>
+                    <div className="mt-0.5 flex items-center gap-1.5 font-mono">
+                      <span className="truncate">{selected.runId || "-"}</span>
+                      {selected.runId && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="h-5 w-5 p-0 shrink-0"
+                          onClick={() => copyText(selected.runId!, "Run ID")}
+                        >
+                          <Copy className="h-3 w-3" />
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="text-[10px] text-muted-foreground">光子积分结算</div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                      {selected.photonState === "settled" && (
+                        <>
+                          <Badge variant="ok">已结算</Badge>
+                          <span className="font-medium tabular-nums">{photonSettledText(selected)}</span>
+                        </>
+                      )}
+                      {selected.photonState === "priced" && (
+                        <>
+                          <Badge variant="warn">服务端定价（估）</Badge>
+                          <span className="font-medium tabular-nums">{photonPricedText(selected)}</span>
+                        </>
+                      )}
+                      {selected.photonState === "pending" && <Badge variant="info">结算中</Badge>}
+                      {selected.photonState === "shared" && (
+                        <Badge variant="muted" title="同一轮的光子成本由另一条请求统一承载">并入本轮</Badge>
+                      )}
+                      {selected.photonState === "unknown" && (
+                        <Badge variant="muted" title="服务端结算超时，未取到光子消耗">未知（未取到）</Badge>
+                      )}
+                      {!photonStateMeta(selected.photonState) && (
+                        <span className="text-muted-foreground">-</span>
                       )}
                     </div>
                   </div>

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,15 @@ type capturedUpstream struct {
 	preflightDenyReason string
 }
 
+// TestMain keeps the auxiliary title call off by default so upstream captures stay
+// deterministic; the dedicated title test enables it explicitly.
+func TestMain(m *testing.M) {
+	if os.Getenv("BOHRIUM_GATEWAY_SESSION_TITLE") == "" {
+		_ = os.Setenv("BOHRIUM_GATEWAY_SESSION_TITLE", "false")
+	}
+	os.Exit(m.Run())
+}
+
 func setupTestGatewayEnv(t *testing.T, autoPool bool, upstreamHandler http.HandlerFunc) (*openai.Gateway, *httptest.Server, *store.Store, *bohrium.Manager, string, *capturedUpstream) {
 	return setupTestGatewayEnvWithPolicy(t, autoPool, nil, upstreamHandler)
 }
@@ -50,6 +60,18 @@ func setupTestGatewayEnvWithPolicy(t *testing.T, autoPool bool, mutate func(*con
 
 	capUp := &capturedUpstream{}
 	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Session mirroring and trace uploads are best effort and must never be
+		// counted as routing samples.
+		if strings.Contains(r.URL.Path, "/scix-local-traces") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{}`)
+			return
+		}
+		if strings.Contains(r.URL.Path, "/scix-local-mirror/") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
 		if r.URL.Path == "/models" {
 			capUp.mu.Lock()
 			capUp.modelsHeaders = r.Header.Clone()
@@ -90,6 +112,19 @@ func setupTestGatewayEnvWithPolicy(t *testing.T, autoPool bool, mutate func(*con
 				return
 			}
 			_, _ = io.WriteString(w, `{"allowed":true}`)
+			return
+		}
+
+		// Photon billing lookups are a separate upstream concern; answer them here so
+		// they never pollute LLM request capture or per-account hit counters.
+		if r.URL.Path == "/bohrapi/v1/sigma-search/api/v1/scix/llm/rounds/finish" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"accepted":true,"refund":{"status":"none"}}`)
+			return
+		}
+		if r.URL.Path == "/bohrapi/v1/sigma-search/api/v1/scix/llm/billing/sessions" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"code":0,"data":{"rounds":[]}}`)
 			return
 		}
 
@@ -169,11 +204,13 @@ func setupTestGatewayEnvWithPolicy(t *testing.T, autoPool bool, mutate func(*con
 	}
 	mgr := bohrium.NewManager(httpCli, cfgMgr, st)
 	mgr.SetEndpoints(bohrium.Endpoints{
+		AgentBase:    upSrv.URL,
 		SigmaLLMBase: upSrv.URL,
 		WWWBase:      upSrv.URL,
 	})
 
 	gw := openai.NewGateway(cfgMgr, mgr)
+	t.Cleanup(gw.Close)
 	mux := http.NewServeMux()
 	gw.RegisterRoutes(mux)
 	gwSrv := httptest.NewServer(mux)
@@ -648,32 +685,41 @@ func TestUserBalanceUsesAuthenticatedKeyQuota(t *testing.T) {
 		}
 	}
 
-	for _, path := range []string{"/v1/user/balance", "/v1/balance"} {
-		req, _ := http.NewRequest(http.MethodGet, gwSrv.URL+path, nil)
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("GET %s: %v", path, err)
-		}
-		var bal openai.UserBalanceResponse
-		decodeErr := json.NewDecoder(resp.Body).Decode(&bal)
-		resp.Body.Close()
-		if decodeErr != nil {
-			t.Fatalf("decode %s: %v", path, decodeErr)
-		}
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("expected 200 from %s, got %d", path, resp.StatusCode)
-		}
-		if bal.Balance != 700 || bal.Unit != "TOKEN" || bal.Unlimited || !bal.IsAvailable || bal.APIKeyID != "env-1" {
-			t.Fatalf("unexpected key balance from %s: %+v", path, bal)
-		}
-		if bal.Quota.Limit != 10000 || bal.Quota.Used != 2500 || bal.Quota.Remaining != 7500 ||
-			bal.Quota.DailyLimit != 1000 || bal.Quota.DailyUsed != 300 || bal.Quota.DailyRemaining != 700 {
-			t.Fatalf("unexpected quota detail from %s: %+v", path, bal.Quota)
-		}
-		if len(bal.BalanceInfos) != 1 || bal.BalanceInfos[0].Currency != "TOKEN" || bal.BalanceInfos[0].TotalBalance != "700" {
-			t.Fatalf("unexpected balance_infos from %s: %+v", path, bal.BalanceInfos)
-		}
+	req, _ := http.NewRequest(http.MethodGet, gwSrv.URL+"/v1/user/balance", nil)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /v1/user/balance: %v", err)
+	}
+	var bal openai.UserBalanceResponse
+	decodeErr := json.NewDecoder(resp.Body).Decode(&bal)
+	resp.Body.Close()
+	if decodeErr != nil {
+		t.Fatalf("decode user balance: %v", decodeErr)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from user balance, got %d", resp.StatusCode)
+	}
+	if bal.Balance != 700 || bal.Unit != "TOKEN" || bal.Unlimited || !bal.IsAvailable || bal.APIKeyID != "env-1" {
+		t.Fatalf("unexpected key balance: %+v", bal)
+	}
+	if bal.Quota.Limit != 10000 || bal.Quota.Used != 2500 || bal.Quota.Remaining != 7500 ||
+		bal.Quota.DailyLimit != 1000 || bal.Quota.DailyUsed != 300 || bal.Quota.DailyRemaining != 700 {
+		t.Fatalf("unexpected quota detail: %+v", bal.Quota)
+	}
+	if len(bal.BalanceInfos) != 1 || bal.BalanceInfos[0].Currency != "TOKEN" || bal.BalanceInfos[0].TotalBalance != "700" {
+		t.Fatalf("unexpected balance_infos: %+v", bal.BalanceInfos)
+	}
+
+	legacyReq, _ := http.NewRequest(http.MethodGet, gwSrv.URL+"/v1/balance", nil)
+	legacyReq.Header.Set("Authorization", "Bearer "+apiKey)
+	legacyResp, err := http.DefaultClient.Do(legacyReq)
+	if err != nil {
+		t.Fatalf("GET removed legacy balance alias: %v", err)
+	}
+	legacyResp.Body.Close()
+	if legacyResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected removed legacy balance alias to return 405, got %d", legacyResp.StatusCode)
 	}
 }
 
@@ -1109,6 +1155,18 @@ func TestWeightedBalanceProbabilisticRoutingAnd7DayStickyBinding(t *testing.T) {
 		lastSessByAuth = map[string]string{}
 	)
 	_, gwSrv, st, _, apiKey, _ := setupTestGatewayEnv(t, false, func(w http.ResponseWriter, r *http.Request) {
+		// The first turn of every session also triggers a title-model call; it must
+		// not be counted as a routing sample.
+		if raw, err := io.ReadAll(r.Body); err == nil {
+			var probe struct {
+				Model string `json:"model"`
+			}
+			if json.Unmarshal(raw, &probe) == nil && probe.Model == "title" {
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"t\"}\n\n")
+				return
+			}
+		}
 		auth := r.Header.Get("Authorization")
 		execRaw := r.Header.Get(bohrium.SciXExecutionHeader)
 		var execObj bohrium.SciXExecutionPayload
@@ -1358,11 +1416,17 @@ func TestUserBalanceUnlimitedKey(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&bal); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if resp.StatusCode != http.StatusOK || bal.Balance != -1 || !bal.Unlimited || !bal.IsAvailable {
-		t.Fatalf("expected unlimited key balance independent of pool, got status=%d bal=%+v", resp.StatusCode, bal)
+	if resp.StatusCode != http.StatusOK || !bal.Unlimited || !bal.IsAvailable {
+		t.Fatalf("expected unlimited key to be reported as unlimited, got status=%d bal=%+v", resp.StatusCode, bal)
 	}
-	if bal.Quota.Remaining != -1 || bal.Quota.DailyRemaining != -1 || len(bal.BalanceInfos) != 1 || bal.BalanceInfos[0].TotalBalance != "-1" {
-		t.Fatalf("unexpected unlimited quota semantics: %+v", bal)
+	// The user-facing requirement changed: an unlimited key now reports the
+	// routing pool's total spendable photons instead of a -1 sentinel, so clients
+	// always show a meaningful amount.
+	if bal.Balance != 10000 || bal.PoolTotal != 10000 || bal.Unit != config.QuotaUnitPhoton {
+		t.Fatalf("unlimited key must report pool total photons, got bal=%+v", bal)
+	}
+	if len(bal.BalanceInfos) != 1 || bal.BalanceInfos[0].TotalBalance != "10000" || bal.BalanceInfos[0].Currency != config.QuotaUnitPhoton {
+		t.Fatalf("unexpected unlimited balance_infos: %+v", bal.BalanceInfos)
 	}
 }
 
@@ -1485,9 +1549,10 @@ func TestModelVisibilityToggleAndStandardOpenAIModels(t *testing.T) {
 
 	httpCli, _ := chromehttp.New(chromehttp.Options{Timeout: 5 * time.Second})
 	mgr := bohrium.NewManager(httpCli, cfgMgr, st)
-	mgr.SetEndpoints(bohrium.Endpoints{SigmaLLMBase: upSrv.URL, WWWBase: upSrv.URL})
+	mgr.SetEndpoints(bohrium.Endpoints{AgentBase: upSrv.URL, SigmaLLMBase: upSrv.URL, WWWBase: upSrv.URL})
 
 	gw := openai.NewGateway(cfgMgr, mgr)
+	t.Cleanup(gw.Close)
 	mux := http.NewServeMux()
 	gw.RegisterRoutes(mux)
 	gwSrv := httptest.NewServer(mux)
@@ -1957,9 +2022,10 @@ func TestCatalogFetchFailureReturns502Not400(t *testing.T) {
 		t.Fatalf("chromehttp.New: %v", err)
 	}
 	mgr := bohrium.NewManager(httpCli, cfgMgr, st)
-	mgr.SetEndpoints(bohrium.Endpoints{SigmaLLMBase: upSrv.URL, WWWBase: upSrv.URL})
+	mgr.SetEndpoints(bohrium.Endpoints{AgentBase: upSrv.URL, SigmaLLMBase: upSrv.URL, WWWBase: upSrv.URL})
 
 	gw := openai.NewGateway(cfgMgr, mgr)
+	t.Cleanup(gw.Close)
 	mux := http.NewServeMux()
 	gw.RegisterRoutes(mux)
 	gwSrv := httptest.NewServer(mux)
@@ -2144,9 +2210,10 @@ func TestUpstreamErrorsNeverLeakToDownstream(t *testing.T) {
 		t.Fatalf("chromehttp.New: %v", err)
 	}
 	mgr := bohrium.NewManager(httpCli, cfgMgr, st)
-	mgr.SetEndpoints(bohrium.Endpoints{SigmaLLMBase: upSrv.URL, WWWBase: upSrv.URL})
+	mgr.SetEndpoints(bohrium.Endpoints{AgentBase: upSrv.URL, SigmaLLMBase: upSrv.URL, WWWBase: upSrv.URL})
 
 	gw := openai.NewGateway(cfgMgr, mgr)
+	t.Cleanup(gw.Close)
 	mux := http.NewServeMux()
 	gw.RegisterRoutes(mux)
 	gwSrv := httptest.NewServer(mux)

@@ -25,6 +25,7 @@ var (
 
 // RouteRequest provides conversation identity hints for sticky weighted routing.
 type RouteRequest struct {
+	APIKeyID            string
 	SessionHash         string
 	ExplicitAccountID   string // Optional internal override (e.g., Playground testing a specific account)
 	PrevRespAccountID   string // Owner account of previous_response_id when chaining Responses API
@@ -94,12 +95,19 @@ func (r *PoolRouter) SelectAccount(ctx context.Context, req RouteRequest) (*Rout
 		if !ok || strings.TrimSpace(acc.Token) == "" {
 			return nil, fmt.Errorf("指定的账号不存在或未登录: %s", id)
 		}
-		runID := bohrium.NewCanonicalUUID()
+		sessionID := bohrium.DeterministicSessionUUID("direct:" + acc.ID + ":" + req.SessionHash)
+		runID := ""
+		if req.IsToolContinuation {
+			runID, _ = r.store.PeekOpenRun(store.ScopedSciXSessionID(req.APIKeyID, acc.ID, sessionID))
+		}
+		if runID == "" {
+			runID = bohrium.NewCanonicalUUID()
+		}
 		return &RouteDecision{
 			Account:          *acc,
 			Client:           r.mgr.ForAccount(acc.ID),
 			SessionHash:      req.SessionHash,
-			SciXSessionID:    bohrium.DeterministicSessionUUID("direct:" + acc.ID + ":" + req.SessionHash),
+			SciXSessionID:    sessionID,
 			SciXRunID:        runID,
 			SessionCreatedAt: now.Format("2006-01-02T15:04:05.000Z"),
 			Mode:             "direct",

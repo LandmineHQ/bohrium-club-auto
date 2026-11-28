@@ -1,5 +1,6 @@
 # Local recon snapshots (never vendor upstream web bundles)
 /recon/
+/bohrium/
 
 # Runtime data at repo root only (do NOT ignore internal/prompts/data/)
 /data/

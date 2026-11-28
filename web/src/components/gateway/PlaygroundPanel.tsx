@@ -4,7 +4,7 @@ import { Send, Shuffle } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { NativeSelect, Textarea } from "@/components/ui/input"
+import { NativeSelect, Textarea, Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/primitives"
 import type { AccountSummaryView, SciXModelItem } from "@/types/console"
 import { isClientHiddenModel, isGatewayModelEnabled } from "./ModelsCatalogTable"
@@ -21,6 +21,27 @@ interface PlaygroundPanelProps {
   onCompleted: () => void
 }
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+function errorMessage(value: unknown): string {
+  if (typeof value === "string") return value
+  const record = asRecord(value)
+  if (!record) return ""
+  if (typeof record.message === "string" && record.message) return record.message
+  if (typeof record.error === "string" && record.error) return record.error
+  if (typeof record.code === "string" && record.code) return record.code
+  return errorMessage(record.error)
+}
+
+function incompleteReason(value: unknown): string {
+  const details = asRecord(value)
+  return typeof details?.reason === "string" ? details.reason : ""
+}
+
 export function PlaygroundPanel({
   accounts,
   models,
@@ -35,6 +56,7 @@ export function PlaygroundPanel({
   const [endpoint, setEndpoint] = useState<"chat" | "responses">("chat")
   const [effort, setEffort] = useState("low")
   const [stream, setStream] = useState(true)
+  const [maxTokens, setMaxTokens] = useState("4096")
   const [autoRandom, setAutoRandom] = useState(true)
   const [prompt, setPrompt] = useState("")
   const [customized, setCustomized] = useState(false)
@@ -82,6 +104,8 @@ export function PlaygroundPanel({
     }
 
     const shouldRollNext = autoRandom && !customized && prompts.length > 1
+    const parsedMaxTokens = Number(maxTokens)
+    const requestMaxTokens = Number.isInteger(parsedMaxTokens) && parsedMaxTokens > 0 ? parsedMaxTokens : 4096
     setRunning(true)
     setHasOutput(true)
     setSentPrompt(`本次提问：${activePrompt}`)
@@ -106,7 +130,7 @@ export function PlaygroundPanel({
           prompt: activePrompt,
           reasoningEffort: effort,
           stream,
-          maxTokens: 1024,
+          maxTokens: requestMaxTokens,
         }),
       })
 
@@ -127,7 +151,7 @@ export function PlaygroundPanel({
       if (!stream) {
         const data = (await res.json()) as Record<string, unknown>
         const ms = Math.round(performance.now() - t0)
-        setStatusBadge(`完成 (${ms} ms${routeMode ? " · " + routeMode : ""})`)
+        const statusSuffix = `${ms} ms${routeMode ? " · " + routeMode : ""}`
         if (endpoint === "responses") {
           const outputs = (data.output as Array<Record<string, unknown>>) || []
           const rTexts = outputs
@@ -154,8 +178,21 @@ export function PlaygroundPanel({
               `in=${u.input_tokens || 0} out=${u.output_tokens || 0} reasoning=${u.output_tokens_details?.reasoning_tokens || 0}`
             )
           }
+          const responseError = errorMessage(data.error) || (data.status === "failed" ? "Responses 请求失败" : "")
+          const reason = incompleteReason(data.incomplete_details)
+          if (responseError) {
+            setStatusBadge(`失败 (${responseError})`)
+            if (!aTexts.join("")) setAnswer(responseError)
+            toast.error("调试请求失败: " + responseError)
+          } else if (data.status === "incomplete" || reason) {
+            const label = reason === "max_output_tokens" ? "达到输出Token上限" : `响应未完整 (${reason || "unknown"})`
+            setStatusBadge(`${label} (${statusSuffix})`)
+            toast.warning(label)
+          } else {
+            setStatusBadge(`完成 (${statusSuffix})`)
+          }
         } else {
-          const choices = (data.choices as Array<{ message?: Record<string, unknown> }>) || []
+          const choices = (data.choices as Array<{ message?: Record<string, unknown>; finish_reason?: string | null }>) || []
           const msg = choices[0]?.message || {}
           if (typeof msg.reasoning_content === "string") setReasoning(msg.reasoning_content)
           setAnswer(
@@ -175,6 +212,17 @@ export function PlaygroundPanel({
               `in=${u.prompt_tokens || 0} out=${u.completion_tokens || 0} reasoning=${u.completion_tokens_details?.reasoning_tokens || 0}`
             )
           }
+          const responseError = errorMessage(data.error)
+          if (responseError) {
+            setStatusBadge(`失败 (${responseError})`)
+            if (!msg.content) setAnswer(responseError)
+            toast.error("调试请求失败: " + responseError)
+          } else if (choices[0]?.finish_reason === "length") {
+            setStatusBadge(`达到输出Token上限 (${statusSuffix})`)
+            toast.warning("达到输出Token上限，回答可能不完整")
+          } else {
+            setStatusBadge(`完成 (${statusSuffix})`)
+          }
         }
         onCompleted()
         return
@@ -186,6 +234,11 @@ export function PlaygroundPanel({
       let buf = ""
       let rAcc = ""
       let aAcc = ""
+      let streamError = ""
+      let finishReason = ""
+      let responseIncomplete = ""
+      let sawTerminal = false
+      let sawDone = false
 
       while (true) {
         const { done, value } = await reader.read()
@@ -197,7 +250,11 @@ export function PlaygroundPanel({
           const line = rawLine.trim()
           if (!line.startsWith("data:")) continue
           const payload = line.slice(5).trim()
-          if (!payload || payload === "[DONE]") continue
+          if (!payload) continue
+          if (payload === "[DONE]") {
+            sawDone = true
+            continue
+          }
           let obj: Record<string, unknown>
           try {
             obj = JSON.parse(payload) as Record<string, unknown>
@@ -205,8 +262,23 @@ export function PlaygroundPanel({
             continue
           }
 
+          const inlineError = errorMessage(obj.error) || (obj.type === "error" ? errorMessage(obj) : "")
+          if (inlineError) {
+            streamError = inlineError
+          }
+
           if (endpoint === "responses") {
             const typ = obj.type
+            const response = asRecord(obj.response)
+            if (typ === "response.failed") {
+              streamError = errorMessage(response?.error) || inlineError || "Responses 响应失败"
+              sawTerminal = true
+            } else if (typ === "response.incomplete") {
+              responseIncomplete = incompleteReason(response?.incomplete_details) || "incomplete"
+              sawTerminal = true
+            } else if (typ === "response.completed") {
+              sawTerminal = true
+            }
             if (
               typ === "response.reasoning_text.delta" ||
               typ === "response.reasoning_summary_text.delta"
@@ -232,8 +304,13 @@ export function PlaygroundPanel({
               }
             }
           } else {
-            const choices = (obj.choices as Array<{ delta?: Record<string, unknown> }>) || []
-            const delta = choices[0]?.delta
+            const choices = (obj.choices as Array<{ delta?: Record<string, unknown>; finish_reason?: string | null }>) || []
+            const choice = choices[0]
+            if (choice?.finish_reason) {
+              finishReason = choice.finish_reason
+              sawTerminal = true
+            }
+            const delta = choice?.delta
             if (delta?.reasoning_content) {
               rAcc += String(delta.reasoning_content)
               setReasoning(rAcc)
@@ -259,7 +336,26 @@ export function PlaygroundPanel({
       }
 
       const ms = Math.round(performance.now() - t0)
-      setStatusBadge(`流式完成 (${ms} ms${routeMode ? " · " + routeMode : ""})`)
+      const statusSuffix = `${ms} ms${routeMode ? " · " + routeMode : ""}`
+      if (streamError) {
+        setStatusBadge(`失败 (${streamError})`)
+        if (!aAcc) setAnswer(streamError)
+        toast.error("调试请求失败: " + streamError)
+      } else if (responseIncomplete) {
+        const label = responseIncomplete === "max_output_tokens" ? "达到输出Token上限" : `响应未完整 (${responseIncomplete})`
+        setStatusBadge(`${label} (${statusSuffix})`)
+        toast.warning(label)
+      } else if (finishReason === "length") {
+        setStatusBadge(`达到输出Token上限 (${statusSuffix})`)
+        toast.warning("达到输出Token上限，回答可能不完整")
+      } else if (!sawTerminal || (endpoint === "chat" && !sawDone)) {
+        const msg = "响应流未正常结束，未收到完整的终止事件"
+        setStatusBadge("失败 (响应流未完整)")
+        if (!aAcc) setAnswer(msg)
+        toast.error(msg)
+      } else {
+        setStatusBadge(`流式完成 (${statusSuffix})`)
+      }
       onCompleted()
     } catch (err) {
       const msg = err instanceof Error ? err.message : "未知异常"
@@ -313,7 +409,7 @@ export function PlaygroundPanel({
       </CardHeader>
 
       <CardContent className="space-y-4">
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
           <div className="space-y-1.5">
             <Label htmlFor="pg-account">路由账号</Label>
             <NativeSelect
@@ -387,6 +483,23 @@ export function PlaygroundPanel({
               <option value="max">max</option>
               <option value="">默认</option>
             </NativeSelect>
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="pg-max-tokens">最大输出Token</Label>
+            <Input
+              id="pg-max-tokens"
+              className="h-9"
+              type="number"
+              min={1}
+              step={1}
+              inputMode="numeric"
+              value={maxTokens}
+              onChange={(e) => setMaxTokens(e.target.value)}
+              aria-describedby="pg-max-tokens-hint"
+            />
+            <div id="pg-max-tokens-hint" className="text-[11px] text-muted-foreground">
+              默认 4096；达到上限会标记为未完整
+            </div>
           </div>
         </div>
 

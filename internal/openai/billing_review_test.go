@@ -1,0 +1,315 @@
+package openai
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"bohrium-club-auto/internal/bohrium"
+	"bohrium-club-auto/internal/chromehttp"
+	"bohrium-club-auto/internal/config"
+	"bohrium-club-auto/internal/store"
+)
+
+func newBillingReviewGateway(t *testing.T, upstream http.HandlerFunc) (*Gateway, string, <-chan RequestLogEntry, <-chan map[string]any) {
+	t.Helper()
+	t.Setenv("BOHRIUM_DATA_DIR", t.TempDir())
+	t.Setenv("BOHRIUM_GATEWAY_SESSION_TITLE", "false")
+	t.Setenv("BOHRIUM_GATEWAY_SESSION_MIRROR", "false")
+	t.Setenv("BOHRIUM_GATEWAY_OTLP_TRACES", "false")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(cfg.Get().DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	acc, _, err := st.UpsertAccountFromAuth(store.AuthState{
+		Token: "review-token", UserID: 919191, ExpiresAt: time.Now().Add(time.Hour),
+	}, "review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishes := make(chan map[string]any, 10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models":
+			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"chat-model","api":"chat_completions"},{"id":"responses-model"},{"id":"title","max_output_tokens":256}],"session_purposes":{"session-title":{"model":"title"}}}`)
+		case "/billing/preflight":
+			_, _ = io.WriteString(w, `{"allowed":true}`)
+		case "/bohrapi/v1/sigma-search/api/v1/scix/llm/billing/sessions":
+			_, _ = io.WriteString(w, `{"rounds":[]}`)
+		case "/bohrapi/v1/sigma-search/api/v1/scix/llm/rounds/finish":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			finishes <- body
+			_, _ = io.WriteString(w, `{"accepted":true}`)
+		default:
+			upstream(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	httpClient, err := chromehttp.New(chromehttp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := bohrium.NewManager(httpClient, cfg, st)
+	mgr.SetEndpoints(bohrium.Endpoints{WWWBase: srv.URL, AgentBase: srv.URL, SigmaLLMBase: srv.URL})
+	gw := NewGateway(cfg, mgr)
+	t.Cleanup(gw.Close)
+	recorded := make(chan RequestLogEntry, 10)
+	gw.respDir.onRecorded = func(entry RequestLogEntry) {
+		gw.photon.Track(entry)
+		recorded <- entry
+	}
+	return gw, acc.ID, recorded, finishes
+}
+
+func reviewRequest(t *testing.T, gw *Gateway, accountID, endpoint string, body map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(string(raw)))
+	req.Header.Set("x-session-id", "review-session")
+	ctx := WithExplicitAccountID(req.Context(), accountID)
+	req = req.WithContext(WithCallerKeyIdentity(ctx, "review-key", "Review"))
+	w := httptest.NewRecorder()
+	if endpoint == "/v1/responses" {
+		gw.handleCreateResponse(w, req)
+	} else {
+		gw.handleChatCompletions(w, req)
+	}
+	if w.Code != http.StatusOK {
+		t.Fatalf("%s returned %d: %s", endpoint, w.Code, w.Body.String())
+	}
+}
+
+func nextReviewEntry(t *testing.T, entries <-chan RequestLogEntry) RequestLogEntry {
+	t.Helper()
+	select {
+	case entry := <-entries:
+		return entry
+	case <-time.After(3 * time.Second):
+		t.Fatal("request was not recorded")
+		return RequestLogEntry{}
+	}
+}
+
+func TestBillingToolLoopAcrossProtocols(t *testing.T) {
+	for _, endpoint := range []string{"/v1/chat/completions", "/v1/responses"} {
+		for _, model := range []string{"chat-model", "responses-model"} {
+			for _, stream := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/stream=%v", endpoint, model, stream), func(t *testing.T) {
+					var calls atomic.Int32
+					gw, accountID, entries, finishes := newBillingReviewGateway(t, func(w http.ResponseWriter, r *http.Request) {
+						first := calls.Add(1) == 1
+						w.Header().Set("Content-Type", "text/event-stream")
+						if r.URL.Path == "/chat/completions" {
+							if first {
+								_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Planning\",\"tool_calls\":[{\"index\":0,\"id\":\"call_review\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+							} else {
+								_, _ = io.WriteString(w, "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+							}
+							return
+						}
+						if first {
+							_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Planning\"}\n\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_review\",\"type\":\"function_call\",\"call_id\":\"call_review\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{}\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_review_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"id\":\"fc_review\",\"type\":\"function_call\",\"call_id\":\"call_review\",\"name\":\"lookup\",\"arguments\":\"{}\"}]}}\n\n")
+						} else {
+							_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Done\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_review_2\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done\"}]}]}}\n\n")
+						}
+					})
+					body := map[string]any{"model": model, "stream": stream}
+					if endpoint == "/v1/responses" {
+						body["input"] = "Find a record"
+					} else {
+						body["messages"] = []map[string]any{{"role": "user", "content": "Find a record"}}
+					}
+					reviewRequest(t, gw, accountID, endpoint, body)
+					first := nextReviewEntry(t, entries)
+					if first.InputText != "Find a record" || first.OutputText != "Planning" || len(first.ToolCalls) != 1 || first.ToolCalls[0].ID != "call_review" || first.ToolCalls[0].Arguments != "{}" {
+						t.Fatalf("first-turn telemetry: %+v", first)
+					}
+					select {
+					case finish := <-finishes:
+						t.Fatalf("tool round closed before continuation: %v", finish)
+					default:
+					}
+					if endpoint == "/v1/responses" {
+						body["input"] = []map[string]any{
+							{"role": "user", "content": "Find a record"},
+							{"type": "function_call", "call_id": "call_review", "name": "lookup", "arguments": "{}"},
+							{"type": "function_call_output", "call_id": "call_review", "output": "found"},
+						}
+					} else {
+						body["messages"] = []map[string]any{
+							{"role": "user", "content": "Find a record"},
+							{"role": "assistant", "tool_calls": []map[string]any{{"id": "call_review", "type": "function", "function": map[string]any{"name": "lookup", "arguments": "{}"}}}},
+							{"role": "tool", "tool_call_id": "call_review", "content": "found"},
+						}
+					}
+					reviewRequest(t, gw, accountID, endpoint, body)
+					second := nextReviewEntry(t, entries)
+					if second.RunID != first.RunID || second.SessionID != first.SessionID || second.OutputText != "Done" || len(second.ToolResults) != 1 {
+						t.Fatalf("continuation did not reuse round or telemetry: first=%+v second=%+v", first, second)
+					}
+					select {
+					case finish := <-finishes:
+						if finish["rootRunId"] != first.RunID || finish["status"] != "completed" {
+							t.Fatalf("finish = %v", finish)
+						}
+					case <-time.After(3 * time.Second):
+						t.Fatal("completed tool round was never closed")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestGatewayFailureRetainsSettlementContext(t *testing.T) {
+	for _, status := range []int{statusClientClosedRequest, http.StatusBadGateway} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			gw, accountID, entries, finishes := newBillingReviewGateway(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadGateway)
+			})
+			tel := reqTelemetry{RunID: bohrium.NewCanonicalUUID(), SessionID: bohrium.NewCanonicalUUID(), CallID: bohrium.NewCanonicalUUID()}
+			ctx := WithCallerKeyIdentity(context.Background(), "review-key", "Review")
+			start := time.Now().Add(-time.Second)
+			gw.recordFailure(ctx, "/v1/chat/completions", "chat_completions", "chat-model", accountID, "Review", "direct", true, status, start, "interrupted", tel)
+			entry := nextReviewEntry(t, entries)
+			if entry.SessionID != tel.SessionID || entry.CallID != tel.CallID || entry.PhotonState != store.PhotonStatePending || !entry.CreatedAt.Equal(start) {
+				t.Fatalf("failure lost billing context: %+v", entry)
+			}
+			select {
+			case finish := <-finishes:
+				want := "failed"
+				if status == statusClientClosedRequest {
+					want = "cancelled"
+				}
+				if finish["status"] != want || finish["failedCallId"] != tel.CallID {
+					t.Fatalf("finish = %v, want status %s", finish, want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("failed request never finished its round")
+			}
+		})
+	}
+}
+
+func TestPhotonTrackerOrdersTitleBeforeContinuationFinish(t *testing.T) {
+	titleStarted := make(chan struct{})
+	releaseTitle := make(chan struct{})
+	defer func() {
+		select {
+		case <-releaseTitle:
+		default:
+			close(releaseTitle)
+		}
+	}()
+	gw, accountID, _, finishes := newBillingReviewGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		close(titleStarted)
+		select {
+		case <-releaseTitle:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Review title\"}\n\n")
+	})
+	if _, err := gw.cfg.Update(func(cfg *config.Config) error {
+		enabled := true
+		cfg.Gateway.SessionTitle = &enabled
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runID, sessionID := bohrium.NewCanonicalUUID(), bohrium.NewCanonicalUUID()
+	gw.respDir.RecordRequest(RequestLogEntry{
+		ID: "title-first", APIKeyID: "review-key", AccountID: accountID, Status: http.StatusOK,
+		RunID: runID, SessionID: sessionID, FirstTurn: true, TitlePrompt: "Find a record",
+		ToolCalls: []ToolCallRecord{{ID: "call_review", Name: "lookup", Arguments: "{}"}},
+	})
+	select {
+	case <-titleStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("title call never started")
+	}
+	gw.respDir.RecordRequest(RequestLogEntry{
+		ID: "title-last", APIKeyID: "review-key", AccountID: accountID, Status: http.StatusOK,
+		RunID: runID, SessionID: sessionID,
+	})
+	select {
+	case finish := <-finishes:
+		t.Fatalf("round closed before the title finished: %v", finish)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(releaseTitle)
+	select {
+	case finish := <-finishes:
+		if finish["rootRunId"] != runID || finish["status"] != "completed" {
+			t.Fatalf("finish = %v", finish)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("continuation never closed its round after the title finished")
+	}
+}
+
+func TestPhotonTrackerResumePreservesKnownCost(t *testing.T) {
+	gw, accountID, _, _ := newBillingReviewGateway(t, func(w http.ResponseWriter, r *http.Request) {})
+	if err := gw.mgr.Store().RecordGatewayUsage(store.GatewayUsageRecord{
+		ID: "resume-priced", APIKeyID: "review-key", AccountID: accountID, RunID: "review-run",
+		PhotonState: store.PhotonStatePriced, PhotonCost: 0.25,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 501; i++ {
+		if err := gw.mgr.Store().RecordGatewayUsage(store.GatewayUsageRecord{
+			ID: fmt.Sprintf("resume-pending-%d", i), APIKeyID: "review-key", AccountID: accountID,
+			RunID: bohrium.NewCanonicalUUID(), PhotonState: store.PhotonStatePending,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tracker := newPhotonTracker(gw.mgr, gw.cfg)
+	defer tracker.Stop()
+	tracker.ResumePending()
+	tracker.mu.Lock()
+	item := tracker.pending["resume-priced"]
+	known := item != nil && item.LastCost == 0.25 && item.LastState == store.PhotonStatePriced
+	recovered := len(tracker.pending)
+	tracker.mu.Unlock()
+	if !known {
+		t.Fatal("resume lost persisted cost or state")
+	}
+	if recovered != 502 {
+		t.Fatalf("resumed %d unresolved requests, want 502", recovered)
+	}
+}
+
+func TestPhotonTrackerPreservesZeroPricingAtDeadline(t *testing.T) {
+	gw, accountID, _, _ := newBillingReviewGateway(t, func(w http.ResponseWriter, r *http.Request) {})
+	if err := gw.mgr.Store().RecordGatewayUsage(store.GatewayUsageRecord{
+		ID: "review-priced", APIKeyID: "review-key", AccountID: accountID, RunID: "review-run", PhotonState: store.PhotonStatePriced,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tracker := newPhotonTracker(gw.mgr, gw.cfg)
+	defer tracker.Stop()
+	item := &photonPending{RequestID: "review-priced", APIKeyID: "review-key", RunID: "review-run", LastState: store.PhotonStatePriced, Deadline: time.Now().Add(-time.Second)}
+	tracker.scheduleRetry([]*photonPending{item}, time.Now())
+	page, err := gw.mgr.Store().ListGatewayUsageLogs(store.UsageLogsQueryOptions{Page: 1, PageSize: 10})
+	if err != nil || len(page.Items) != 1 || page.Items[0].PhotonState != store.PhotonStatePriced {
+		t.Fatalf("zero-priced row degraded at deadline: page=%+v error=%v", page, err)
+	}
+}

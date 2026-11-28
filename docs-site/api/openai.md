@@ -4,7 +4,7 @@
 
 ## 多账号路由池与余额加权粘性绑定（SQLite）
 
-- **严格手动入池（默认不入池）**：所有新登录的账号（包括从旧版 `data/state.json` 自动迁移的历史账号）均默认 `poolEnabled = false`，**不会**自动参与 OpenAI 路由。必须在 Web 控制台「OpenAI 路由池」的双列面板中手动将账号拖入右侧「已入池」，该账号才会承载模型调用流量。若路由池为空，模型列表与生成端点将返回 HTTP `503`（`error.code = "empty_pool"`）；`/v1/user/balance` 仅读取当前 Key 的本地额度，不依赖路由池。
+- **严格手动入池（默认不入池）**：所有新登录的账号（包括从旧版 `data/state.json` 自动迁移的历史账号）均默认 `poolEnabled = false`，**不会**自动参与 OpenAI 路由。必须在 Web 控制台「OpenAI 路由池」的双列面板中手动将账号拖入右侧「已入池」，该账号才会承载模型调用流量。若路由池为空，模型列表与生成端点将返回 HTTP `503`（`error.code = "empty_pool"`）；`/v1/user/balance` 按当前 Key 的限额类型回报余额，不读取池内账号明细，仅在 Key 完全未设限额时以路由池当前可用总光子数作为余额。
 - **余额加权概率选路**：新会话到来时，路由器仅从已入池且健康（未过期、未处于 402/401 冷却期）的账号中按有效余额 $B_i = \max(0, \text{photon\_balance}_i + \text{org\_balance}_i)$ 进行线性加权随机采样（$P_i = B_i / \sum_j B_j$）——余额越高的账号被绑定到新会话的概率越大。
 - **SQLite 7 天硬上限粘性绑定**：选中账号后，网关将 `session_hash → (account_id, scix_session_id, expires_at)` 写入 `data/bohrium.db` 的 `session_bindings` 表，同一对话后续轮次复用同一账号与独立 `storeId`/`sessionId`。每条绑定最长缓存 **7 天**（硬上限 `created_at + 7d`，不滑动续期），到期自动失效并由后台每小时物理清理；亦可在控制台实时查看与手动解绑。
 - **首字节前无感故障转移与重绑**：若某会话已绑定的账号被移出池、发生 401 Token 失效或 402 光子不足，只要尚未向客户端写出首个响应字节，网关会自动将异常账号标记为过期/余额不足（30 分钟冷却），按剩余健康池账号余额权重重新采样、更新 SQLite 绑定关系并透明重试，响应头 `X-Bohrium-Routing-Mode` 会体现 `new_bind` / `bound` / `rebound`。
@@ -40,7 +40,9 @@ Bohrium 上游对不同模型限定了原生端点：
 - `Authorization: Bearer sk-brm-...`
 - `x-api-key: sk-brm-...` 或 `api-key: sk-brm-...`
 
-每个 Key 可独立设置默认模型、模型白名单、滑动 60 秒请求上限、最大在途并发、RFC3339 过期时间、累计 Token 额度与每日 Token 额度；数值 `0` 表示对应限制不启用，过期时间为空表示永不过期。最终可调用范围为全局启用模型与 Key 白名单的交集，模型列表和实际调用使用同一限制。累计用量在 SQLite 中使用独立计数表保存，清理分析日志不会恢复已消耗额度；每日额度按调度器时区的自然日计算。
+每个 Key 可独立设置默认模型、模型白名单、滑动 60 秒请求上限、最大在途并发、RFC3339 过期时间、累计 Token 额度、每日 Token 额度与光子积分限额（`photonQuota`，整数，`0` 表示不限）；数值 `0` 表示对应限制不启用，过期时间为空表示永不过期。最终可调用范围为全局启用模型与 Key 白名单的交集，模型列表和实际调用使用同一限制。累计用量在 SQLite 中使用独立计数表保存，清理分析日志不会恢复已消耗额度；每日额度按调度器时区的自然日计算。
+
+限额类型按 Key 三选一（**不限**、**Token** 或**光子积分**），同一时刻仅有一种生效：设置 `photonQuota > 0` 会自动清零累计/每日 Token 额度，光子限额生效期间提交 Token 额度返回 HTTP `400`，配置文件同时写入两者时以光子限额为准。光子消耗按同一 Key 的计费轮次累计（同轮多条请求共用金额，其余请求标记 `shared`），状态区分已结算整数（`settled`）、小数定价（`priced`）、结算中（`pending`）与未知定价（`unknown`）。
 
 ## 端点一览
 
@@ -48,7 +50,7 @@ Bohrium 上游对不同模型限定了原生端点：
 | --- | --- | --- |
 | `GET` | `/v1/models` | 按 OpenAI 标准列表格式（`object` + `data`）返回当前已启用的模型，并附带 OpenRouter 与多客户端兼容扩展字段 |
 | `GET` | `/v1/models/{id}` | 按模型 ID、`scix/<id>` 或显示名别名（如 `DeepSeek-V4-Pro`）查询单个模型的完整元数据 |
-| `GET` | `/v1/user/balance` | CC Switch 通用余额接口；返回当前 API Key 的有效剩余 Token（累计与当日额度取较小可用值）、用量与额度明细；旧 `/v1/balance` 为同语义兼容别名 |
+| `GET` | `/v1/user/balance` | CC Switch 通用余额接口；Token 限额下以 `TOKEN` 为单位返回累计与当日额度取小后的有效剩余，光子限额下以 `PHOTON` 为单位返回剩余光子及 `photon_limit`/`photon_used`/`photon_remaining`，未设限额时以 `PHOTON` 为单位返回路由池可用总光子数 |
 | `POST` | `/v1/chat/completions` | 完整 Chat Completions（SSE/非流式、工具调用、`reasoning_effort`、多模态图像、`response_format`） |
 | `POST` | `/v1/responses` | 完整 Responses API（SSE/非流式、`instructions`、`input` 项数组、工具调用、推理、视觉、`previous_response_id`） |
 | `GET` | `/v1/responses/{id}` | 获取已存储的响应对象 |
@@ -68,14 +70,22 @@ Bohrium 上游对不同模型限定了原生端点：
 
 ### 查询当前 Key 余额（`GET /v1/user/balance`）
 
-该端点兼容 CC Switch 通用模板的 `{{baseUrl}}/user/balance` 路径。`balance` 是当前 Key 的有效剩余 Token：同时设置累计与每日额度时取两者剩余量的较小值；两类额度均不限时返回 `balance: -1` 与 `unlimited: true`。响应同时包含 `quota.limit/used/remaining`、`quota.daily_limit/daily_used/daily_remaining`、`unit: "TOKEN"` 和 `balance_infos`，不再向客户端暴露池内账号余额。
+该端点兼容 CC Switch 通用模板的 `{{baseUrl}}/user/balance` 路径，按当前 Key 生效的限额类型返回三种语义之一，`unit` 与 `currency` 随之切换；响应仅描述当前 Key 的额度，不向客户端暴露池内各账号的余额明细。
+
+| 限额类型 | `unit` / `currency` | `balance` 含义 | `quota` 主要字段 |
+| --- | --- | --- | --- |
+| Token（累计 / 每日额度） | `TOKEN` | 累计剩余与每日剩余中的较小值；未设置的维度不参与比较 | `limit`/`used`/`remaining`、`daily_limit`/`daily_used`/`daily_remaining`、`effective_remaining` |
+| 光子积分 | `PHOTON` | 剩余光子，向上取整为整数 | `photon_limit`/`photon_used`/`photon_remaining` |
+| 不限（两类额度均为 `0`） | `PHOTON` | 路由池当前可用总光子数（向下取整），与 `pool_total` 相同 | `unlimited`（其余数值字段为 `0`） |
 
 ```bash
 curl http://127.0.0.1:8788/v1/user/balance \
   -H "Authorization: Bearer sk-brm-YOUR_KEY"
 ```
 
-有限额度示例响应：
+以下示例省略了当前限额类型不适用的 `quota` 字段：两类额度互斥，未生效一类的数值字段在响应中恒为 `0`。
+
+Token 限额示例响应：
 
 ```json
 {
@@ -100,6 +110,76 @@ curl http://127.0.0.1:8788/v1/user/balance \
   }
 }
 ```
+
+光子积分限额示例响应（`photonQuota: 100`，已累计消耗 12.5 光子）：
+
+```json
+{
+  "object": "balance",
+  "is_active": true,
+  "is_available": true,
+  "balance": 88,
+  "currency": "PHOTON",
+  "unit": "PHOTON",
+  "unlimited": false,
+  "pool_total": 52310,
+  "api_key_id": "key_...",
+  "api_key_name": "Photon Key",
+  "quota": {
+    "unit": "PHOTON",
+    "photon_limit": 100,
+    "photon_used": 12.5,
+    "photon_remaining": 87.5,
+    "unlimited": false
+  },
+  "balance_infos": [
+    {
+      "currency": "PHOTON",
+      "total_balance": "88",
+      "granted_balance": "100",
+      "topped_up_balance": "0"
+    }
+  ],
+  "fetched_at": "2026-01-01T00:00:00Z"
+}
+```
+
+未设限额示例响应（余额取自路由池，不再返回 `-1`）：
+
+```json
+{
+  "object": "balance",
+  "is_active": true,
+  "is_available": true,
+  "balance": 52310,
+  "currency": "PHOTON",
+  "unit": "PHOTON",
+  "unlimited": true,
+  "pool_total": 52310,
+  "api_key_id": "key_...",
+  "api_key_name": "Unlimited Key",
+  "quota": {
+    "unit": "PHOTON",
+    "unlimited": true
+  },
+  "balance_infos": [
+    {
+      "currency": "PHOTON",
+      "total_balance": "52310",
+      "granted_balance": "0",
+      "topped_up_balance": "0"
+    }
+  ],
+  "fetched_at": "2026-01-01T00:00:00Z"
+}
+```
+
+补充说明：
+
+- 光子模式下 `balance` 为向上取整后的整数，仅为便于客户端展示；判断是否仍有剩余额度以 `quota.photon_remaining` 为准。
+- 网关按根轮次（`run`）结算并追踪原生光子账单：工具续跑复用同一轮，待工具结果返回并完成后统一结算；同一 Key 的同轮费用只累计一次（其余请求标记 `shared`），已知零额计为 `priced` / `settled`，与未取到定价的 `unknown` 严格区分。
+- 清理分析日志不会重置 Key 累计光子总额；服务重启可从保留日志恢复待查询账单，未持久化完成的后台结算或同步任务不跨重启重放。
+- 未设限额时余额随路由池可用总光子变动（路由池为空时返回 `0`）；该端点要求携带具体 API Key，匿名调用返回 HTTP `400`（`api_key_required`）。
 
 ### Chat Completions（流式 + 推理 + 工具调用）
 
@@ -170,3 +250,11 @@ resp = client.responses.create(
 )
 print(resp.output_text)
 ```
+
+## 可选同步与遥测开关
+
+以下能力默认开启，可通过配置文件（`gateway` 字段）或环境变量独立关闭：
+
+- `BOHRIUM_GATEWAY_SESSION_MIRROR`（`gateway.sessionMirror`，默认 `true`）：是否将网关会话同步写入当前账号的只读会话镜像。
+- `BOHRIUM_GATEWAY_SESSION_TITLE`（`gateway.sessionTitle`，默认 `true`）：是否在会话首轮自动生成标题（如调用标题模型，其费用计入同一计费轮次；未启用或失败时回退为截断首句）。
+- `BOHRIUM_GATEWAY_OTLP_TRACES`（`gateway.otlpTraces`，默认 `true`）：是否上报请求与工具调用的 OTLP 轨迹。

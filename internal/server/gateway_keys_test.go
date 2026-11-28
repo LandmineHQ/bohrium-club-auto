@@ -145,3 +145,63 @@ func TestGatewayKeyPolicyAdminLifecycle(t *testing.T) {
 		t.Fatalf("deleting key must preserve audit counters, total=%d err=%v", total, err)
 	}
 }
+
+func TestGatewayAPIKeyQuotaModesAreMutuallyExclusive(t *testing.T) {
+	now := time.Now().UTC()
+
+	// Switching to photon quota clears token quotas in the same mutation.
+	switching := config.APIKey{ID: "k1", Name: "k1", TokenQuota: 1000, DailyTokenQuota: 500}
+	photon := int64(50)
+	if err := applyGatewayAPIKeyRequest(&switching, gatewayAPIKeyRequest{PhotonQuota: &photon}, now); err != nil {
+		t.Fatalf("apply photon quota: %v", err)
+	}
+	if switching.PhotonQuota != 50 || switching.TokenQuota != 0 || switching.DailyTokenQuota != 0 {
+		t.Fatalf("photon switch must clear token quotas: %+v", switching)
+	}
+	if switching.QuotaUnit() != config.QuotaUnitPhoton {
+		t.Fatalf("unit = %q, want PHOTON", switching.QuotaUnit())
+	}
+
+	// Adding a token quota while a photon quota is active must be rejected.
+	token := int64(1000)
+	conflict := config.APIKey{ID: "k2", Name: "k2", PhotonQuota: 50}
+	if err := applyGatewayAPIKeyRequest(&conflict, gatewayAPIKeyRequest{TokenQuota: &token}, now); err == nil {
+		t.Fatal("expected mutual exclusion error when adding token quota to a photon-limited key")
+	}
+
+	// Negative photon quota is rejected.
+	negative := int64(-1)
+	if err := applyGatewayAPIKeyRequest(&config.APIKey{ID: "k3", Name: "k3"}, gatewayAPIKeyRequest{PhotonQuota: &negative}, now); err == nil {
+		t.Fatal("expected error for negative photon quota")
+	}
+
+	// Clearing the photon quota returns the key to unlimited mode.
+	zero := int64(0)
+	cleared := config.APIKey{ID: "k4", Name: "k4", PhotonQuota: 50}
+	if err := applyGatewayAPIKeyRequest(&cleared, gatewayAPIKeyRequest{PhotonQuota: &zero}, now); err != nil {
+		t.Fatalf("clear photon quota: %v", err)
+	}
+	if cleared.QuotaUnit() != "" {
+		t.Fatalf("cleared key unit = %q, want unlimited", cleared.QuotaUnit())
+	}
+
+	for _, request := range []gatewayAPIKeyRequest{
+		{PhotonQuota: &photon, TokenQuota: &token},
+		{PhotonQuota: &photon, DailyTokenQuota: &token},
+	} {
+		key := config.APIKey{ID: "mixed", TokenQuota: 10}
+		if err := applyGatewayAPIKeyRequest(&key, request, now); err == nil || !strings.Contains(err.Error(), "互斥") {
+			t.Fatalf("simultaneously submitted quota units must be rejected: %v", err)
+		}
+		if key.PhotonQuota != 0 || key.TokenQuota != 10 {
+			t.Fatalf("rejected conflict mutated key: %+v", key)
+		}
+	}
+	toToken := config.APIKey{PhotonQuota: 50}
+	if err := applyGatewayAPIKeyRequest(&toToken, gatewayAPIKeyRequest{PhotonQuota: &zero, TokenQuota: &token}, now); err != nil {
+		t.Fatalf("explicit switch to tokens: %v", err)
+	}
+	if toToken.QuotaUnit() != config.QuotaUnitToken || toToken.PhotonQuota != 0 || toToken.TokenQuota != token {
+		t.Fatalf("wrong switched quota: %+v", toToken)
+	}
+}

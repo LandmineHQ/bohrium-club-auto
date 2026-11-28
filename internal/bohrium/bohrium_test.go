@@ -248,7 +248,10 @@ func TestRunAllTasksIncludingDesktopClientAndImmediateCancel(t *testing.T) {
 			return
 		case "/chat/completions":
 			desktopLLMCalls++
-			addSchemaErr(checkExactKeys("POST /chat/completions query", queryKeys(r.URL.Query()), nil))
+			addSchemaErr(checkExactKeys("POST /chat/completions query", queryKeys(r.URL.Query()), []string{"tag"}))
+			if got := r.URL.Query().Get("tag"); got != "shrimp-brain-v2" {
+				addSchemaErr("POST /chat/completions tag=" + got + ", want shrimp-brain-v2")
+			}
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			addSchemaErr(checkExactKeys("POST /chat/completions body", mapKeys(body), []string{
@@ -749,10 +752,10 @@ func TestWaitForReaderDocumentReadyStatusDrivenPolling(t *testing.T) {
 
 	// Case 1: upgrade_required -> preparing -> transient 502 -> processing -> ready (no timeout)
 	var (
-		mu         sync.Mutex
-		postCalls  int
-		getCalls   int
-		statusSeq  = []string{"preparing", "502", "processing", "ready"}
+		mu        sync.Mutex
+		postCalls int
+		getCalls  int
+		statusSeq = []string{"preparing", "502", "processing", "ready"}
 	)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -903,9 +906,9 @@ func TestUploadReaderPDFRetryAndMD5Dedup(t *testing.T) {
 
 	// Case 2: First upload returns 503 after data already landed; retry precheck sees fileExist=true and skips re-upload.
 	var (
-		mp2   int
-		up2   int
-		url2  string
+		mp2  int
+		up2  int
+		url2 string
 	)
 	ts2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()

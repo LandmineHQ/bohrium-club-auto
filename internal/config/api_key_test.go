@@ -33,3 +33,19 @@ func TestAPIKeyPolicyNormalizationAndExpiration(t *testing.T) {
 		t.Fatal("future expiration must remain active")
 	}
 }
+
+func TestGatewaySidecarConfigSnapshotsAreIndependent(t *testing.T) {
+	enabled := true
+	src := Config{Gateway: GatewayConfig{SessionMirror: &enabled, SessionTitle: &enabled, Traces: &enabled}}
+	cp := cloneConfig(src)
+	*cp.Gateway.SessionMirror = false
+	*cp.Gateway.SessionTitle = false
+	*cp.Gateway.Traces = false
+	if !src.Gateway.SessionMirrorEnabled() || !src.Gateway.SessionTitleEnabled() || !src.Gateway.TracesEnabled() {
+		t.Fatal("mutating a config snapshot changed the live sidecar switches")
+	}
+	defaults := cloneConfig(Config{})
+	if !defaults.Gateway.SessionMirrorEnabled() || !defaults.Gateway.SessionTitleEnabled() || !defaults.Gateway.TracesEnabled() {
+		t.Fatal("omitted sidecar switches must remain enabled")
+	}
+}

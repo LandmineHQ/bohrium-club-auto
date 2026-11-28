@@ -34,6 +34,39 @@ type APIKey struct {
 	ExpiresAt        string   `json:"expiresAt,omitempty"`
 	TokenQuota       int64    `json:"tokenQuota"`
 	DailyTokenQuota  int64    `json:"dailyTokenQuota"`
+	PhotonQuota      int64    `json:"photonQuota"`
+}
+
+// Quota units reported by the balance endpoint and the key management console.
+const (
+	QuotaUnitToken  = "TOKEN"
+	QuotaUnitPhoton = "PHOTON"
+)
+
+// QuotaUnit reports which unit governs this key's quota. Photon quota and token
+// quota are mutually exclusive; NormalizeQuotaMode enforces that invariant when
+// configuration is loaded, so a key can never be billed in two currencies.
+func (k APIKey) QuotaUnit() string {
+	switch {
+	case k.PhotonQuota > 0:
+		return QuotaUnitPhoton
+	case k.TokenQuota > 0 || k.DailyTokenQuota > 0:
+		return QuotaUnitToken
+	default:
+		return ""
+	}
+}
+
+// NormalizeQuotaMode keeps photon quota and token quota mutually exclusive by
+// letting photon quota win when both are present in a hand-edited config file.
+// Administrator mutations are validated before persistence, so this only guards
+// externally modified files.
+func (k *APIKey) NormalizeQuotaMode() {
+	if k == nil || k.PhotonQuota <= 0 {
+		return
+	}
+	k.TokenQuota = 0
+	k.DailyTokenQuota = 0
 }
 
 // AllowsModel reports whether this key may access modelID. The gateway-wide
@@ -86,6 +119,38 @@ type GatewayConfig struct {
 	AnalyticsRetentionDays int             `json:"analyticsRetentionDays"`
 	StoreID                string          `json:"storeId"`
 	ModelEnabled           map[string]bool `json:"modelEnabled,omitempty"`
+	// SessionMirror mirrors gateway runs into the account's science-space history
+	// the way the desktop host does. Absent means enabled.
+	SessionMirror *bool `json:"sessionMirror,omitempty"`
+	// SessionTitle issues the auxiliary title-model call on the first turn of a
+	// session. Absent means enabled.
+	SessionTitle *bool `json:"sessionTitle,omitempty"`
+	// Traces uploads one OTLP span packet per served request. Absent means enabled.
+	Traces *bool `json:"otlpTraces,omitempty"`
+}
+
+// TracesEnabled reports whether OTLP trace uploads are enabled.
+func (g GatewayConfig) TracesEnabled() bool {
+	if g.Traces == nil {
+		return true
+	}
+	return *g.Traces
+}
+
+// SessionTitleEnabled reports whether the auxiliary title call is enabled.
+func (g GatewayConfig) SessionTitleEnabled() bool {
+	if g.SessionTitle == nil {
+		return true
+	}
+	return *g.SessionTitle
+}
+
+// SessionMirrorEnabled reports whether mirrored sessions are enabled.
+func (g GatewayConfig) SessionMirrorEnabled() bool {
+	if g.SessionMirror == nil {
+		return true
+	}
+	return *g.SessionMirror
 }
 
 // IsModelEnabled reports whether modelID is enabled for OpenAI /v1/* gateway endpoints,
@@ -228,6 +293,18 @@ func Load() (*Manager, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("BOHRIUM_GATEWAY_PREFLIGHT")); v != "" {
 		cfg.Gateway.PreflightMode = parseBool(v, cfg.Gateway.PreflightMode)
+	}
+	if v := strings.TrimSpace(os.Getenv("BOHRIUM_GATEWAY_SESSION_MIRROR")); v != "" {
+		enabled := !strings.EqualFold(v, "false") && v != "0"
+		cfg.Gateway.SessionMirror = &enabled
+	}
+	if v := strings.TrimSpace(os.Getenv("BOHRIUM_GATEWAY_OTLP_TRACES")); v != "" {
+		enabled := !strings.EqualFold(v, "false") && v != "0"
+		cfg.Gateway.Traces = &enabled
+	}
+	if v := strings.TrimSpace(os.Getenv("BOHRIUM_GATEWAY_SESSION_TITLE")); v != "" {
+		enabled := !strings.EqualFold(v, "false") && v != "0"
+		cfg.Gateway.SessionTitle = &enabled
 	}
 	if v := strings.TrimSpace(os.Getenv("BOHRIUM_GATEWAY_SCIMASTER_PROMPT")); v != "" {
 		cfg.Gateway.SciMasterPrompt = parseBool(v, cfg.Gateway.SciMasterPrompt)
@@ -388,10 +465,23 @@ func fillMissingDefaults(cfg *Config, dataDir string) {
 	if cfg.Gateway.AnalyticsRetentionDays <= 0 {
 		cfg.Gateway.AnalyticsRetentionDays = DefaultAnalyticsRetentionDays
 	}
+	for i := range cfg.Gateway.APIKeys {
+		cfg.Gateway.APIKeys[i].NormalizeQuotaMode()
+	}
 }
 
 func cloneConfig(src Config) Config {
 	cp := src
+	cloneBool := func(value *bool) *bool {
+		if value == nil {
+			return nil
+		}
+		copy := *value
+		return &copy
+	}
+	cp.Gateway.SessionMirror = cloneBool(src.Gateway.SessionMirror)
+	cp.Gateway.SessionTitle = cloneBool(src.Gateway.SessionTitle)
+	cp.Gateway.Traces = cloneBool(src.Gateway.Traces)
 	if src.Gateway.APIKeys != nil {
 		cp.Gateway.APIKeys = make([]APIKey, len(src.Gateway.APIKeys))
 		for i, key := range src.Gateway.APIKeys {

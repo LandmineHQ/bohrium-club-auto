@@ -1,9 +1,11 @@
 package openai
 
 import (
+	"strings"
 	"sync"
 	"time"
 
+	"bohrium-club-auto/internal/config"
 	"bohrium-club-auto/internal/store"
 )
 
@@ -14,38 +16,54 @@ type StoredResponse = store.ResponseRecord
 
 // RequestLogEntry captures a detailed record of a gateway API call for dashboard visibility & SQLite analytics.
 type RequestLogEntry struct {
-	ID               string    `json:"id"`
-	Timestamp        time.Time `json:"timestamp"`
-	APIKeyID         string    `json:"apiKeyId,omitempty"`
-	APIKeyName       string    `json:"apiKeyName,omitempty"`
-	Endpoint         string    `json:"endpoint"` // "/v1/chat/completions" | "/v1/responses"
-	UpstreamAPI      string    `json:"upstreamApi"`
-	Bridged          bool      `json:"bridged,omitempty"`
-	Model            string    `json:"model"`
-	RequestedModel   string    `json:"requestedModel,omitempty"`
-	ReasoningEffort  string    `json:"reasoningEffort,omitempty"`
-	AccountID        string    `json:"accountId,omitempty"`
-	AccountLabel     string    `json:"accountLabel,omitempty"`
-	RoutingMode      string    `json:"routingMode,omitempty"` // "bound" | "new_bind" | "rebound" | "direct"
-	SessionHash      string    `json:"sessionHash,omitempty"`
-	RequestID        string    `json:"requestId,omitempty"`
-	ClientIP         string    `json:"clientIp,omitempty"`
-	UserAgent        string    `json:"userAgent,omitempty"`
-	Stream           bool      `json:"stream"`
-	HasTools         bool      `json:"hasTools,omitempty"`
-	HasVision        bool      `json:"hasVision,omitempty"`
-	PreflightMode    string    `json:"preflightMode,omitempty"` // "preflight" | "tool_skip" | "disabled"
-	SciMasterPrompt  bool      `json:"sciMasterPrompt,omitempty"`
-	UsageMultiplier  float64   `json:"usageMultiplier,omitempty"`
-	WeightedTokens   float64   `json:"weightedTokens,omitempty"`
-	Status           int       `json:"status"`
-	FirstTokenMs     int64     `json:"firstTokenMs,omitempty"`
-	DurationMs       int64     `json:"durationMs"`
-	PromptTokens     int64     `json:"promptTokens"`
-	CompletionTokens int64     `json:"completionTokens"`
-	ReasoningTokens  int64     `json:"reasoningTokens"`
-	CachedTokens     int64     `json:"cachedTokens"`
-	Error            string    `json:"error,omitempty"`
+	ID               string           `json:"id"`
+	Timestamp        time.Time        `json:"timestamp"`
+	APIKeyID         string           `json:"apiKeyId,omitempty"`
+	APIKeyName       string           `json:"apiKeyName,omitempty"`
+	Endpoint         string           `json:"endpoint"` // "/v1/chat/completions" | "/v1/responses"
+	UpstreamAPI      string           `json:"upstreamApi"`
+	Bridged          bool             `json:"bridged,omitempty"`
+	Model            string           `json:"model"`
+	RequestedModel   string           `json:"requestedModel,omitempty"`
+	ReasoningEffort  string           `json:"reasoningEffort,omitempty"`
+	AccountID        string           `json:"accountId,omitempty"`
+	AccountLabel     string           `json:"accountLabel,omitempty"`
+	RoutingMode      string           `json:"routingMode,omitempty"` // "bound" | "new_bind" | "rebound" | "direct"
+	SessionHash      string           `json:"sessionHash,omitempty"`
+	RequestID        string           `json:"requestId,omitempty"`
+	ClientIP         string           `json:"clientIp,omitempty"`
+	UserAgent        string           `json:"userAgent,omitempty"`
+	Stream           bool             `json:"stream"`
+	HasTools         bool             `json:"hasTools,omitempty"`
+	HasVision        bool             `json:"hasVision,omitempty"`
+	PreflightMode    string           `json:"preflightMode,omitempty"` // "preflight" | "tool_skip" | "disabled"
+	SciMasterPrompt  bool             `json:"sciMasterPrompt,omitempty"`
+	UsageMultiplier  float64          `json:"usageMultiplier,omitempty"`
+	WeightedTokens   float64          `json:"weightedTokens,omitempty"`
+	Status           int              `json:"status"`
+	FirstTokenMs     int64            `json:"firstTokenMs,omitempty"`
+	DurationMs       int64            `json:"durationMs"`
+	PromptTokens     int64            `json:"promptTokens"`
+	CompletionTokens int64            `json:"completionTokens"`
+	ReasoningTokens  int64            `json:"reasoningTokens"`
+	CachedTokens     int64            `json:"cachedTokens"`
+	RunID            string           `json:"runId,omitempty"`
+	SessionID        string           `json:"sessionId,omitempty"`
+	CallID           string           `json:"callId,omitempty"`
+	FirstTurn        bool             `json:"firstTurn,omitempty"`
+	CreatedAt        time.Time        `json:"createdAt,omitempty"`
+	Traceparent      string           `json:"-"`
+	EndedAt          time.Time        `json:"-"`
+	InputText        string           `json:"-"`
+	OutputText       string           `json:"-"`
+	ReasoningText    string           `json:"-"`
+	FinishReason     string           `json:"finishReason,omitempty"`
+	ToolCalls        []ToolCallRecord `json:"-"`
+	ToolResults      []ToolResult     `json:"-"`
+	TitlePrompt      string           `json:"-"`
+	PhotonCost       float64          `json:"photonCost,omitempty"`
+	PhotonState      string           `json:"photonState,omitempty"`
+	Error            string           `json:"error,omitempty"`
 }
 
 // StatsSnapshot summarizes gateway traffic since server boot.
@@ -72,6 +90,10 @@ type ResponseStore struct {
 	stats       StatsSnapshot
 	modelCounts map[string]int64
 	recent      []RequestLogEntry
+
+	// onRecorded runs after a request row is persisted so the photon tracker can
+	// resolve per-request cost without changing every call site.
+	onRecorded func(RequestLogEntry)
 }
 
 // OpenResponseStore wraps the shared SQLite store for Responses API persistence and live telemetry.
@@ -115,6 +137,9 @@ func OpenResponseStore(st *store.Store) *ResponseStore {
 				CompletionTokens: rec.CompletionTokens,
 				ReasoningTokens:  rec.ReasoningTokens,
 				CachedTokens:     rec.CachedTokens,
+				RunID:            rec.RunID,
+				PhotonCost:       rec.PhotonCost,
+				PhotonState:      rec.PhotonState,
 				Error:            rec.Error,
 			})
 		}
@@ -233,9 +258,24 @@ func (rs *ResponseStore) RecordRequest(entry RequestLogEntry) {
 			ReasoningTokens:  entry.ReasoningTokens,
 			CachedTokens:     entry.CachedTokens,
 			TotalTokens:      entry.PromptTokens + entry.CompletionTokens,
+			RunID:            entry.RunID,
+			PhotonCost:       entry.PhotonCost,
+			PhotonState:      entry.PhotonState,
+			PhotonCurrency:   photonCurrencyFor(entry.PhotonState),
 			Error:            entry.Error,
 		})
 	}
+	if rs.onRecorded != nil {
+		rs.onRecorded(entry)
+	}
+}
+
+// photonCurrencyFor keeps the persisted currency column consistent with state.
+func photonCurrencyFor(state string) string {
+	if strings.TrimSpace(state) == "" {
+		return ""
+	}
+	return config.QuotaUnitPhoton
 }
 
 // Stats returns a thread-safe snapshot of gateway metrics.
@@ -252,5 +292,17 @@ func (rs *ResponseStore) Stats() StatsSnapshot {
 	}
 	cp.RecentRequests = make([]RequestLogEntry, len(rs.recent))
 	copy(cp.RecentRequests, rs.recent)
+	if rs.db != nil {
+		resolved := make(map[string]store.GatewayUsageRecord)
+		for _, rec := range rs.db.RecentGatewayUsage(maxRecentRequests) {
+			resolved[rec.ID] = rec
+		}
+		for i := range cp.RecentRequests {
+			if rec, ok := resolved[cp.RecentRequests[i].ID]; ok {
+				cp.RecentRequests[i].PhotonCost = rec.PhotonCost
+				cp.RecentRequests[i].PhotonState = rec.PhotonState
+			}
+		}
+	}
 	return cp
 }

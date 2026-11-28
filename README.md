@@ -72,8 +72,9 @@ Windows 直接运行 `bohrium-club-auto.exe`。默认监听 `http://127.0.0.1:87
   - 新账号默认不入池，需在控制台手动拖入后才承接 `/v1/*` 流量；
   - 新会话按有效余额比例（个人光子 + 组织余额）加权抽签分配账号，并在 SQLite 中缓存绑定关系，最长保留 7 天后自动清理；
   - 首包前遇到 401/402 自动冷却并切换池内其他可用账号重试；
-  - 独立「API Key 管理」页支持每 Key 默认模型、模型白名单、滑动 60 秒速率、在途并发、RFC3339 有效期、累计与每日 Token 额度，以及密钥轮换；
-  - 支持 `/v1/models`、`/v1/user/balance`（CC Switch 通用余额模板，返回当前 Key 的有效剩余 Token）、`/v1/chat/completions`、`/v1/responses` 及 `chat_completions` / `responses` 双向兼容桥接。旧 `/v1/balance` 保留为同语义兼容别名。
+  - 独立「API Key 管理」页支持每 Key 默认模型、模型白名单、滑动 60 秒速率、在途并发、RFC3339 有效期、Token 额度（累计/每日）或光子积分限额（`photonQuota`，与 Token 额度互斥）及密钥轮换；
+  - 支持 `/v1/models`、`/v1/user/balance`（CC Switch 通用余额模板，按 Key 限额类型返回 `TOKEN` / `PHOTON` 余额，未设限额时返回路由池可用总光子数）、`/v1/chat/completions`、`/v1/responses` 及 `chat_completions` / `responses` 双向兼容桥接；
+  - 支持轮次级光子结算与用量追踪（工具续跑同轮计费、同 Key 同轮仅累计一次），以及可选的会话镜像、首轮标题与 OTLP 轨迹上报（可通过环境变量分别开关）。
 - **资产与前端检测**：聚合展示光子余额、即将过期批次、流水、配额与知识库存储容量；提供 `recon pull` / `recon diff` 检测上游前端资源变化。
 
 ---
@@ -136,6 +137,9 @@ docs-site/               VitePress 文档工程
 | `BOHRIUM_GATEWAY_ALLOW_NO_AUTH` | `false` | 是否允许无 Key 访问 `/v1/*` |
 | `BOHRIUM_GATEWAY_PREFLIGHT` | `true` | 新对话前执行计费预检 |
 | `BOHRIUM_GATEWAY_SCIMASTER_PROMPT` | `true` | 主模型前置系统提示词开关 |
+| `BOHRIUM_GATEWAY_SESSION_MIRROR` | `true` | 是否同步写入只读会话镜像 |
+| `BOHRIUM_GATEWAY_SESSION_TITLE` | `true` | 是否在会话首轮自动生成标题（计入同轮光子） |
+| `BOHRIUM_GATEWAY_OTLP_TRACES` | `true` | 是否开启 OTLP 请求与工具轨迹上报 |
 | `BOHRIUM_GATEWAY_RETENTION_DAYS` | `180` | OpenAI 用量看板数据保留天数（1–3650） |
 
 ---
@@ -169,7 +173,7 @@ docs-site/               VitePress 文档工程
 | `GET` / `PUT` | `/api/gateway/{status,settings,pool}` | 网关状态、配置（含数据保留天数）与路由池成员调整 |
 | `GET` / `POST` | `/api/gateway/analytics`、`analytics/logs`、`analytics/purge` | 按时间/Key/模型/账号聚合 Token 看板、详细调用记录分页检索（含推理强度/端点/桥接/计费策略/首字 TTFT/IP/UA）与手动清理 |
 | `GET` / `DELETE` | `/api/gateway/bindings` & `bindings/{hash}` | 查询、解绑或清空 7 天会话绑定 |
-| `GET` / `POST` / `PATCH` / `DELETE` | `/api/gateway/keys` & `keys/{id}` | 管理 `/v1/*` API Key、模型/速率/并发/有效期/Token 额度策略及用量；`POST keys/{id}/regenerate` 轮换密钥 |
+| `GET` / `POST` / `PATCH` / `DELETE` | `/api/gateway/keys` & `keys/{id}` | 管理 `/v1/*` API Key、模型/速率/并发/有效期与 Token 或光子积分限额策略及用量（两类额度互斥）；`POST keys/{id}/regenerate` 轮换密钥 |
 | `POST` | `/api/gateway/{models/refresh,preflight,playground}` | 刷新模型目录、额度预检与在线调试 |
 
 ### OpenAI 兼容接口（`/v1/*`）
@@ -180,7 +184,7 @@ docs-site/               VitePress 文档工程
 | --- | --- | --- |
 | `GET` | `/v1/models` | 获取可用模型目录 |
 | `GET` | `/v1/models/{id}` | 查询单个模型信息 |
-| `GET` | `/v1/user/balance` | CC Switch 通用余额接口；返回当前 Key 的有效剩余 Token 与累计/每日额度明细（`/v1/balance` 为兼容别名） |
+| `GET` | `/v1/user/balance` | CC Switch 通用余额接口；按 Key 限额模式返回 `TOKEN` / `PHOTON` 剩余额度，未设限额时返回路由池可用总光子数 |
 | `POST` | `/v1/chat/completions` | Chat Completions（支持流式 SSE、tools、reasoning、vision） |
 | `POST` | `/v1/responses` | Responses API（支持流式 SSE、`previous_response_id` 链式上下文） |
 | `GET` / `DELETE` | `/v1/responses/{id}` | 查询或删除已保存的响应记录 |

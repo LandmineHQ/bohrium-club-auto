@@ -6,7 +6,7 @@
 cmd/bohrium-club-auto/main.go   CLI 入口（serve / recon pull / recon diff / version）
 ├── internal/chromehttp/        Chrome UA / Client Hints 与流式传输客户端
 ├── internal/config/            环境变量 + data/config.json 原子配置管理
-├── internal/store/             纯 Go SQLite（data/bohrium.db）：多账号、7 天会话绑定、Responses 记录、日志
+├── internal/store/             纯 Go SQLite（data/bohrium.db）：多账号、7 天会话绑定、光子账本、Responses 记录、日志
 ├── internal/prompts/           go:embed 内嵌题库、100 篇文献目录、SciMaster 提示词与 16 项桌面 tools
 ├── internal/bohrium/           多账号 Client Manager、认证、每日任务（含桌面端任务）、资产与 SciX LLM
 ├── internal/openai/            OpenAI /v1/* 网关、余额加权路由池与 Chat/Responses 双向桥接

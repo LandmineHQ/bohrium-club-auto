@@ -637,13 +637,19 @@ func (c *Client) BuildSciXExecutionHeader(opts SciXExecOptions) string {
 	if p.ToolCallID == "" && strings.TrimSpace(opts.ToolCallID) != "" {
 		p.ToolCallID = strings.TrimSpace(opts.ToolCallID)
 	}
-	if strings.TrimSpace(p.SessionCreatedAt) == "" {
-		if strings.TrimSpace(opts.SessionCreatedAt) != "" {
-			p.SessionCreatedAt = strings.TrimSpace(opts.SessionCreatedAt)
-		} else {
-			p.SessionCreatedAt = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	createdAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(p.SessionCreatedAt))
+	if err != nil {
+		createdAt, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(opts.SessionCreatedAt))
+		if err != nil {
+			createdAt = time.Now()
 		}
 	}
+	p.SessionCreatedAt = createdAt.UTC().Format("2006-01-02T15:04:05.000Z")
+	p.SessionID = strings.ToLower(strings.TrimSpace(p.SessionID))
+	p.RootSessionID = strings.ToLower(strings.TrimSpace(p.RootSessionID))
+	p.CallID = strings.ToLower(strings.TrimSpace(p.CallID))
+	p.RunID = strings.ToLower(strings.TrimSpace(p.RunID))
+	p.RootRunID = strings.ToLower(strings.TrimSpace(p.RootRunID))
 	if p.Question == "" && strings.TrimSpace(opts.Question) != "" {
 		p.Question = clampRunes(strings.TrimSpace(opts.Question), 512)
 	}
@@ -681,6 +687,9 @@ func NewTraceparent() string {
 // mirroring Bohrium desktop client's preflight_brain_model check (Authorization + traceparent + x-scix-runtime,
 // without browser headers or synthetic x-scix-execution).
 func (c *Client) SciXBillingPreflight(ctx context.Context, modelID, traceparent string) (bool, string, error) {
+	if c == nil || c.http == nil || c.store == nil {
+		return false, "", fmt.Errorf("bohrium client is not initialized")
+	}
 	auth := c.store.GetAuth()
 	token := strings.TrimSpace(auth.Token)
 	if token == "" {
@@ -690,7 +699,7 @@ func (c *Client) SciXBillingPreflight(ctx context.Context, modelID, traceparent 
 	if err != nil {
 		return false, "", err
 	}
-	if strings.TrimSpace(traceparent) == "" {
+	if !IsValidTraceparent(traceparent) {
 		traceparent = NewTraceparent()
 	}
 	targetURL := c.endpoints.SigmaLLMBase + "/billing/preflight"
@@ -752,40 +761,62 @@ func (c *Client) SciXBillingPreflight(ctx context.Context, modelID, traceparent 
 		}
 		return false, msg, fmt.Errorf("billing preflight HTTP %d: %s", resp.StatusCode, truncateText(string(raw), 240))
 	}
+	data, err := sciXResponseData(raw, "billing preflight")
+	if err != nil {
+		if strings.Contains(strings.ToLower(string(raw)), "insufficient_balance") ||
+			strings.Contains(string(raw), "BILLING_PHOTON_NOT_ENOUGH") {
+			return false, "[insufficient_balance] Insufficient balance", nil
+		}
+		return false, "", err
+	}
 	var parsed struct {
-		Allowed bool   `json:"allowed"`
+		Allowed *bool  `json:"allowed"`
 		Reason  string `json:"reason"`
 		Message string `json:"message"`
-		Code    string `json:"code"`
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	if err := json.Unmarshal(data, &parsed); err != nil {
 		return false, "", fmt.Errorf("parse billing preflight response: %w", err)
+	}
+	if parsed.Allowed == nil {
+		return false, "", fmt.Errorf("billing preflight response is missing allowed")
 	}
 	msg := parsed.Reason
 	if msg == "" {
 		msg = parsed.Message
 	}
-	if msg == "" && !parsed.Allowed {
+	if msg == "" && !*parsed.Allowed {
 		msg = "[insufficient_balance] Insufficient balance"
 	}
-	return parsed.Allowed, msg, nil
+	return *parsed.Allowed, msg, nil
 }
 
 // DoSciXLLM performs a streaming-capable POST request to Bohrium desktop client's Sigma LLM gateway.
 // Caller is responsible for closing resp.Body.
 func (c *Client) DoSciXLLM(ctx context.Context, subPath string, payload []byte, stream bool, execHeader string, traceparent string) (*http.Response, error) {
+	if c == nil || c.http == nil || c.store == nil {
+		return nil, fmt.Errorf("bohrium client is not initialized")
+	}
 	auth := c.store.GetAuth()
 	token := strings.TrimSpace(auth.Token)
 	if token == "" {
 		return nil, ErrBohriumNotLoggedIn
 	}
-	if traceparent == "" {
+	if !IsValidTraceparent(traceparent) {
 		traceparent = NewTraceparent()
 	}
 	if execHeader == "" {
 		execHeader = c.BuildSciXExecutionHeader(SciXExecOptions{})
 	}
-	targetURL := c.endpoints.SigmaLLMBase + "/" + strings.TrimLeft(subPath, "/")
+	cleanPath := strings.TrimLeft(subPath, "/")
+	targetURL := c.endpoints.SigmaLLMBase + "/" + cleanPath
+	// The desktop client tags model calls with its catalog version so the server
+	// resolves the same model set; mirror that for byte-level parity.
+	switch cleanPath {
+	case "chat/completions", "responses":
+		if !strings.Contains(targetURL, "?") {
+			targetURL += "?tag=" + url.QueryEscape(SciXModelCatalogTag)
+		}
+	}
 
 	doReq := func(tok string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))

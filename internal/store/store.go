@@ -415,15 +415,45 @@ CREATE TABLE IF NOT EXISTS gateway_key_daily_baselines (
     total_tokens  INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (api_key_id, day_start)
 );
+
+CREATE TABLE IF NOT EXISTS gateway_photon_runs (
+    api_key_id   TEXT NOT NULL DEFAULT '',
+    run_id       TEXT NOT NULL,
+    request_id   TEXT NOT NULL DEFAULT '',
+    cost         REAL NOT NULL DEFAULT 0,
+    photon_state TEXT NOT NULL DEFAULT 'settled',
+    updated_at   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (api_key_id, run_id)
+);
+-- Billing identities outlive analytics rows, including explicit history clears.
+CREATE TABLE IF NOT EXISTS gateway_photon_requests (
+    request_id TEXT PRIMARY KEY,
+    api_key_id TEXT NOT NULL,
+    run_id     TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gateway_key_photon_totals (
+    api_key_id   TEXT PRIMARY KEY,
+    photon_total REAL NOT NULL DEFAULT 0,
+    updated_at   INTEGER NOT NULL DEFAULT 0
+);
 `
 	if _, err := s.db.Exec(ddl); err != nil {
 		return fmt.Errorf("init sqlite schema: %w", err)
+	}
+	if err := s.ensureSciXSessionTable(); err != nil {
+		return err
+	}
+	if err := s.ensureToolCallTable(); err != nil {
+		return err
 	}
 	if err := s.ensureUsageColumns(); err != nil {
 		return fmt.Errorf("migrate gateway_usage_logs columns: %w", err)
 	}
 	if err := s.backfillGatewayKeyUsageTotals(); err != nil {
 		return fmt.Errorf("backfill gateway key usage totals: %w", err)
+	}
+	if err := s.migrateGatewayPhotonAccounting(); err != nil {
+		return fmt.Errorf("migrate gateway photon accounting: %w", err)
 	}
 	return nil
 }
