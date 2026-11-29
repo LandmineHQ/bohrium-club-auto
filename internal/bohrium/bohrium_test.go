@@ -1460,7 +1460,7 @@ func TestDesktopChannelLoginStrictRequestSchemas(t *testing.T) {
 		case "/api/account/wechat/login_qrcode":
 			_, _ = w.Write([]byte(`{"code":0,"data":{"sceneId":"sc-1","qrCode":"https://qr.example/1"}}`))
 		case "/api/account/wechat/qr_code/check_login_status":
-			_, _ = w.Write([]byte(`{"code":0,"data":{"status":1}}`))
+			_, _ = w.Write([]byte(`{"code":0,"data":{"status":"waiting"}}`))
 		case "/api/oauth/verify", "/api/account/v2/login/phone_code", "/api/account/v2/login/email_code", "/api/account/v3/login", "/platform-gateway/v1/account/refresh_token":
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"token": tok}})
 		case "/api/account/code/send_by_phone_v3", "/api/account/code/send_by_email_v3":

@@ -25,8 +25,10 @@
 | <span class="api-method post">POST</span> | `/api/accounts/{id}/tasks/run` | 管理员 | 异步触发指定账号执行单项 Web 任务（Body: `{"taskKey":"..."}`，返回 HTTP `202` 与 `job.id`） |
 | <span class="api-method post">POST</span> | `/api/accounts/run-all` | 管理员 | 异步顺序错峰触发全部已启用签到的账号执行每日 Web 任务（返回 HTTP `202` 与 `job.id`） |
 | <span class="api-method get">GET</span> | `/api/bohrium/session?accountId=...` | 管理员 | 实时检测指定（或首个）账号的 `brmToken` 登录与社区绑定状态 |
-| <span class="api-method post">POST</span> | `/api/bohrium/wechat/qr` | 管理员 | 申请官方微信扫码二维码（可传 `{"label":"..."}` 备注名） |
-| <span class="api-method get">GET</span> | `/api/bohrium/wechat/poll?sceneId=...&label=...` | 管理员 | 轮询扫码结果，登录成功后入库（默认不入池）并绑定社区 |
+| <span class="api-method post">POST</span> | `/api/bohrium/wechat/qr` | 管理员 | 申请官方微信扫码二维码 |
+| <span class="api-method get">GET</span> | `/api/bohrium/wechat/poll?sceneId=...&label=...` | 管理员 | 轮询扫码结果；`data.status=binding` 时返回 `data.bindingId` 和 `data.bindingExpiresAt`；成功后入库（默认不入池）并绑定社区 |
+| <span class="api-method post">POST</span> | `/api/bohrium/wechat/binding/code` | 管理员 | 为绑定会话发送短信（Body: `{"bindingId":"...","target":"138...","countryCode":"86","ticket":"...","randStr":"...","captchaAppId":194611140}`）；票据由人工图形验证产生 |
+| <span class="api-method post">POST</span> | `/api/bohrium/wechat/binding/complete` | 管理员 | 提交 `{"bindingId":"...","target":"138...","countryCode":"86","code":"123456","label":"..."}` 完成微信手机号绑定并登录；返回脱敏账号与会话信息，临时会话过期/已用/重启返回 HTTP `410`，在途重复提交返回 `409` |
 | <span class="api-method post">POST</span> | `/api/bohrium/oauth/url` | 管理员 | 获取官方第三方 OAuth 授权 URL（Body: `{"provider":"google|apple|carsi|feishu|pku"}`） |
 | <span class="api-method post">POST</span> | `/api/bohrium/oauth/verify` | 管理员 | 提交回调 URL 或 `code` 完成第三方 OAuth 换票登录（可选 `label`） |
 | <span class="api-method post">POST</span> | `/api/bohrium/captcha/prepare` | 管理员 | 获取腾讯图形验证码初始化参数（Body: `{"scene":"otp|password","account":"..."}`），返回 `skip`、`captchaAppId` 与 `aidEncrypted` 供浏览器端唤起官方人机验证 |

@@ -59,7 +59,7 @@ Windows 直接运行 `bohrium-club-auto.exe`。默认监听 `http://127.0.0.1:87
 ### 3. 首次初始化
 
 1. 访问 `http://127.0.0.1:8788/`，输入 `BOHRIUM_ADMIN_PASSWORD`（未设置时首次启动会自动生成并输出到日志与 `data/config.json`）。
-2. 点击 **添加 / 登录账号**，支持微信扫码、第三方 OAuth、验证码、密码或导入 `brmToken`。
+2. 点击 **添加 / 登录账号**，支持微信扫码、第三方 OAuth、验证码、密码或导入 `brmToken`；微信扫码若需绑定手机号，可在弹窗内完成图形验证与短信验证（临时绑定会话 10 分钟有效，服务重启后需重新扫码）。
 3. 在「多账号与签到」查看账号余额、每日任务与随机波动签到计划；如需将该账号纳入 `/v1/*` 路由，前往「OpenAI 路由池」手动拖入右侧路由池。
 
 ---
@@ -162,7 +162,9 @@ docs-site/               VitePress 文档工程
 | `POST` | `/api/accounts/{id}/refresh-token` | 手动续期指定账号 Token 并同步资料 |
 | `POST` | `/api/accounts/{id}/tasks/{claim-all,claim,run,run-all}` | 领取或执行指定账号的每日任务 |
 | `GET` / `POST` | `/api/accounts/{id}/benefits/client-login` & `/claim` | 查询或领取一次性客户端首次登录 10,000 光子礼包（领取前强制状态校验） |
-| `POST` | `/api/bohrium/wechat/qr` & `GET /api/bohrium/wechat/poll` | 微信二维码登录与轮询 |
+| `POST` | `/api/bohrium/wechat/qr` & `GET /api/bohrium/wechat/poll` | 微信二维码登录与轮询；需绑定时返回临时 `bindingId` 与到期时间 |
+| `POST` | `/api/bohrium/wechat/binding/code` | 为本次扫码的绑定会话发送手机号验证码（需人工图形验证票据） |
+| `POST` | `/api/bohrium/wechat/binding/complete` | 提交短信验证码完成微信手机号绑定并保存登录态 |
 | `POST` | `/api/bohrium/oauth/url` & `oauth/verify` | 第三方 OAuth 登录 |
 | `POST` | `/api/bohrium/captcha/prepare` | 获取登录图形验证码初始化参数（供控制台弹出官方腾讯云人机验证组件） |
 | `POST` | `/api/bohrium/code/send` & `login/code` | 手机/邮箱验证码登录（支持传入人工验证票据） |

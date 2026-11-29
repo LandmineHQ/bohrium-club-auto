@@ -22,16 +22,17 @@ import (
 
 // Server exposes the admin-protected Multi-Account Web Console, REST API, and OpenAI /v1/* gateway.
 type Server struct {
-	version   string
-	cfg       *config.Manager
-	store     *store.Store
-	httpCli   *chromehttp.Client
-	mgr       *bohrium.Manager
-	scheduler *scheduler.Scheduler
-	gateway   *openai.Gateway
-	limiter   *loginRateLimiter
-	mux       *http.ServeMux
-	startedAt time.Time
+	version        string
+	cfg            *config.Manager
+	store          *store.Store
+	httpCli        *chromehttp.Client
+	mgr            *bohrium.Manager
+	scheduler      *scheduler.Scheduler
+	gateway        *openai.Gateway
+	limiter        *loginRateLimiter
+	mux            *http.ServeMux
+	startedAt      time.Time
+	weChatBindings weChatBindingSessions
 }
 
 // New builds the HTTP server and registers all routes.
@@ -90,6 +91,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/bohrium/session", s.requireAdmin(s.handleBohriumSession))
 	s.mux.HandleFunc("POST /api/bohrium/wechat/qr", s.requireAdmin(s.handleWeChatQR))
 	s.mux.HandleFunc("GET /api/bohrium/wechat/poll", s.requireAdmin(s.handleWeChatPoll))
+	s.mux.HandleFunc("POST /api/bohrium/wechat/binding/code", s.requireAdmin(s.handleWeChatBindingCode))
+	s.mux.HandleFunc("POST /api/bohrium/wechat/binding/complete", s.requireAdmin(s.handleWeChatBindingComplete))
 	s.mux.HandleFunc("POST /api/bohrium/oauth/url", s.requireAdmin(s.handleOAuthURL))
 	s.mux.HandleFunc("POST /api/bohrium/oauth/verify", s.requireAdmin(s.handleOAuthVerify))
 	s.mux.HandleFunc("POST /api/bohrium/captcha/prepare", s.requireAdmin(s.handlePrepareCaptcha))
@@ -386,7 +389,7 @@ func (s *Server) handleWeChatQR(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWeChatPoll(w http.ResponseWriter, r *http.Request) {
-	sceneID := r.URL.Query().Get("sceneId")
+	sceneID := strings.TrimSpace(r.URL.Query().Get("sceneId"))
 	label := r.URL.Query().Get("label")
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
@@ -396,9 +399,18 @@ func (s *Server) handleWeChatPoll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	if res.BindingIdentity != nil {
+		id, expiresAt, err := s.weChatBindings.remember(sceneID, *res.BindingIdentity, time.Now().UTC())
+		if err != nil {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		res.BindingID = id
+		res.BindingExpiresAt = &expiresAt
+	}
 	var addedAcc *store.Account
 	var isNew bool
-	if res.LoggedIn || res.Status == "confirmed" {
+	if res.LoggedIn {
 		if acc, created := scope.Result(); acc != nil {
 			balCtx, bCancel := context.WithTimeout(ctx, 8*time.Second)
 			_, _ = s.mgr.RefreshAccountBalance(balCtx, acc.ID)

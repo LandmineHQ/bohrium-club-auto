@@ -49,22 +49,25 @@ type WeChatQRResponse struct {
 
 // WeChatPollResult represents a single poll of check_login_status.
 type WeChatPollResult struct {
-	Status     string           `json:"status"` // "waiting" | "scanned" | "confirmed" | "expired" | "logged_in"
-	RegOrLogin string           `json:"regOrLogin,omitempty"`
-	LoggedIn   bool             `json:"loggedIn"`
-	Auth       *store.AuthState `json:"auth,omitempty"`
-	RawMessage string           `json:"rawMessage,omitempty"`
+	Status           string                 `json:"status"` // "waiting" | "scanned" | "binding" | "confirmed" | "expired" | "logged_in"
+	RegOrLogin       string                 `json:"regOrLogin,omitempty"`
+	LoggedIn         bool                   `json:"loggedIn"`
+	Auth             *store.AuthState       `json:"auth,omitempty"`
+	RawMessage       string                 `json:"rawMessage,omitempty"`
+	BindingID        string                 `json:"bindingId,omitempty"`
+	BindingExpiresAt *time.Time             `json:"bindingExpiresAt,omitempty"`
+	BindingIdentity  *WeChatBindingIdentity `json:"-"`
 }
 
 // SessionStatus summarizes live Bohrium login and club binding state.
 type SessionStatus struct {
-	HasToken     bool             `json:"hasToken"`
-	Valid        bool             `json:"valid"`
-	ClubLoggedIn bool             `json:"clubLoggedIn"`
-	ClubBound    bool             `json:"clubBound"`
-	ExpiresInSec int64            `json:"expiresInSec"`
-	Auth         store.AuthState  `json:"auth"`
-	Error        string           `json:"error,omitempty"`
+	HasToken     bool            `json:"hasToken"`
+	Valid        bool            `json:"valid"`
+	ClubLoggedIn bool            `json:"clubLoggedIn"`
+	ClubBound    bool            `json:"clubBound"`
+	ExpiresInSec int64           `json:"expiresInSec"`
+	Auth         store.AuthState `json:"auth"`
+	Error        string          `json:"error,omitempty"`
 }
 
 // StartWeChatQR fetches a fresh WeChat Official Account QR code for remote server-side login.
@@ -77,26 +80,18 @@ func (c *Client) StartWeChatQR(ctx context.Context) (*WeChatQRResponse, error) {
 	if err != nil {
 		return nil, fmt.Errorf("request wechat qrcode: %w", err)
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("wechat qrcode HTTP %d: %s", resp.StatusCode, truncateText(string(resp.Body), 200))
+	data, err := parseWeChatResponse(resp.StatusCode, resp.Body, "获取微信登录二维码")
+	if err != nil {
+		return nil, err
 	}
-	var env struct {
-		Code int `json:"code"`
-		Msg  string `json:"msg"`
-		Data struct {
-			SceneID string `json:"sceneId"`
-			QRCode  string `json:"qrCode"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(resp.Body, &env); err != nil {
-		return nil, fmt.Errorf("parse wechat qrcode response: %w", err)
-	}
-	if env.Code != 0 || env.Data.SceneID == "" || env.Data.QRCode == "" {
-		return nil, fmt.Errorf("wechat qrcode error (code=%d): %s", env.Code, env.Msg)
+	sceneID := strings.TrimSpace(asString(data["sceneId"]))
+	qrCode := strings.TrimSpace(asString(data["qrCode"]))
+	if sceneID == "" || qrCode == "" {
+		return nil, fmt.Errorf("微信登录二维码响应缺少 sceneId 或二维码地址")
 	}
 	return &WeChatQRResponse{
-		SceneID:   env.Data.SceneID,
-		QRCodeURL: env.Data.QRCode,
+		SceneID:   sceneID,
+		QRCodeURL: qrCode,
 	}, nil
 }
 
@@ -122,15 +117,10 @@ func (c *Client) PollWeChatQR(ctx context.Context, sceneID string) (*WeChatPollR
 	if err != nil {
 		return nil, fmt.Errorf("poll wechat qr status: %w", err)
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("poll wechat qr HTTP %d: %s", resp.StatusCode, truncateText(string(resp.Body), 200))
+	data, err := parseWeChatResponse(resp.StatusCode, resp.Body, "查询微信登录状态")
+	if err != nil {
+		return nil, err
 	}
-
-	var parsed map[string]any
-	if err := json.Unmarshal(resp.Body, &parsed); err != nil {
-		return nil, fmt.Errorf("parse wechat poll response: %w", err)
-	}
-	data := asMap(parsed["data"])
 	status := asString(data["status"])
 	regOrLogin := asString(data["regOrLogin"])
 
@@ -148,12 +138,23 @@ func (c *Client) PollWeChatQR(ctx context.Context, sceneID string) (*WeChatPollR
 		}, nil
 	}
 
-	return &WeChatPollResult{
+	result := &WeChatPollResult{
 		Status:     status,
 		RegOrLogin: regOrLogin,
 		LoggedIn:   false,
-		RawMessage: asString(parsed["msg"]),
-	}, nil
+	}
+	if status == "binding" {
+		openID := strings.TrimSpace(asString(data["openId"]))
+		unionID := strings.TrimSpace(asString(data["unionId"]))
+		if openID == "" || unionID == "" {
+			return nil, fmt.Errorf("微信扫码需要绑定手机号，但上游未返回完整的绑定身份，请重新获取二维码")
+		}
+		result.BindingIdentity = &WeChatBindingIdentity{OpenID: openID, UnionID: unionID}
+	}
+	if status == "" {
+		return nil, fmt.Errorf("上游未返回有效的微信扫码状态，请重新获取二维码")
+	}
+	return result, nil
 }
 
 // EncryptPlatformPassword reproduces platform.bohrium.com's double-base64 AES-128-CBC encryption.
@@ -249,7 +250,7 @@ func (c *Client) GetOAuthURL(ctx context.Context, provider string) (*OAuthURLRes
 		return nil, fmt.Errorf("获取 %s 登录链接 HTTP %d: %s", name, resp.StatusCode, truncateText(string(resp.Body), 180))
 	}
 	var env struct {
-		Code int `json:"code"`
+		Code int    `json:"code"`
 		Msg  string `json:"msg"`
 		Data struct {
 			URL string `json:"url"`

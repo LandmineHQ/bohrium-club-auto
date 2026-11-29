@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { ExternalLink, QrCode } from "lucide-react"
-import { apiRequest } from "@/lib/api"
+import { ApiError, apiRequest } from "@/lib/api"
+import { startWeChatPolling, WeChatLoginSession, type WeChatLoginRun } from "./wechatLoginSession"
+import { WeChatPhoneBindingForm } from "./WeChatPhoneBindingForm"
 import {
   runTencentCaptcha,
   TencentCaptchaCancelledError,
@@ -22,7 +24,13 @@ import { Label } from "@/components/ui/primitives"
 interface AccountLoginResult {
   isNew?: boolean
   account?: { id?: string }
-  data?: { loggedIn?: boolean; status?: string }
+  data?: {
+    loggedIn?: boolean
+    status?: string
+    rawMessage?: string
+    bindingId?: string
+    bindingExpiresAt?: string
+  }
 }
 
 interface AccountLoginDialogProps {
@@ -53,7 +61,22 @@ export function AccountLoginDialog({
   const [qrUrl, setQrUrl] = useState("")
   const [qrStatus, setQrStatus] = useState("等待发起扫码")
   const [qrBusy, setQrBusy] = useState(false)
-  const pollTimerRef = useRef<number | null>(null)
+  const [qrError, setQrError] = useState("")
+  const [qrImageRun, setQrImageRun] = useState<WeChatLoginRun | null>(null)
+  const [wechatBinding, setWechatBinding] = useState<{ id: string; expiresAt: number } | null>(null)
+  const [bindingTarget, setBindingTarget] = useState("")
+  const [bindingCountryCode, setBindingCountryCode] = useState("86")
+  const [bindingCode, setBindingCode] = useState("")
+  const [bindingSending, setBindingSending] = useState(false)
+  const [bindingSubmitting, setBindingSubmitting] = useState(false)
+  const [bindingCooldown, setBindingCooldown] = useState(0)
+  const [bindingSecondsLeft, setBindingSecondsLeft] = useState(0)
+  const [bindingMessage, setBindingMessage] = useState("")
+  const bindingActionRef = useRef(false)
+  const bindingCooldownUntilRef = useRef(0)
+  const wechatSessionRef = useRef<WeChatLoginSession | null>(null)
+  if (wechatSessionRef.current === null) wechatSessionRef.current = new WeChatLoginSession()
+  const wechatRunRef = useRef<WeChatLoginRun | null>(null)
   const labelRef = useRef(label)
   labelRef.current = label
 
@@ -95,14 +118,20 @@ export function AccountLoginDialog({
 
   async function acquireCaptchaProof(
     scene: "otp" | "password",
-    account?: string
+    account?: string,
+    run?: WeChatLoginRun
   ): Promise<CaptchaProofResult | null> {
-    const prep = await apiRequest<{
+    const prepare = (signal?: AbortSignal) => apiRequest<{
       data?: { skip?: boolean; captchaAppId?: string; aidEncrypted?: string }
     }>("/api/bohrium/captcha/prepare", {
       method: "POST",
+      signal,
       body: JSON.stringify({ scene, account: account || "" }),
     })
+    const prep = run
+      ? await run.request((signal) => prepare(signal))
+      : await prepare()
+    if (run && !run.isCurrent()) throw new DOMException("登录场景已关闭", "AbortError")
     const info = prep.data
     if (!info || info.skip) {
       return null
@@ -122,20 +151,74 @@ export function AccountLoginDialog({
   }
 
   function stopPolling() {
-    if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current)
-      pollTimerRef.current = null
-    }
+    wechatSessionRef.current?.stop()
+    wechatRunRef.current = null
+  }
+
+  function resetWeChat() {
+    stopPolling()
+    setQrUrl("")
+    setQrImageRun(null)
+    setQrBusy(false)
+    setQrError("")
+    setQrStatus("等待发起扫码")
+    setWechatBinding(null)
+    setBindingTarget("")
+    setBindingCountryCode("86")
+    setBindingCode("")
+    setBindingSending(false)
+    setBindingSubmitting(false)
+    setBindingCooldown(0)
+    setBindingSecondsLeft(0)
+    setBindingMessage("")
+    bindingActionRef.current = false
+    bindingCooldownUntilRef.current = 0
   }
 
   useEffect(() => {
     if (!open) {
-      stopPolling()
+      resetWeChat()
     } else {
       setLabel("")
     }
     return () => stopPolling()
   }, [open])
+
+  function expireWeChatBinding(message = "微信绑定会话已过期，请重新获取二维码") {
+    stopPolling()
+    setWechatBinding(null)
+    setBindingCode("")
+    setBindingSending(false)
+    setBindingSubmitting(false)
+    setBindingCooldown(0)
+    setBindingSecondsLeft(0)
+    setBindingMessage("")
+    setQrError(message)
+    setQrStatus("请重新扫码后继续手机号绑定")
+    bindingActionRef.current = false
+    bindingCooldownUntilRef.current = 0
+  }
+
+  useEffect(() => {
+    if (!wechatBinding) return
+    const run = wechatRunRef.current
+    const updateRemainingTime = () => {
+      if (!run?.isCurrent()) return
+      const seconds = Math.max(0, Math.ceil((wechatBinding.expiresAt - Date.now()) / 1000))
+      setBindingSecondsLeft(seconds)
+      setBindingCooldown(Math.max(0, Math.ceil((bindingCooldownUntilRef.current - Date.now()) / 1000)))
+      if (seconds === 0 && !bindingActionRef.current) expireWeChatBinding()
+    }
+    const timer = window.setInterval(updateRemainingTime, 1000)
+    updateRemainingTime()
+    return () => window.clearInterval(timer)
+  }, [wechatBinding])
+
+  function changeLoginTab(next: string) {
+    if (captchaOpen) return
+    if (activeTab === "wechat" && next !== "wechat") resetWeChat()
+    setActiveTab(next)
+  }
 
   function openOfficialLoginWindow() {
     window.open(
@@ -143,7 +226,7 @@ export function AccountLoginDialog({
       "bohrium_official_login",
       "noopener,noreferrer,width=520,height=720"
     )
-    setActiveTab("token")
+    changeLoginTab("token")
     toast.info("已打开玻尔官方登录窗口，登录完成后请复制浏览器 Cookie 中的 brmToken 粘贴到下方")
   }
 
@@ -158,48 +241,218 @@ export function AccountLoginDialog({
   }
 
   async function startWeChatQR() {
-    stopPolling()
+    resetWeChat()
+    const run = wechatSessionRef.current!.begin()
+    wechatRunRef.current = run
     setQrBusy(true)
     setQrStatus("正在申请微信登录二维码...")
     try {
-      const res = await apiRequest<{ data: { sceneId: string; qrCodeUrl: string } }>(
-        "/api/bohrium/wechat/qr",
-        { method: "POST" }
+      const res = await run.request((signal) =>
+        apiRequest<{ data: { sceneId: string; qrCodeUrl: string } }>(
+          "/api/bohrium/wechat/qr",
+          { method: "POST", signal }
+        )
       )
+      if (!run.isCurrent()) return
       const { sceneId, qrCodeUrl } = res.data
+      if (!sceneId || !qrCodeUrl) throw new Error("未获取到有效二维码，请重试")
       setQrUrl(qrCodeUrl)
-      setQrStatus("请使用微信扫一扫并确认登录（轮询中...）")
+      setQrImageRun(run)
+      setQrStatus("请使用微信扫一扫并确认登录")
 
-      pollTimerRef.current = window.setInterval(async () => {
-        try {
-          const qs = new URLSearchParams({
-            sceneId,
-            label: labelRef.current.trim(),
-          })
-          const poll = await apiRequest<AccountLoginResult>(
-            `/api/bohrium/wechat/poll?${qs.toString()}`
-          )
-          const p = poll.data
-          if (p?.loggedIn) {
-            stopPolling()
+      startWeChatPolling({
+        run,
+        request: (signal) => {
+          const qs = new URLSearchParams({ sceneId, label: labelRef.current.trim() })
+          return apiRequest<AccountLoginResult>(`/api/bohrium/wechat/poll?${qs.toString()}`, { signal })
+        },
+        onResult: (poll) => {
+          const result = poll.data
+          setQrError("")
+          if (result?.loggedIn) {
             setQrStatus("扫码登录成功")
-            await finishLogin(poll, "微信远程登录")
-          } else if (p?.status === "expired") {
-            stopPolling()
-            setQrStatus("二维码已过期，请重新获取")
-          } else if (p?.status === "scanned") {
-            setQrStatus("已扫码，请在手机微信上点击确认...")
+            void finishLogin(poll, "微信远程登录").catch(() =>
+              toast.error("登录已成功，刷新账号列表失败，请刷新页面")
+            )
+            return "stop"
           }
-        } catch {
-          // Keep polling across transient network errors
-        }
-      }, 2200)
+          switch (result?.status) {
+            case "binding": {
+              const expiresAt = Date.parse(result.bindingExpiresAt || "")
+              if (!result.bindingId || !Number.isFinite(expiresAt)) {
+                throw new Error("未获取到有效绑定会话，请重新获取二维码")
+              }
+              if (expiresAt <= Date.now()) {
+                stopPolling()
+                setQrUrl("")
+                setQrStatus("微信绑定会话已过期，请重新获取二维码")
+                return "stop"
+              }
+              setWechatBinding({ id: result.bindingId, expiresAt })
+              setBindingSecondsLeft(Math.ceil((expiresAt - Date.now()) / 1000))
+              setQrUrl("")
+              setQrStatus("微信已确认，请完成手机号验证")
+              return "stop"
+            }
+            case "expired":
+              stopPolling()
+              setQrUrl("")
+              setQrStatus("二维码已过期，请重新获取后扫码")
+              return "stop"
+            case "waiting":
+              setQrStatus("请使用微信扫一扫并确认登录")
+              return "continue"
+            case "scanned":
+              setQrStatus("已扫码，请在手机微信上点击确认...")
+              return "continue"
+            case "confirmed":
+              setQrStatus("微信已确认，正在完成登录...")
+              return "continue"
+            default:
+              throw new Error(result?.rawMessage || "无法识别登录状态，请重新获取二维码")
+          }
+        },
+        shouldRetry: (error) => !(error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429),
+        onError: (error, failures, willRetry) => {
+          const message = error instanceof Error ? error.message : "登录状态查询失败"
+          setQrError(willRetry ? `${message}（第 ${failures}/3 次，将自动重试）` : message)
+          setQrStatus(willRetry ? "暂时无法查询登录状态，正在重试..." : "登录查询已停止，请重新获取二维码")
+          if (!willRetry) {
+            stopPolling()
+            setQrUrl("")
+          }
+        },
+        onWaitTimeout: () => {
+          stopPolling()
+          setQrUrl("")
+          setQrStatus("等待扫码时间较长，查询已暂停，请重新获取二维码")
+        },
+      })
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "未知错误"
-      setQrStatus("获取二维码失败: " + msg)
-      toast.error("获取二维码失败: " + msg)
+      if (!run.isCurrent()) return
+      const message = err instanceof Error ? err.message : "未知错误"
+      setQrError(message)
+      setQrStatus("获取二维码失败，请重试")
+      toast.error("获取二维码失败: " + message)
     } finally {
-      setQrBusy(false)
+      if (run.isCurrent()) setQrBusy(false)
+    }
+  }
+
+  function activeWeChatBinding() {
+    const run = wechatRunRef.current
+    if (!wechatBinding || !run?.isCurrent()) return null
+    if (wechatBinding.expiresAt <= Date.now()) {
+      expireWeChatBinding()
+      return null
+    }
+    return { run, binding: wechatBinding }
+  }
+
+  async function sendWeChatBindingCode() {
+    if (bindingActionRef.current || bindingCooldown > 0) return
+    const current = activeWeChatBinding()
+    if (!current) return
+    const target = bindingTarget.trim()
+    const countryCode = bindingCountryCode.trim().replace(/^\+/, "") || "86"
+    if (!target || !/^\d{1,4}$/.test(countryCode)) {
+      setQrError("请填写手机号和有效的国家区号")
+      return
+    }
+    const { run, binding } = current
+    bindingActionRef.current = true
+    setBindingSending(true)
+    setQrError("")
+    setBindingMessage("")
+    try {
+      const proof = await acquireCaptchaProof("otp", undefined, run)
+      if (!run.isCurrent()) return
+      if (binding.expiresAt <= Date.now()) {
+        expireWeChatBinding()
+        return
+      }
+      const response = await run.request((signal) =>
+        apiRequest<{ message?: string }>("/api/bohrium/wechat/binding/code", {
+          method: "POST",
+          signal,
+          body: JSON.stringify({
+            bindingId: binding.id,
+            target,
+            countryCode,
+            ticket: proof?.ticket || "",
+            randStr: proof?.randStr || "",
+            captchaAppId: proof?.captchaAppId || 0,
+          }),
+        })
+      )
+      if (!run.isCurrent()) return
+      bindingCooldownUntilRef.current = Date.now() + 60000
+      setBindingCooldown(60)
+      setBindingMessage(response.message || "验证码已发送，请查收短信")
+    } catch (error) {
+      if (!run.isCurrent()) return
+      if (error instanceof ApiError && error.status === 410) {
+        expireWeChatBinding(error.message)
+      } else if (error instanceof TencentCaptchaCancelledError) {
+        setBindingMessage(error.message)
+      } else {
+        setQrError(error instanceof Error ? error.message : "发送绑定验证码失败")
+      }
+    } finally {
+      if (run.isCurrent()) {
+        bindingActionRef.current = false
+        setBindingSending(false)
+      }
+    }
+  }
+
+  async function completeWeChatBinding() {
+    if (bindingActionRef.current) return
+    const current = activeWeChatBinding()
+    if (!current) return
+    const target = bindingTarget.trim()
+    const countryCode = bindingCountryCode.trim().replace(/^\+/, "") || "86"
+    if (!target || !bindingCode.trim() || !/^\d{1,4}$/.test(countryCode)) {
+      setQrError("请填写手机号、国家区号和短信验证码")
+      return
+    }
+    const { run, binding } = current
+    bindingActionRef.current = true
+    setBindingSubmitting(true)
+    setQrError("")
+    setBindingMessage("")
+    try {
+      const response = await run.request((signal) =>
+        apiRequest<AccountLoginResult>("/api/bohrium/wechat/binding/complete", {
+          method: "POST",
+          signal,
+          body: JSON.stringify({
+            bindingId: binding.id,
+            target,
+            countryCode,
+            code: bindingCode.trim(),
+            label: labelRef.current.trim(),
+          }),
+        }),
+        35000
+      )
+      if (!run.isCurrent()) return
+      setBindingCode("")
+      void finishLogin(response, "微信绑定登录").catch(() =>
+        toast.error("登录已成功，刷新账号列表失败，请刷新页面")
+      )
+    } catch (error) {
+      if (!run.isCurrent()) return
+      if (error instanceof ApiError && error.status === 410) {
+        expireWeChatBinding(error.message)
+      } else {
+        setQrError(error instanceof Error ? error.message : "微信手机号绑定失败")
+      }
+    } finally {
+      if (run.isCurrent()) {
+        bindingActionRef.current = false
+        setBindingSubmitting(false)
+      }
     }
   }
 
@@ -369,7 +622,10 @@ export function AccountLoginDialog({
       open={open}
       modal={!captchaOpen}
       onOpenChange={(next) => {
-        if (!captchaOpen) onOpenChange(next)
+        if (!captchaOpen) {
+          if (!next) resetWeChat()
+          onOpenChange(next)
+        }
       }}
     >
       <DialogContent
@@ -401,7 +657,7 @@ export function AccountLoginDialog({
           />
         </div>
 
-        <Tabs value={activeTab} onValueChange={setActiveTab}>
+        <Tabs value={activeTab} onValueChange={changeLoginTab}>
           <TabsList>
             <TabsTrigger value="wechat">微信扫码</TabsTrigger>
             <TabsTrigger value="oauth">Google / 第三方</TabsTrigger>
@@ -412,26 +668,69 @@ export function AccountLoginDialog({
 
           <TabsContent value="wechat" className="space-y-3">
             <p className="text-xs text-muted-foreground">
-              由服务端向 <code>platform.bohrium.com</code> 申请官方微信登录二维码，无图形验证码，适合远程部署。
+              请扫描官方微信登录二维码并在手机确认；若账号需要绑定手机号，将在此继续验证。
             </p>
-            <div className="flex flex-col items-center justify-center rounded-lg border border-dashed bg-muted/30 p-5">
-              {qrUrl ? (
-                <img
-                  src={qrUrl}
-                  alt="微信扫码登录二维码"
-                  className="h-44 w-44 rounded-md border bg-white p-1.5"
-                />
-              ) : (
-                <div className="flex h-44 w-44 flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
-                  <QrCode className="h-8 w-8 opacity-40" />
-                  <span>点击下方按钮生成二维码</span>
-                </div>
-              )}
-              <div className="mt-3 text-xs text-muted-foreground">{qrStatus}</div>
-            </div>
+            {!wechatBinding && (
+              <div className="flex flex-col items-center justify-center rounded-lg border border-dashed bg-muted/30 p-5">
+                {qrUrl ? (
+                  <img
+                    key={qrUrl}
+                    src={qrUrl}
+                    alt="微信扫码登录二维码"
+                    className="h-44 w-44 rounded-md border bg-white p-1.5"
+                    onError={() => {
+                      if (!qrImageRun?.isCurrent()) return
+                      stopPolling()
+                      setQrUrl("")
+                      setQrError("二维码图片加载失败，请检查网络后重新获取")
+                      setQrStatus("请重新获取二维码")
+                    }}
+                  />
+                ) : (
+                  <div className="flex h-44 w-44 flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+                    <QrCode className="h-8 w-8 opacity-40" />
+                    <span>点击下方按钮生成二维码</span>
+                  </div>
+                )}
+              </div>
+            )}
+            <p className="text-xs text-muted-foreground" role="status" aria-live="polite">{qrStatus}</p>
+            {qrError && <p className="text-xs text-destructive" role="alert">{qrError}</p>}
+            {wechatBinding && (
+              <WeChatPhoneBindingForm
+                target={bindingTarget}
+                countryCode={bindingCountryCode}
+                code={bindingCode}
+                secondsLeft={bindingSecondsLeft}
+                cooldown={bindingCooldown}
+                sending={bindingSending}
+                submitting={bindingSubmitting}
+                busy={bindingSending || bindingSubmitting || captchaOpen}
+                message={bindingMessage}
+                onTargetChange={(value) => {
+                  setBindingTarget(value)
+                  setBindingCode("")
+                  setBindingMessage("")
+                  setQrError("")
+                }}
+                onCountryCodeChange={(value) => {
+                  setBindingCountryCode(value)
+                  setBindingCode("")
+                  setBindingMessage("")
+                  setQrError("")
+                }}
+                onCodeChange={setBindingCode}
+                onSendCode={sendWeChatBindingCode}
+                onSubmit={completeWeChatBinding}
+              />
+            )}
             <div className="flex justify-end">
-              <Button onClick={startWeChatQR} disabled={qrBusy}>
-                {qrBusy ? "申请中..." : "获取 / 刷新二维码"}
+              <Button
+                onClick={startWeChatQR}
+                variant={wechatBinding ? "outline" : "default"}
+                disabled={qrBusy || bindingSending || bindingSubmitting || captchaOpen}
+              >
+                {qrBusy ? "申请中..." : wechatBinding ? "重新扫码" : "获取 / 刷新二维码"}
               </Button>
             </div>
           </TabsContent>

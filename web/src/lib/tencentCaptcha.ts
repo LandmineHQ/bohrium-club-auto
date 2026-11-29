@@ -54,56 +54,59 @@ function loadTencentCaptchaSDK(): Promise<TencentCaptchaConstructor> {
     return sdkLoadPromise
   }
 
-  sdkLoadPromise = new Promise<TencentCaptchaConstructor>((resolve, reject) => {
+  const loading = new Promise<TencentCaptchaConstructor>((resolve, reject) => {
     const existing = document.querySelector<HTMLScriptElement>(
       `script[src="${TENCENT_CAPTCHA_SDK_URL}"]`
     )
+    const script = existing || document.createElement("script")
     let settled = false
-    const timer = window.setTimeout(() => {
-      if (!settled) {
-        settled = true
-        sdkLoadPromise = null
-        reject(new Error("加载腾讯云验证码组件超时，请检查浏览器网络是否可访问 turing.captcha.qcloud.com"))
-      }
-    }, 15000)
 
-    const onReady = () => {
-      if (settled) return
-      if (typeof window.TencentCaptcha === "function") {
-        settled = true
-        window.clearTimeout(timer)
-        resolve(window.TencentCaptcha)
-      } else {
-        settled = true
-        window.clearTimeout(timer)
-        sdkLoadPromise = null
-        reject(new Error("腾讯云验证码脚本已加载但未暴露 window.TencentCaptcha"))
-      }
+    const cleanup = () => {
+      window.clearTimeout(timer)
+      script.removeEventListener("load", onReady)
+      script.removeEventListener("error", onError)
     }
-
-    const onError = () => {
+    const fail = (error: Error) => {
       if (settled) return
       settled = true
-      window.clearTimeout(timer)
-      sdkLoadPromise = null
-      reject(new Error("加载腾讯云验证码组件失败，请检查网络或浏览器拦截插件"))
+      cleanup()
+      script.remove()
+      reject(error)
     }
-
-    if (existing) {
-      existing.addEventListener("load", onReady, { once: true })
-      existing.addEventListener("error", onError, { once: true })
-      return
+    const onReady = () => {
+      if (settled) return
+      if (typeof window.TencentCaptcha !== "function") {
+        fail(new Error("腾讯云验证码脚本已加载但未暴露 window.TencentCaptcha"))
+        return
+      }
+      settled = true
+      cleanup()
+      resolve(window.TencentCaptcha)
     }
+    const onError = () => {
+      fail(new Error("加载腾讯云验证码组件失败，请检查网络或浏览器拦截插件"))
+    }
+    const timer = window.setTimeout(() => {
+      fail(new Error("加载腾讯云验证码组件超时，请检查浏览器网络是否可访问 turing.captcha.qcloud.com"))
+    }, 15000)
 
-    const script = document.createElement("script")
-    script.src = TENCENT_CAPTCHA_SDK_URL
-    script.async = true
-    script.onload = onReady
-    script.onerror = onError
-    document.head.appendChild(script)
+    script.addEventListener("load", onReady, { once: true })
+    script.addEventListener("error", onError, { once: true })
+    if (!existing) {
+      script.src = TENCENT_CAPTCHA_SDK_URL
+      script.async = true
+      try {
+        document.head.appendChild(script)
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error("加载腾讯云验证码组件失败"))
+      }
+    }
   })
-
-  return sdkLoadPromise
+  sdkLoadPromise = loading
+  void loading.catch(() => {
+    if (sdkLoadPromise === loading) sdkLoadPromise = null
+  })
+  return loading
 }
 
 /**
