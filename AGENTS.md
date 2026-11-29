@@ -130,4 +130,45 @@ docker compose up -d --build
 - **GitHub Actions macOS runners**: Keep `macos-15-intel` and `macos-15` in `build-binaries.yml` for native smoke testing (`macos-13` and `macos-14` are retired), while `publish-binaries.yml` cross-compiles all 5 pure-Go `CGO_ENABLED=0` targets on `ubuntu-latest` to avoid hosted macOS arm64 runner capacity timeouts.
 - **Timezone data**: `cmd/bohrium-club-auto/main.go` imports `_ "time/tzdata"` so `Asia/Shanghai` works reliably across minimal containers and Windows without host tzdata.
 - **UI Safety**: React JSX automatically escapes rendered values; never use `dangerouslySetInnerHTML` with upstream strings in `web/src/`.
-- **Documentation Sync**: Whenever environment variables, API endpoints, workflows, or recon markers change, update `README.md`, `config/config.example.json`, and `docs/RECON-SNAPSHOT.md` in the same commit.
+- **Documentation Sync**: Whenever environment variables, API endpoints, workflows, or recon markers change, update `README.md`, `config/config.example.json`, `docs-site/`, `docs/RECON-SNAPSHOT.md` (only for actual recon CLI/marker changes), and `AGENTS.md` in the same commit, following Section 7.
+
+## 7. Documentation Structure, Style & Desensitization Guidelines
+
+Use this section as the single rubric when authoring or reviewing documentation and code comments so reviews do not require re-reading every doc file.
+
+### Document Layering & Ownership
+
+- **`README.md`** (public GitHub landing page; highest desensitization bar):
+  - Keep concise in Simplified Chinese: Docker Compose & binary quickstart, first-boot initialization, high-level feature bullets, Mermaid architecture diagram + directory tree, core environment variable table, compact `/api/*` and `/v1/*` endpoint summary tables, and local build commands.
+  - Keep wording strictly neutral and generic (`bohrium-club-auto`, project-owned env/route/DB identifiers only). Do **not** use upstream Chinese brand names (e.g., `玻尔`), enumerate upstream internal hosts/contracts, or link to internal recon/protocol audit notes.
+- **`docs/`** (operational maintainer guides only):
+  - Restricted to `docs/BINARY-BUILDS.md` (multi-platform build & release pipeline) and `docs/RECON-SNAPSHOT.md` (operational guide for `recon pull` / `recon diff`, exit codes, `manifest.json` markers, and Dashboard usage).
+  - Do **not** add ad-hoc protocol audit/research reports under `docs/`, and do **not** append dated reverse-engineering findings or live-test logs to `docs/RECON-SNAPSHOT.md`.
+- **`docs-site/`** (VitePress full user & API manual; `lang: zh-CN`, `noindex, nofollow` + `robots.txt` preserved):
+  - `index.md`: hero + 4 concise feature cards.
+  - `guide/` (`introduction.md`, `quickstart.md`, `installation.md`, `remote-login.md`, `daily-tasks.md`, `admin-console.md`, `faq.md`): user workflows, login modes, daily tasks, console tabs, and troubleshooting using VitePress `::: tip` / `::: warning` callouts.
+  - `api/` (`overview.md`, `admin.md`, `openai.md`): full endpoint tables (`<span class="api-method ...">`), parameter specs, runnable `curl`/JSON/SDK examples, and auth/quota/billing semantics.
+  - `reference/` (`architecture.md`, `configuration.md`, `recon.md`, `binary-builds.md`, `docs-site.md`): module hierarchy, upstream domain contract summary table, env vars + config example, recon, and build references.
+- **`config/config.example.json`**: valid JSON mirroring all user-configurable keys with safe placeholder values (`change-me-strong-password`, `sk-brm-replace-with-random-key`, `2026-01-01T00:00:00Z`).
+- **`AGENTS.md`**: concise English contributor & agent guide holding durable architectural invariants, repository layout, wire-level upstream contract notes, verification commands, and review rules.
+
+### Writing Style & Formatting Conventions
+
+- User-facing docs (`README.md`, `docs/`, `docs-site/`) use concise Simplified Chinese, product-oriented reference prose (tables, bullet lists, runnable `curl`/JSON snippets), and spaced Arabic numerals for durations and counts (e.g., `10 分钟`, `6 位`, `7 天`, `180 秒`).
+- Code comments and `AGENTS.md` use concise English describing behavior and invariants rather than discovery provenance.
+- Never include AI session meta-narratives, review diaries, before/after bugfix postmortems, or experiment chronicles in tracked docs or code comments.
+
+### Sensitive Information & Desensitization Rules
+
+Strictly forbid committing any of the following in tracked files or Git history:
+
+- **Reverse-engineering forensics**: exact Webpack/Vite chunk filenames, hashes, or CDN bundle URLs (`*.chunk.js`, `main.<hash>.js`), module numbers, minified symbol names, desktop installer build hashes/versions tied to local unpacks, internal bundle file paths/line numbers, and binary byte offsets.
+- **Gitignored local evidence citations**: references to local paths under `/recon/` or `/bohrium/` as verification evidence in tracked docs or code comments.
+- **Live-test traces & personal/environment metadata**: real test dates, timestamps, or timezones (e.g., `America/New_York`), single-run billing amounts or exact decimal charges, output byte sizes/hashes, or real account identifiers (`brmToken`, `openId`, `unionId`, phone numbers, UIDs, API keys). Always use synthetic fixtures and placeholders (`sk-brm-YOUR_KEY`, `138...`, `fixture-*`).
+- **Placement rule for necessary technical details**: wire-level protocol headers/endpoints needed by users belong in `docs-site/api/` or `docs-site/reference/architecture.md`; maintainer-only protocol invariants belong in `AGENTS.md` Section 4; never leak either into `README.md` or `docs/RECON-SNAPSHOT.md`.
+
+### Pre-Merge Review & Git Hygiene Checklist
+
+- Keep `main` strictly linear (rebase/squash + `git merge --ff-only`; no merge commits).
+- Before fast-forwarding `main`, clean and amend/squash any branch commits that previously contained un-desensitized docs or forensic comments, then audit `git log <base>..HEAD -p` and `git grep` to confirm zero forbidden artifacts exist in either the tree or commit history.
+- Whenever `docs-site/` is updated, verify `npm run build --prefix docs-site` passes alongside `npm run build --prefix web`, `go vet ./...`, and `go test ./...`.
