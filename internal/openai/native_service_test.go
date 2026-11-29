@@ -259,10 +259,12 @@ func TestNativeImageCancellationSettlesCancelled(t *testing.T) {
 		_, _ = io.WriteString(w, `{"code":0,"data":{"rounds":[]}}`)
 	}))
 	defer billing.Close()
+	release := make(chan struct{})
 	_, srv, st, mgr, key, _ := setupTestGatewayEnvWithPolicy(t, true, func(c *config.Config) {
 		off := false
 		c.Gateway.SessionMirror, c.Gateway.Traces = &off, &off
 	}, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"data":[`)
 		w.(http.Flusher).Flush()
@@ -270,8 +272,12 @@ func TestNativeImageCancellationSettlesCancelled(t *testing.T) {
 		case started <- struct{}{}:
 		default:
 		}
-		<-r.Context().Done()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
 	})
+	t.Cleanup(func() { close(release) })
 	mgr.SetEndpoints(bohrium.Endpoints{WWWBase: billing.URL})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

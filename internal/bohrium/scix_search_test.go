@@ -298,9 +298,15 @@ func TestSciXSearchRejectsRedirectAndRetriesRateLimit(t *testing.T) {
 }
 
 func TestSciXSearchCancellationAndMissingAuth(t *testing.T) {
+	release := make(chan struct{})
 	client := protocolClient(t, func(w http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done()
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
 	})
+	t.Cleanup(func() { close(release) })
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
 	_, err := client.DoSciXSearch(ctx, SciXSearchRequest{Query: "q"}, searchExecution(client), "")
