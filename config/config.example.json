@@ -35,6 +35,12 @@
       }
     ],
     "defaultModel": "dspro-high",
+    "modelEnabled": {
+      "gpt-image-2.5-flare": true,
+      "gpt-image-2.5-sunburst": true,
+      "web-search": true,
+      "paper-search": true
+    },
     "allowNoAuth": false,
     "corsOrigins": "*",
     "preflightMode": true,

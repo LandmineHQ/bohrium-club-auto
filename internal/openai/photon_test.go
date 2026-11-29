@@ -5,7 +5,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,7 +18,7 @@ import (
 )
 
 func TestPhotonCostFromRoundStates(t *testing.T) {
-	settled := int64(25)
+	settled, partial := int64(25), int64(7)
 	amount := &bohrium.SciXBillingAmount{Status: 2, TotalAmount: 25}
 	cases := []struct {
 		name     string
@@ -25,8 +27,8 @@ func TestPhotonCostFromRoundStates(t *testing.T) {
 		wantStat string
 	}{
 		{
-			name:     "settled via actualAmount",
-			round:    bohrium.SciXBillingRound{ActualAmount: &settled},
+			name:     "settled via finished actualAmount",
+			round:    bohrium.SciXBillingRound{OrderState: "finished", ActualAmount: &settled},
 			wantCost: 25,
 			wantStat: store.PhotonStateSettled,
 		},
@@ -50,6 +52,19 @@ func TestPhotonCostFromRoundStates(t *testing.T) {
 			round:    bohrium.SciXBillingRound{},
 			wantCost: 0,
 			wantStat: "",
+		},
+		{
+			name:     "bare actual amount is not final",
+			round:    bohrium.SciXBillingRound{ActualAmount: &partial},
+			wantStat: "",
+		},
+		{
+			name: "partial image payment is priced not settled",
+			round: bohrium.SciXBillingRound{OrderState: "open", ActualAmount: &partial,
+				Amount: &bohrium.SciXBillingAmount{Status: 1, TotalAmount: 7},
+				Calls:  []bohrium.SciXBillingCall{{ExactAmount: "7.387800000000000000"}}},
+			wantCost: 7.3878,
+			wantStat: store.PhotonStatePriced,
 		},
 		{
 			name:     "open order is not settled",
@@ -183,6 +198,88 @@ func TestPhotonTrackerResolvesSettledCost(t *testing.T) {
 	}
 	if len(page.Items) != 1 || page.Items[0].PhotonState != store.PhotonStateSettled || page.Items[0].PhotonCost != 25 {
 		t.Fatalf("persisted photon row = %+v", page.Items)
+	}
+}
+
+// TestPhotonTrackerWaitsForFinalImageOrder verifies that billing polling waits
+// for amount.status == 2 with a matching actualAmount rather than settling early
+// on intermediate partial snapshots, and counts the final key cost exactly once.
+func TestPhotonTrackerWaitsForFinalImageOrder(t *testing.T) {
+	t.Setenv("BOHRIUM_DATA_DIR", t.TempDir())
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	acc, _, err := st.UpsertAccountFromAuth(store.AuthState{Token: "mock-billing-token", UserID: 910008, ExpiresAt: time.Now().Add(time.Hour)}, "billing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var phase atomic.Int32
+	billing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/billing/sessions") {
+			w.WriteHeader(404)
+			return
+		}
+		actual, status, total, order := 7, 1, 7, "open"
+		switch phase.Load() {
+		case 1:
+			status, total, order = 2, 8, "finished" // amount has advanced, actual is still stale
+		case 2:
+			actual, status, total, order = 8, 2, 8, "finished"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"rounds": []any{map[string]any{
+			"rootRunId": "live-image-regression", "sceneType": 12, "orderState": order,
+			"actualAmount": actual, "amount": map[string]any{"status": status, "totalAmount": total},
+			"calls": []any{map[string]any{"exactAmount": "7.387800000000000000", "state": "priced"}},
+		}}})
+	}))
+	defer billing.Close()
+	httpCli, err := chromehttp.New(chromehttp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := bohrium.NewManager(httpCli, cfg, st)
+	mgr.SetEndpoints(bohrium.Endpoints{WWWBase: billing.URL})
+	gw := NewGateway(cfg, mgr)
+	defer gw.Close()
+	entry := store.GatewayUsageRecord{ID: "live-image-regression-request", APIKeyID: "image-test-key", AccountID: acc.ID, Model: "gpt-image-2.5-flare", Endpoint: "/v1/images/generations", RunID: "live-image-regression", Status: 200, CreatedAt: time.Now(), PhotonState: store.PhotonStatePending}
+	if err := st.RecordGatewayUsage(entry); err != nil {
+		t.Fatal(err)
+	}
+	item := &photonPending{RequestID: entry.ID, APIKeyID: entry.APIKeyID, AccountID: acc.ID, RunID: entry.RunID, Deadline: time.Now().Add(time.Minute)}
+	// Invoke actual billing polls directly so the test exercises both HTTP and
+	// persistence without waiting through the production retry backoff.
+	poll := func() {
+		t.Helper()
+		item.NextAt = time.Time{}
+		gw.photon.mu.Lock()
+		gw.photon.pending[item.RequestID] = item
+		gw.photon.mu.Unlock()
+		gw.photon.pollDue()
+	}
+	for _, step := range []int32{0, 1} {
+		phase.Store(step)
+		poll()
+		logs := st.RecentGatewayUsage(1)
+		if item.Done || len(logs) != 1 || logs[0].PhotonState != store.PhotonStatePriced || logs[0].PhotonCost != 7.3878 {
+			t.Fatalf("phase %d prematurely settled: done=%v logs=%+v", step, item.Done, logs)
+		}
+	}
+	phase.Store(2)
+	poll()
+	logs := st.RecentGatewayUsage(1)
+	if !item.Done || len(logs) != 1 || logs[0].PhotonState != store.PhotonStateSettled || logs[0].PhotonCost != 8 {
+		t.Fatalf("final bill not persisted: done=%v logs=%+v", item.Done, logs)
+	}
+	gw.photon.apply(item, bohrium.SciXBillingRound{OrderState: "finished", ActualAmount: func() *int64 { v := int64(8); return &v }(), Amount: &bohrium.SciXBillingAmount{Status: 2, TotalAmount: 8}})
+	used, err := st.GatewayKeyPhotonUsageForAdmission(entry.APIKeyID)
+	if err != nil || used != 8 {
+		t.Fatalf("key total=%v err=%v; want exactly 8", used, err)
 	}
 }
 

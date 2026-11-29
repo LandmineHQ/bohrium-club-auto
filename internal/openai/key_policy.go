@@ -193,10 +193,16 @@ func isTokenGeneratingEndpoint(path string) bool {
 // execution. Usage is settled by RecordRequest (tokens) and by the photon
 // tracker (photons) after the upstream call.
 func (g *Gateway) enforceKeyQuota(w http.ResponseWriter, r *http.Request, key config.APIKey) bool {
+	if isNativeServiceEndpoint(r.URL.Path) && key.PhotonQuota <= 0 && (key.TokenQuota > 0 || key.DailyTokenQuota > 0) {
+		// Tokens cannot represent image/search service costs. Fail closed rather
+		// than letting a token-limited key consume unlimited non-token services.
+		WriteError(w, http.StatusForbidden, "permission_error", "quota_unit_not_supported", "Image and search services require a photon-quota key or a key without consumption quotas.")
+		return false
+	}
 	if key.PhotonQuota <= 0 && key.TokenQuota <= 0 && key.DailyTokenQuota <= 0 {
 		return true
 	}
-	if !isTokenGeneratingEndpoint(r.URL.Path) {
+	if !isTokenGeneratingEndpoint(r.URL.Path) && !isNativeServiceEndpoint(r.URL.Path) {
 		return true
 	}
 	if g.mgr == nil || g.mgr.Store() == nil {

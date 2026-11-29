@@ -146,6 +146,8 @@ func (g *Gateway) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/user/balance", g.withMiddleware(g.handleGetUserBalance))
 	mux.HandleFunc("POST /v1/chat/completions", g.withMiddleware(g.handleChatCompletions))
 	mux.HandleFunc("POST /v1/responses", g.withMiddleware(g.handleCreateResponse))
+	mux.HandleFunc("POST /v1/images/generations", g.withMiddleware(g.handleImageGenerations))
+	mux.HandleFunc("POST /v1/search", g.withMiddleware(g.handleSearch))
 	mux.HandleFunc("GET /v1/responses/{id}/input_items", g.withMiddleware(g.handleGetResponseInputItems))
 	mux.HandleFunc("GET /v1/responses/{id}", g.withMiddleware(g.handleGetResponse))
 	mux.HandleFunc("DELETE /v1/responses/{id}", g.withMiddleware(g.handleDeleteResponse))
@@ -206,7 +208,7 @@ func (g *Gateway) applyCORS(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", origins)
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, x-api-key, api-key, OpenAI-Beta, x-scix-execution, x-session-id, traceparent, X-Refresh-Models")
-	w.Header().Set("Access-Control-Expose-Headers", "x-request-id, openai-request-id, x-bohrium-routing-mode")
+	w.Header().Set("Access-Control-Expose-Headers", "x-request-id, openai-request-id, x-bohrium-routing-mode, x-service-call-id, retry-after")
 }
 
 func (g *Gateway) handleCORS(w http.ResponseWriter, r *http.Request) {

@@ -125,11 +125,17 @@ func TestSciXBillingStateAndFinitePricing(t *testing.T) {
 		round   SciXBillingRound
 		settled bool
 	}{
-		{"settled zero", SciXBillingRound{ActualAmount: &zero}, true},
-		{"negative", SciXBillingRound{ActualAmount: &negative}, false},
+		{"settled zero", SciXBillingRound{OrderState: "finished", ActualAmount: &zero}, true},
+		{"amount alone is not terminal", SciXBillingRound{ActualAmount: &zero}, false},
+		{"negative", SciXBillingRound{OrderState: "finished", ActualAmount: &negative}, false},
 		{"creating placeholder", SciXBillingRound{OrderState: "creating", ActualAmount: &zero}, false},
+		{"open with paid instalment", SciXBillingRound{OrderState: "open", ActualAmount: &zero}, false},
+		{"open amount despite actual", SciXBillingRound{OrderState: "open", ActualAmount: &zero, Amount: &SciXBillingAmount{Status: 1, TotalAmount: 7}}, false},
+		{"pending amount despite finished label", SciXBillingRound{OrderState: "finished", ActualAmount: &zero, Amount: &SciXBillingAmount{Status: 1, TotalAmount: 7}}, false},
 		{"pending amount", SciXBillingRound{Amount: &SciXBillingAmount{Status: 1, TotalAmount: 7}}, false},
 		{"settled amount", SciXBillingRound{Amount: &SciXBillingAmount{Status: 2, TotalAmount: 7}}, true},
+		{"settled amount zero without actual", SciXBillingRound{Amount: &SciXBillingAmount{Status: 2, TotalAmount: 0}}, true},
+		{"conflicting final fields", SciXBillingRound{OrderState: "finished", ActualAmount: &zero, Amount: &SciXBillingAmount{Status: 2, TotalAmount: 7}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.round.Settled() != tc.settled {

@@ -8,8 +8,8 @@ cmd/bohrium-club-auto/main.go   CLI 入口（serve / recon pull / recon diff / v
 ├── internal/config/            环境变量 + data/config.json 原子配置管理
 ├── internal/store/             纯 Go SQLite（data/bohrium.db）：多账号、7 天会话绑定、光子账本、Responses 记录、日志
 ├── internal/prompts/           go:embed 内嵌题库、100 篇文献目录、SciMaster 提示词与 16 项桌面 tools
-├── internal/bohrium/           多账号 Client Manager、认证、每日任务（含桌面端任务）、资产与 SciX LLM
-├── internal/openai/            OpenAI /v1/* 网关、余额加权路由池与 Chat/Responses 双向桥接
+├── internal/bohrium/           多账号 Client Manager、认证、每日任务（含桌面端任务）、资产、SciX LLM 与生图/搜索客户端
+├── internal/openai/            OpenAI /v1/* 网关、余额加权路由池、Chat/Responses 双向桥接与生图/搜索接口
 ├── internal/scheduler/         多账号错峰随机签到、自动续期、余额刷新与过期绑定清理
 ├── internal/recon/             线上前端静态资源抓取与 SHA-256 / 契约标记比对
 ├── internal/server/            管理员鉴权门禁、限流、REST API 与 SPA 托管
@@ -31,5 +31,5 @@ cmd/bohrium-club-auto/main.go   CLI 入口（serve / recon pull / recon diff / v
 | --- | --- | --- |
 | `club.bohrium.com` | 每日任务列表 `/api/plaza/tasks`、领取 `/api/plaza/tasks/claim`、社区会话 `/api/platform/session` 与 `/api/enroll` | 携带 `Cookie: brmToken=...`、`Origin`、`Referer` 与 `X-Plaza-Daily-Task-Gateway: production` |
 | `platform.bohrium.com` | 微信扫码、OAuth 授权、验证码与密码登录 | `/api/account/wechat/*`、`/api/account/oauth_url`、`/api/oauth/verify` 等 |
-| `www.bohrium.com` | 账号资料、光子与配额查询、文献上传、`refresh_token` 及 SciX LLM 接口 | Web 接口使用浏览器 UA；`/scix/llm/*` 使用桌面端原生头 `x-scix-runtime: scix_local` 与 `x-scix-execution` |
+| `www.bohrium.com` | 账号资料、光子与配额查询、文献上传、`refresh_token` 及 SciX LLM/生图/搜索接口 | Web 接口使用浏览器 UA；`/scix/llm/*` 使用桌面端原生头 `x-scix-runtime: scix_local` 与 `x-scix-execution`；`/scix/search/*` 使用五字段 `x-scix-service-execution` |
 | `sb-cloud.dp.tech` | Reader 登记、Web 端聊天、任务事件上报 `query-events` 与工作流取消 `/cancel` | `Authorization: Bearer <brmToken>` |

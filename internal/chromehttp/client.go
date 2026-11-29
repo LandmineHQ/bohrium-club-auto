@@ -14,11 +14,11 @@ import (
 
 // DefaultChromeUA mimics a current stable Desktop Chrome browser on Windows 10/11.
 const (
-	DefaultChromeUA           = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
-	DefaultSecCHUA            = `"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"`
-	DefaultSecCHUAMobile      = "?0"
-	DefaultSecCHUAPlatform    = `"Windows"`
-	DefaultAcceptLanguage     = "zh-CN,zh;q=0.9,en;q=0.8"
+	DefaultChromeUA        = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+	DefaultSecCHUA         = `"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"`
+	DefaultSecCHUAMobile   = "?0"
+	DefaultSecCHUAPlatform = `"Windows"`
+	DefaultAcceptLanguage  = "zh-CN,zh;q=0.9,en;q=0.8"
 )
 
 // Options configures a Chrome-emulating HTTP client.
@@ -209,6 +209,14 @@ func (c *Client) DoNative(req *http.Request) (*http.Response, error) {
 // DoNativeStream executes a streaming HTTP request without Chrome browser headers or total body timeout.
 func (c *Client) DoNativeStream(req *http.Request) (*http.Response, error) {
 	return c.nativeStreamClient.Do(req)
+}
+
+// DoNativeStreamNoRedirect preserves the desktop tools' redirect:error policy.
+// A per-call copy avoids mutating a shared client while concurrent calls run.
+func (c *Client) DoNativeStreamNoRedirect(req *http.Request) (*http.Response, error) {
+	cli := *c.nativeStreamClient
+	cli.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
+	return cli.Do(req)
 }
 
 // Response holds a fully read HTTP response.

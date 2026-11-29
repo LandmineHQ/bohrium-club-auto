@@ -1,6 +1,6 @@
 # OpenAI 兼容网关（多账号混合池 · Chat Completions & Responses API）
 
-`bohrium-club-auto` 内置了一套严格遵循 **Bohrium 桌面客户端（SciX）原生协议** 的多账号混合路由 OpenAI 兼容网关，向外暴露标准的 `/v1/models`、CC Switch 兼容的 `/v1/user/balance`、`/v1/chat/completions` 与 `/v1/responses` 接口。
+`bohrium-club-auto` 内置了一套严格遵循 **Bohrium 桌面客户端（SciX）原生协议** 的多账号混合路由 OpenAI 兼容网关，向外暴露标准的 `/v1/models`、CC Switch 兼容的 `/v1/user/balance`、`/v1/chat/completions`、`/v1/responses`、`/v1/images/generations` 以及扩展 `/v1/search` 接口。
 
 ## 多账号路由池与余额加权粘性绑定（SQLite）
 
@@ -17,7 +17,7 @@
 - **独立桌面传输层（无浏览器头泄漏）**：对 `/scix/llm/*` 使用独立于 Web 签到的原生 HTTP 传输层——不注入 Chrome `User-Agent` / `Sec-CH-UA*` / `Accept-Language`，也不泄漏 Go 默认 UA，仅携带 `scix.exe` 白名单请求头及 `x-scix-runtime: scix_local`。
 - **桌面执行上下文头与会话粘性**：自动生成或透传补全 unpadded base64url 编码的 `x-scix-execution` 请求头（包含 `version: 1`、`scenario: "local_agent"`、持久化 `storeId`、按会话保持稳定的 `rootSessionId`/`sessionId`/`sessionCreatedAt`、按用户轮次新建并在工具续跑时复用的 `rootRunId`/`runId` 与 `toolCallId`、`purpose`、`recoveryAttempt`、`question`），以及 W3C `traceparent`。
 - **两层额度预检与兜底（与客户端一致）**：默认开启新轮次 `POST /billing/preflight` 准入预检（仅带 `Authorization`、`traceparent` 与 `x-scix-runtime`，与后续 LLM 请求共享同一 `traceparent`；Agent 多步工具续跑 `role: "tool"` / `function_call_output` 自动跳过重复预检）；若预检拒绝或运行中上游返回光子不足（`insufficient_balance` / `BILLING_PHOTON_NOT_ENOUGH`），统一返回 HTTP `402` 与 `insufficient_quota` / `insufficient_balance` 错误信封。可通过控制台或 `BOHRIUM_GATEWAY_PREFLIGHT=false` 关闭前置预检。
-- **上游始终 SSE 流式拉取**：无论外部调用方传 `stream: true` 还是 `stream: false`，网关对 Bohrium 上游均以 `stream: true`（Chat 模式附带 `stream_options: { include_usage: true }`）发起请求；当调用方要求非流式时，由网关在本地实时聚合 SSE 帧为完整 JSON 响应返回。
+- **Chat/Responses 上游始终 SSE 流式拉取**：对于 Chat Completions 与 Responses，无论外部调用方传 `stream: true` 还是 `stream: false`，网关对 Bohrium 上游均以 `stream: true`（Chat 模式附带 `stream_options: { include_usage: true }`）发起请求；当调用方要求非流式时，由网关在本地实时聚合 SSE 帧为完整 JSON 响应返回。
 - **CDN / 反代长耗时保活与 `499` 断连识别**：若 Bohrium 上游在大上下文 Prefill 阶段超过 **8 秒**仍未下发响应头，网关会提前向客户端提交 `HTTP 200` 与首个保活帧，并在此后及响应聚合/流式等待期间每 **10 秒**发送标准 SSE `: keepalive` 注释（流式）或前置空白符（非流式 JSON，符合 JSON 规范），帮助请求稳定穿透 Cloudflare（100s）、Nginx/OpenResty（60s）或客户端 30s 首字节超时（8 秒内快速返回的 401/402/400 错误仍完整保留原始状态码与首字节前故障转移）；若客户端或 CDN 提前断开连接，用量日志准确记为 HTTP `499`（与上游 `502` 严格区分）。
 - **SciMaster 系统提示词开关（默认开启）**：默认对主模型自动前置 Bohrium 桌面客户端原生 `SciMaster` 系统提示词（`title`/`summary`/`vision` 辅助模型与调用方已自带 `You are SciMaster` 前缀的请求不重复注入；`vision` 在桌面客户端中以 `purpose: "read_image"` 运行并使用独立短提示词），可在 Web 控制台「03 OpenAI 网关」或通过 `BOHRIUM_GATEWAY_SCIMASTER_PROMPT=false` 一键关闭以纯透传原始 Prompt。
 - **原生兼容性规范化**：遵循客户端 `chat_completions` / `responses` 兼容规则（Chat 模式将 `developer` 规范化为 `system`、合并 `max_completion_tokens` 到 `max_tokens`、剥离 `store`；Responses 模式将系统提示词放进 `input[0]` 并附带 `prompt_cache_key` 与 `store: false`；函数工具默认补齐 `strict: false`；自动将推理强度 `reasoning_effort` 映射至目标模型支持的档位并过滤上游 `: heartbeat` 心跳注释）。
@@ -53,9 +53,63 @@ Bohrium 上游对不同模型限定了原生端点：
 | `GET` | `/v1/user/balance` | CC Switch 通用余额接口；Token 限额下以 `TOKEN` 为单位返回累计与当日额度取小后的有效剩余，光子限额下以 `PHOTON` 为单位返回剩余光子及 `photon_limit`/`photon_used`/`photon_remaining`，未设限额时以 `PHOTON` 为单位返回路由池可用总光子数 |
 | `POST` | `/v1/chat/completions` | 完整 Chat Completions（SSE/非流式、工具调用、`reasoning_effort`、多模态图像、`response_format`） |
 | `POST` | `/v1/responses` | 完整 Responses API（SSE/非流式、`instructions`、`input` 项数组、工具调用、推理、视觉、`previous_response_id`） |
+| `POST` | `/v1/images/generations` | 同步 Base64 生图（`gpt-image-2.5-flare` / `gpt-image-2.5-sunburst`，`n=1`、`size=auto`，不含编辑与 URL 托管） |
+| `POST` | `/v1/search` | 扩展网页/论文搜索接口（独立调用，非 OpenAI 内置 `web_search` 托管工具） |
 | `GET` | `/v1/responses/{id}` | 获取已存储的响应对象 |
 | `GET` | `/v1/responses/{id}/input_items` | 获取已存储响应的输入项列表 |
 | `DELETE` | `/v1/responses/{id}` | 删除本地存储的响应记录 |
+
+## 图像生成与搜索
+
+两者沿用 API Key、显式入池账号、速率/并发限制及轮次光子追踪，但不走 Chat/Responses 的工具循环。调用者必须使用**光子额度 Key 或未设消费额度的 Key**；仅 Token 限额的 Key 返回 `403 quota_unit_not_supported`，避免不可按 Token 度量的服务绕过额度控制。光子额度耗尽返回 `429 photon_quota_exceeded`。
+
+### 同步图像生成（`POST /v1/images/generations`）
+
+```bash
+curl http://127.0.0.1:8788/v1/images/generations \
+  -H "Authorization: Bearer sk-brm-YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt-image-2.5-flare","prompt":"一张清晰的科学示意图，横向构图","n":1,"response_format":"b64_json"}'
+```
+
+返回 `{created, data:[{b64_json,...}], ...}`；Base64 解码后由调用方保存，网关不在服务端落盘或合成水印。
+
+| 参数 | 范围 / 默认值 |
+| --- | --- |
+| `prompt` | 必填非空字符串，画幅比例可在提示词中描述 |
+| `model` | 默认 `gpt-image-2.5-flare`；精细档 `gpt-image-2.5-sunburst`；兼容别名 `standard` / `fine` |
+| `n` / `size` / `background` | 仅支持 `1` / `auto` / `auto` |
+| `quality` | `low` / `medium`（默认）/ `high` / `auto` |
+| `output_format` | `png`（默认）/ `jpeg` |
+| `response_format` | 仅支持 `b64_json`（默认） |
+
+未知字段、显式 `null`、`stream`、多图、自定义像素尺寸与 URL 输出均返回 `400`；不支持参考图编辑或 `multipart/form-data`。该接口遵循独立 JSON Images 协议，不从文本模型目录校验，也不调用文本模型的 `preflight`。整体超时 300 秒，不跟随重定向。
+
+### 网页与论文搜索（`POST /v1/search`）
+
+`/v1/search` 为网关扩展接口，不等同于 Responses 的内置 `web_search` / `web_search_preview` 托管工具；应用需主动调用该端点并自行将检索结果回传给模型。
+
+```bash
+curl http://127.0.0.1:8788/v1/search \
+  -H "Authorization: Bearer sk-brm-YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"quantum error correction","type":"web","location":"global","site":"arxiv.org","recency":"oneWeek","numResults":5}'
+```
+
+- `type`：`web`（默认）或 `paper`。
+- `web`：`location=cn`（默认，GLM→Serper）或 `global`（Serper）；`query` 最多 200 个 Unicode 字符。
+- `paper`：`location=en`（默认，Bohrium→Exa）或 `zh`（Bohrium）。
+- `numResults` / `limit`：同义参数，默认 `5`，限制 `1–10`；同时提供时必须一致。
+- `site`：仅 `web` 支持，必须为裸域名（不接受 URL、端口或路径）。
+- `recency`：仅 `web` 支持，可选 `oneDay` / `oneWeek` / `oneMonth` / `oneYear` / `noLimit`（默认）。
+- 返回 `{object:"search",created,query,type,location,provider,sources,service_call_ids}`；结果自动过滤非法链接与重复项，并保留可获取的 `title`、`url`、`excerpt`、`publicationDate`、`DOI` 等元数据。
+- 整体超时 180 秒，不跟随重定向；上游供应商异常时按固定路由顺序自动回退，账号认证、权限或余额错误不会降级重试其他供应商。
+
+### 权限、限额与结算说明
+
+Key 的 `allowedModels` 与全局 `gateway.modelEnabled` 开关统一使用规范 ID：生图使用 `gpt-image-2.5-flare` / `gpt-image-2.5-sunburst`（`standard` / `fine` 先规范化后校验），搜索使用服务策略 ID `web-search` / `paper-search`。文本 `/v1/models` 目录不保证列出上述独立服务 ID，限制白名单的 Key 可通过管理接口显式添加。
+
+每次独立生图或搜索请求均新建独立 `rootRunId`，并忽略外部传入的执行头，以免干扰既有 Chat 工具续跑轮次；`x-session-id` 仅在同一 Key 与同类服务内提供账号粘性。终态复用 `rounds/finish` 与异步账单查询（不生成额外标题，已知零与 `unknown` 严格区分）。由于同步 JSON 接口在完成前不发送 SSE 保活帧，反代与客户端读取超时应至少覆盖对应的 180 秒 / 300 秒。
 
 ### `/v1/models` 扩展字段（OpenRouter 与多客户端兼容超集）
 

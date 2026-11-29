@@ -35,8 +35,8 @@ type SciXBillingCall struct {
 	CreatedAt   string `json:"createdAt"`
 }
 
-// SciXBillingAmount mirrors the order amount object; status 1 and 2 both carry a
-// final integer totalAmount, and status 2 terminates polling in the web client.
+// SciXBillingAmount mirrors the order amount object. Status 1 exposes an
+// intermediate integer; status 2 is the web client's polling stop condition.
 type SciXBillingAmount struct {
 	Status      int   `json:"status"`
 	TotalAmount int64 `json:"totalAmount"`
@@ -170,8 +170,21 @@ func (r SciXBillingRound) Settled() bool {
 	if strings.EqualFold(strings.TrimSpace(r.OrderState), "creating") {
 		return false
 	}
-	return (r.ActualAmount != nil && *r.ActualAmount >= 0) ||
-		(r.Amount != nil && r.Amount.Status == 2 && r.Amount.TotalAmount >= 0)
+	// actualAmount can contain an already-paid instalment while an order is
+	// still open. The desktop web client stops only at amount.status == 2;
+	// status 1 must override even a present actualAmount or a finished label.
+	if r.Amount != nil {
+		if r.Amount.Status != 2 || r.Amount.TotalAmount < 0 {
+			return false
+		}
+		// Concurrent snapshots can expose an old actualAmount beside the final
+		// total. Wait for agreement rather than guessing which field is newer.
+		return r.ActualAmount == nil || *r.ActualAmount == r.Amount.TotalAmount
+	}
+	// For envelopes without the amount object, require explicit finality and
+	// a known amount. A bare actualAmount (including zero) is insufficient.
+	return strings.EqualFold(strings.TrimSpace(r.OrderState), "finished") &&
+		r.ActualAmount != nil && *r.ActualAmount >= 0
 }
 
 // PricedTotal sums the per-call decimal pricing. It is an estimate used while the

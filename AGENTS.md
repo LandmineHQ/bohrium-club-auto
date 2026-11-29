@@ -50,19 +50,21 @@ internal/bohrium/                 Upstream Bohrium API client & multi-account Ma
   endpoints.go                        Host URLs, constants, header builders, JWT parser, AccountStore interface
   manager.go                          Multi-account Client pool manager (per-account isolation, login scopes, balance sync)
   auth.go                             WeChat QR login, AES-128-CBC password helper, token refresh, club session/enroll
+  wechat_binding.go                   WeChat QR phone binding SMS sender & regist_and_bind client
   tasks.go                            Plaza daily task listing, claim-all/claim-one, 4-task classification
   assets.go                           Photons, wallet, expiring lots, ledger, quotas, storage capacity
   papers.go                           PDF selection, cache, arXiv download + mirror fallback, offline fallback
   desktop_task.go                     Task #2 Bohrium desktop client executor (full 16 tools + SciMaster + immediate stream cancel + query-events)
   executor.go                         4-task execution orchestration, query-events telemetry (3-attempt retry), immediate cancel
-  scix_llm.go                         Bohrium desktop SciX Sigma LLM client (/models, /billing/preflight, /chat/completions, /responses, per-account storeId)
+  scix_llm.go                         Bohrium desktop SciX Sigma LLM client (/models, /billing/preflight, /chat/completions, /responses, /images/generations, per-account storeId)
+  scix_search.go                      Bohrium desktop SciX search client (/scix/search/{service}{path} with fixed provider fallback)
   scix_billing.go                     Run settlement (rounds/finish), billing session polling, and first-turn session title generation
   scix_mirror.go                      Optional read-only local session/event mirror client (gateway.sessionMirror)
   scix_traces.go                      Optional OTLP span trace reporter (gateway.otlpTraces)
-internal/openai/                  OpenAI-compatible /v1/* gateway (weighted-balance PoolRouter, SQLite 7d bindings, failover, per-key token/photon quotas, run-level billing/mirror/traces, bidirectional bridge, SSE stream + tests)
+internal/openai/                  OpenAI-compatible /v1/* gateway (weighted-balance PoolRouter, SQLite 7d bindings, failover, per-key token/photon quotas, run-level billing/mirror/traces, bidirectional bridge, /v1/images/generations, /v1/search, SSE stream + tests)
 internal/scheduler/               Multi-account randomized daily scheduler (Asia/Shanghai, per-account jitter + anti-burst gap) + token refresh + balance sync + binding TTL purge
 internal/recon/                   Frontend snapshot/diff engine + contract marker scanner + tests
-internal/server/                  Admin cookie/header auth, rate limiter, REST API, embedded SPA router + tests
+internal/server/                  Admin cookie/header auth, rate limiter, REST API, WeChat phone binding session store, embedded SPA router + tests
 web/                              React + Vite + TypeScript + Tailwind CSS + shadcn/ui frontend (compiled into gitignored web/dist, embedded via web/embed.go)
 docs/BINARY-BUILDS.md             Multi-platform static binary & Docker build/release guide
 docs/RECON-SNAPSHOT.md            Recon snapshot & drift check guide
@@ -92,6 +94,8 @@ docs-site/                        VitePress documentation site (independent npm 
   - Upstream enforces per-model endpoint routing (`api: "chat_completions"` models reject `/responses`, omitted `api` models speak stateless `/responses` with `store: false`); `internal/openai` transparently bridges both directions while keeping upstream requests 100% native.
   - Streaming LLM calls MUST use `chromehttp.Client.DoStream` (`Timeout: 0`, `ResponseHeaderTimeout: 3m`) so long reasoning/generation streams are never terminated by the 45s non-streaming timeout.
   - Run settlement & optional telemetry: finish root runs via `POST /rounds/finish` and poll `GET /billing/sessions?rootRunIds=...`; optional session mirror (`gateway.sessionMirror`), first-turn title call (`gateway.sessionTitle`), and OTLP traces (`gateway.otlpTraces`) default to enabled and can be disabled individually.
+  - Synchronous image generation (`POST /images/generations`): uses `purpose: "generate_image"` with `DoNativeStreamNoRedirect`, skips LLM model catalog and `/billing/preflight`, and supports `gpt-image-2.5-flare` / `gpt-image-2.5-sunburst` (`standard` / `fine` aliases).
+  - Desktop search proxy (`POST /scix/search/{service}{path}`): uses the 5-field `x-scix-service-execution` header without Chrome or LLM headers and routes strictly through the fixed provider allowlist (`glm`->`serper` for web, `bohrium`->`exa` for paper); both `/v1/images/generations` and `/v1/search` require photon-quota or unlimited keys (`403 quota_unit_not_supported` for token-only keys).
 
 ## 5. Build, Test, and Verification
 
