@@ -3,12 +3,10 @@ package openai
 import (
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"bohrium-club-auto/internal/bohrium"
 	"bohrium-club-auto/internal/store"
 )
 
@@ -251,7 +249,15 @@ data: {"type":"response.completed","response":{"id":"resp_parallel_done","object
 // open_run_at, so the round retains its true age for the staleness sweep.
 func TestFailedFinishPreservesOriginalOpenRunTimestamp(t *testing.T) {
 	var calls atomic.Int32
-	gw, accountID, entries, _ := newBillingReviewGateway(t, toolRoundUpstream(&calls, "call_retry"))
+	finishAttempted := make(chan struct{}, 4)
+	gw, accountID, entries, _ := newBillingReviewGatewayWithFinish(t, toolRoundUpstream(&calls, "call_retry"), func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"error":"temporary failure"}`)
+		select {
+		case finishAttempted <- struct{}{}:
+		default:
+		}
+	})
 
 	reviewRequest(t, gw, accountID, "/v1/responses", map[string]any{"model": "responses-model", "input": "Find a record"})
 	first := nextReviewEntry(t, entries)
@@ -264,30 +270,6 @@ func TestFailedFinishPreservesOriginalOpenRunTimestamp(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-
-	finishAttempted := make(chan struct{}, 4)
-	upstream2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/models":
-			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"responses-model"}]}`)
-		case "/billing/preflight":
-			_, _ = io.WriteString(w, `{"allowed":true}`)
-		case "/bohrapi/v1/sigma-search/api/v1/scix/llm/billing/sessions":
-			_, _ = io.WriteString(w, `{"rounds":[]}`)
-		case "/bohrapi/v1/sigma-search/api/v1/scix/llm/rounds/finish":
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = io.WriteString(w, `{"error":"temporary failure"}`)
-			select {
-			case finishAttempted <- struct{}{}:
-			default:
-			}
-		default:
-			toolRoundUpstream(&calls, "call_retry")(w, r)
-		}
-	}))
-	t.Cleanup(upstream2.Close)
-	t.Cleanup(gw.Close)
-	gw.mgr.SetEndpoints(bohrium.Endpoints{WWWBase: upstream2.URL, AgentBase: upstream2.URL, SigmaLLMBase: upstream2.URL})
 
 	reviewRequest(t, gw, accountID, "/v1/responses", map[string]any{
 		"model": "responses-model",

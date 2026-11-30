@@ -20,6 +20,11 @@ import (
 
 func newBillingReviewGateway(t *testing.T, upstream http.HandlerFunc) (*Gateway, string, <-chan RequestLogEntry, <-chan map[string]any) {
 	t.Helper()
+	return newBillingReviewGatewayWithFinish(t, upstream, nil)
+}
+
+func newBillingReviewGatewayWithFinish(t *testing.T, upstream, onFinish http.HandlerFunc) (*Gateway, string, <-chan RequestLogEntry, <-chan map[string]any) {
+	t.Helper()
 	t.Setenv("BOHRIUM_DATA_DIR", t.TempDir())
 	t.Setenv("BOHRIUM_GATEWAY_SESSION_TITLE", "false")
 	t.Setenv("BOHRIUM_GATEWAY_SESSION_MIRROR", "false")
@@ -49,6 +54,10 @@ func newBillingReviewGateway(t *testing.T, upstream http.HandlerFunc) (*Gateway,
 		case "/bohrapi/v1/sigma-search/api/v1/scix/llm/billing/sessions":
 			_, _ = io.WriteString(w, `{"rounds":[]}`)
 		case "/bohrapi/v1/sigma-search/api/v1/scix/llm/rounds/finish":
+			if onFinish != nil {
+				onFinish(w, r)
+				return
+			}
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			finishes <- body
