@@ -69,6 +69,8 @@ function preflightModeLabel(mode?: string): { label: string; variant: "ok" | "in
   switch (mode) {
     case "preflight":
       return { label: "预检计费", variant: "ok" }
+    case "turn_skip":
+      return { label: "同轮跳过", variant: "info" }
     case "tool_skip":
       return { label: "工具续传", variant: "info" }
     case "disabled":

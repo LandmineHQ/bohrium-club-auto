@@ -36,7 +36,7 @@ type RequestLogEntry struct {
 	Stream           bool             `json:"stream"`
 	HasTools         bool             `json:"hasTools,omitempty"`
 	HasVision        bool             `json:"hasVision,omitempty"`
-	PreflightMode    string           `json:"preflightMode,omitempty"` // "preflight" | "tool_skip" | "disabled"
+	PreflightMode    string           `json:"preflightMode,omitempty"` // "preflight" | "turn_skip" | "disabled" (legacy rows: "tool_skip")
 	SciMasterPrompt  bool             `json:"sciMasterPrompt,omitempty"`
 	UsageMultiplier  float64          `json:"usageMultiplier,omitempty"`
 	WeightedTokens   float64          `json:"weightedTokens,omitempty"`

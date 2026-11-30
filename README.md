@@ -136,7 +136,7 @@ docs-site/               VitePress 文档工程
 | `BOHRIUM_API_KEYS` | 自动生成 | 逗号分隔的 `/v1/*` API Key |
 | `BOHRIUM_GATEWAY_DEFAULT_MODEL` | `dspro-high` | 默认模型 |
 | `BOHRIUM_GATEWAY_ALLOW_NO_AUTH` | `false` | 是否允许无 Key 访问 `/v1/*` |
-| `BOHRIUM_GATEWAY_PREFLIGHT` | `true` | 新对话前执行计费预检 |
+| `BOHRIUM_GATEWAY_PREFLIGHT` | `true` | 每轮对话前执行计费预检（同轮后续调用不重复预检） |
 | `BOHRIUM_GATEWAY_SCIMASTER_PROMPT` | `true` | 主模型前置系统提示词开关 |
 | `BOHRIUM_GATEWAY_SESSION_MIRROR` | `true` | 是否同步写入只读会话镜像 |
 | `BOHRIUM_GATEWAY_SESSION_TITLE` | `true` | 是否在会话首轮自动生成标题（计入同轮光子） |

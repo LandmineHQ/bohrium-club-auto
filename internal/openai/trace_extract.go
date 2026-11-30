@@ -38,6 +38,25 @@ func toolResultsFromMessages(messages []ChatMessage) []ToolResult {
 	return out
 }
 
+// answeredToolCallIDs lists the tool calls a request answers, wherever those answers
+// sit in the request, so the router can match them to the round that issued them.
+func answeredToolCallIDs(results []ToolResult) []string {
+	if len(results) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(results))
+	seen := make(map[string]bool, len(results))
+	for _, result := range results {
+		id := strings.TrimSpace(result.CallID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
 // toolCallsFromResponse extracts assistant tool calls from a non-stream response.
 func toolCallsFromResponse(resp *ChatCompletionResponse) []ToolCallRecord {
 	if resp == nil || len(resp.Choices) == 0 {

@@ -5,6 +5,38 @@ import (
 	"time"
 )
 
+func TestGatewayUsageLogKeepsLegacyPreflightMode(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct{ id, mode string }{
+		{"legacy", "tool_skip"},
+		{"current", "turn_skip"},
+	} {
+		if err := st.RecordGatewayUsage(GatewayUsageRecord{
+			ID: tc.id, CreatedAt: now, APIKeyID: "key", AccountID: "acc",
+			Model: "dsflash-high", Endpoint: "/v1/chat/completions", Status: 200, PreflightMode: tc.mode,
+		}); err != nil {
+			t.Fatalf("RecordGatewayUsage %s: %v", tc.id, err)
+		}
+	}
+	page, err := st.ListGatewayUsageLogs(UsageLogsQueryOptions{RangeDays: 7, Now: now, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatalf("ListGatewayUsageLogs: %v", err)
+	}
+	got := make(map[string]string, len(page.Items))
+	for _, item := range page.Items {
+		got[item.ID] = item.PreflightMode
+	}
+	if got["legacy"] != "tool_skip" || got["current"] != "turn_skip" {
+		t.Fatalf("preflight mode column must preserve both spellings, got %+v", got)
+	}
+}
+
 func TestGatewayUsageAnalyticsAndRetentionPurge(t *testing.T) {
 	st, err := Open(t.TempDir())
 	if err != nil {
@@ -67,7 +99,7 @@ func TestGatewayUsageAnalyticsAndRetentionPurge(t *testing.T) {
 			Stream:           false,
 			HasTools:         false,
 			HasVision:        true,
-			PreflightMode:    "tool_skip",
+			PreflightMode:    "turn_skip",
 			SciMasterPrompt:  true,
 			UsageMultiplier:  2.0,
 			Status:           200,
