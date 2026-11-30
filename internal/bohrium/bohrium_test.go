@@ -208,7 +208,11 @@ func TestRunAllTasksIncludingDesktopClientAndImmediateCancel(t *testing.T) {
 	}
 
 	var srvURL string
+	crossAccountWrites := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/membership/receive_photon") {
+			crossAccountWrites++
+		}
 		mu.Lock()
 		isSciXLLM := r.URL.Path == "/models" || r.URL.Path == "/billing/preflight" || r.URL.Path == "/chat/completions"
 		if isSciXLLM {
@@ -416,12 +420,6 @@ func TestRunAllTasksIncludingDesktopClientAndImmediateCancel(t *testing.T) {
 				reportedKeys[tk] = true
 			}
 			_, _ = w.Write([]byte(`{"ok":true}`))
-		case "/bohrapi/v1/sigma-search/api/v1/scix/membership/client-activity":
-			addSchemaErr(checkExactKeys("client-activity query", queryKeys(r.URL.Query()), []string{"channel"}))
-			if r.URL.Query().Get("channel") != DesktopLoginChannel {
-				addSchemaErr(fmt.Sprintf("client-activity channel=%q want %q", r.URL.Query().Get("channel"), DesktopLoginChannel))
-			}
-			_, _ = w.Write([]byte(`{"code":0,"data":{"newUserBenefitWithinPeriod":false,"newUserBenefitFirstLogin":false,"hasOldActivityLogin":true}}`))
 		default:
 			if strings.HasPrefix(r.URL.Path, "/api/v1/chat/") && strings.HasSuffix(r.URL.Path, "/cancel") {
 				cancelCalls++
@@ -513,6 +511,9 @@ func TestRunAllTasksIncludingDesktopClientAndImmediateCancel(t *testing.T) {
 	}
 	if !res.AllWebDone {
 		t.Fatalf("expected AllWebDone=true (all 4 tasks complete), got %+v", res)
+	}
+	if crossAccountWrites != 0 {
+		t.Fatalf("task execution must not call the retired benefit claim endpoint, observed %d calls", crossAccountWrites)
 	}
 }
 
@@ -1473,8 +1474,6 @@ func TestDesktopChannelLoginStrictRequestSchemas(t *testing.T) {
 			_, _ = w.Write([]byte(`{"code":0,"data":{"userId":501,"orgId":601,"name":"DesktopLoginUser"}}`))
 		case "/api/platform/session":
 			_, _ = w.Write([]byte(`{"logged_in":true,"binding":{"nickname":"DesktopLoginUser"}}`))
-		case "/bohrapi/v1/sigma-search/api/v1/scix/membership/client-activity":
-			_, _ = w.Write([]byte(`{"code":0,"data":{"newUserBenefitWithinPeriod":true,"newUserBenefitFirstLogin":false,"hasOldActivityLogin":true}}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -1665,7 +1664,7 @@ func TestDesktopChannelLoginStrictRequestSchemas(t *testing.T) {
 	}
 }
 
-func TestClientLoginBenefitStrictStatusGateAndSchema(t *testing.T) {
+func TestClientLoginBenefitStatusMirrorsClientMembershipSurface(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("BOHRIUM_DATA_DIR", tmp)
 	cfgMgr, _ := config.Load()
@@ -1673,43 +1672,76 @@ func TestClientLoginBenefitStrictStatusGateAndSchema(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	var (
-		mu                  sync.Mutex
-		withinPeriod        = true
-		firstLogin          = true
-		hasOldActivityLogin = false
-		activityCalls       int
-		receiveCalls        int
-		lastActivityQuery   url.Values
-		lastReceiveBody     map[string]any
-		lastReceiveHeaders  http.Header
+		mu             sync.Mutex
+		activityHits   int
+		activationHits int
+		infoHits       int
+		writes         int
+		lastQuery      url.Values
+		lastAuth       http.Header
+		activityStatus = http.StatusOK
+		activityCode   = 0
+		activityRaw    = ""
+		activationOK   = true
+		infoOK         = true
+		activity       = map[string]any{
+			"isWithinActivityPeriod": true,
+			"isFirstLogin":           true,
+			"hasOldActivityLogin":    false,
+		}
+		activation = map[string]any{
+			"newUserBenefitHasReceived":  false,
+			"hasReceivedTrialMembership": false,
+		}
+		info = map[string]any{
+			"display":         true,
+			"level":           "Plus",
+			"expireDate":      "2099-12-31",
+			"isFree":          true,
+			"photonNumber":    4000,
+			"nextBenefitDate": "",
+		}
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
+		if r.Method != http.MethodGet {
+			writes++
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/bohrapi/v1/sigma-search/api/v1/scix/membership/client-activity":
-			activityCalls++
-			lastActivityQuery = r.URL.Query()
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code": 0,
-				"data": map[string]any{
-					"newUserBenefitWithinPeriod": withinPeriod,
-					"newUserBenefitFirstLogin":   firstLogin,
-					"hasOldActivityLogin":        hasOldActivityLogin,
-				},
-			})
-		case "/platform-gateway/v1/membership/receive_photon":
-			receiveCalls++
-			lastReceiveHeaders = r.Header.Clone()
-			rawBody, _ := io.ReadAll(r.Body)
-			_ = json.Unmarshal(rawBody, &lastReceiveBody)
-			hasOldActivityLogin = true
-			firstLogin = false
-			_, _ = w.Write([]byte(`{"code":0,"data":{"claimed":true}}`))
+			activityHits++
+			lastQuery = r.URL.Query()
+			lastAuth = r.Header.Clone()
+			if activityStatus != http.StatusOK {
+				w.WriteHeader(activityStatus)
+				return
+			}
+			if activityRaw != "" {
+				_, _ = w.Write([]byte(activityRaw))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": activityCode, "data": activity})
+		case "/bohrapi/v1/sigma-search/api/v1/scix/membership/activate_application_status":
+			activationHits++
+			if !activationOK {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": activation})
+		case "/bohrapi/v1/sigma-search/api/v1/scix/membership/info":
+			infoHits++
+			if !infoOK {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": info})
 		case "/bohrapi/v1/account/info":
-			_, _ = w.Write([]byte(`{"code":0,"data":{"userId":801,"orgId":901,"name":"BenefitUser"}}`))
+			_, _ = w.Write([]byte(`{"code":0,"data":{"userId":811,"orgId":911,"name":"BenefitUser"}}`))
 		case "/api/platform/session":
 			_, _ = w.Write([]byte(`{"logged_in":true,"binding":{"nickname":"BenefitUser"}}`))
 		default:
@@ -1719,103 +1751,235 @@ func TestClientLoginBenefitStrictStatusGateAndSchema(t *testing.T) {
 	defer srv.Close()
 
 	httpCli, _ := chromehttp.New(chromehttp.Options{})
+	personalTok := makeTypedTestJWT(811, 911, "bohrVersion", time.Now().Add(24*time.Hour))
 	cli := NewClient(httpCli, cfgMgr, st)
-	// PlatformGatewayBase intentionally omitted to verify automatic WWWBase fallback in offline tests.
 	cli.SetEndpoints(Endpoints{
 		ClubBase:     srv.URL,
 		PlatformBase: srv.URL,
 		WWWBase:      srv.URL,
 	})
-
-	personalTok := makeTypedTestJWT(801, 901, "bohrVersion", time.Now().Add(24*time.Hour))
-	if err := st.SetAuth(store.AuthState{Token: personalTok, UserID: 801, OrgID: 901}); err != nil {
+	if err := st.SetAuth(store.AuthState{Token: personalTok, UserID: 811, OrgID: 911}); err != nil {
 		t.Fatalf("SetAuth: %v", err)
 	}
-
-	// 1. Eligible personal user checks client-activity first, then posts exact {"eventSubject":"client_register"}.
 	ctx := context.Background()
-	res, err := cli.ClaimClientLoginPhotons(ctx, "manual")
-	if err != nil {
-		t.Fatalf("ClaimClientLoginPhotons(eligible): %v", err)
+
+	resetFixtures := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		activityStatus = http.StatusOK
+		activityCode = 0
+		activityRaw = ""
+		activationOK = true
+		infoOK = true
+		activity["isWithinActivityPeriod"] = true
+		activity["isFirstLogin"] = true
+		activity["hasOldActivityLogin"] = false
+		activation["newUserBenefitHasReceived"] = false
+		activation["hasReceivedTrialMembership"] = false
 	}
-	if !res.Success || !res.Claimed || res.RewardPhotons != 10000 || res.ValidDays != 90 {
-		t.Fatalf("unexpected claim result: %+v", res)
+
+	// 1. Eligible personal account: only the three membership reads, no write.
+	got, err := cli.GetClientLoginBenefitStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetClientLoginBenefitStatus(eligible): %v", err)
+	}
+	if !got.Eligible || got.Received || !got.GrantStateKnown || !got.PersonalAccount || !got.WithinActivityPeriod || !got.FirstLogin {
+		t.Fatalf("unexpected eligible status: %+v", got)
+	}
+	if got.Membership == nil || got.Membership.Level != "Plus" || got.Membership.ExpireDate != "2099-12-31" || got.Membership.PhotonNumber != 4000 {
+		t.Fatalf("membership info not parsed: %+v", got.Membership)
+	}
+	if got.Reason != "" {
+		t.Fatalf("eligible status must not carry a reason, got %q", got.Reason)
 	}
 	mu.Lock()
-	assertExactQueryKeys(t, "client-activity query", lastActivityQuery, []string{"channel"})
-	if lastActivityQuery.Get("channel") != DesktopLoginChannel {
-		t.Fatalf("unexpected channel query: %v", lastActivityQuery)
+	assertExactQueryKeys(t, "client-activity query", lastQuery, []string{"channel"})
+	if lastQuery.Get("channel") != DesktopLoginChannel {
+		t.Fatalf("unexpected channel query: %v", lastQuery)
 	}
-	assertExactJSONKeys(t, "receive_photon payload", lastReceiveBody, []string{"eventSubject"})
-	if asString(lastReceiveBody["eventSubject"]) != ClientLoginBenefitEventSubject {
-		t.Fatalf("unexpected eventSubject: %+v", lastReceiveBody)
+	if lastAuth.Get("Authorization") != "Bearer "+personalTok {
+		t.Fatalf("unexpected authorization header: %q", lastAuth.Get("Authorization"))
 	}
-	if lastReceiveHeaders.Get("X-Bohrium-Platform") != "web" || lastReceiveHeaders.Get("Authorization") != "Bearer "+personalTok {
-		t.Fatalf("unexpected receive_photon headers: %+v", lastReceiveHeaders)
+	if writes != 0 {
+		t.Fatalf("benefit status must be read-only, observed %d writes", writes)
 	}
-	if activityCalls != 1 || receiveCalls != 1 {
-		t.Fatalf("expected 1 activity call and 1 receive call, got activity=%d receive=%d", activityCalls, receiveCalls)
+	if activityHits != 1 || activationHits != 1 || infoHits != 1 {
+		t.Fatalf("expected one call per endpoint, got activity=%d activation=%d info=%d", activityHits, activationHits, infoHits)
 	}
 	mu.Unlock()
 
-	// 2. Second claim after already claimed MUST NOT call receive_photon at all.
-	res2, err := cli.ClaimClientLoginPhotons(ctx, "manual")
-	if err != nil || res2.Claimed || !res2.Skipped || !res2.AlreadyClaimed {
-		t.Fatalf("expected skipped alreadyClaimed result, got %+v err=%v", res2, err)
-	}
-	mu.Lock()
-	if receiveCalls != 1 {
-		t.Fatalf("receive_photon must not be called when already claimed, got receiveCalls=%d", receiveCalls)
-	}
-	// 3. Out of period MUST NOT call receive_photon even when firstLogin=true.
-	withinPeriod = false
-	firstLogin = true
-	hasOldActivityLogin = false
-	mu.Unlock()
-	res3, err := cli.ClaimClientLoginPhotons(ctx, "manual")
-	if err != nil || res3.Claimed || !res3.Skipped {
-		t.Fatalf("expected out-of-period skip, got %+v err=%v", res3, err)
-	}
-	mu.Lock()
-	if receiveCalls != 1 {
-		t.Fatalf("receive_photon must not be called out of period, got receiveCalls=%d", receiveCalls)
-	}
-	// 4. Org/team account ("teamVersion") MUST NOT call receive_photon even if server flags are all eligible.
-	withinPeriod = true
-	firstLogin = true
-	hasOldActivityLogin = false
-	mu.Unlock()
-	teamTok := makeTypedTestJWT(802, 902, "teamVersion", time.Now().Add(24*time.Hour))
-	teamAcc, _, err := st.UpsertAccountFromAuth(store.AuthState{Token: teamTok, UserID: 802, OrgID: 902}, "TeamAccount")
-	if err != nil {
-		t.Fatalf("UpsertAccountFromAuth(team): %v", err)
-	}
-	mgr := NewManager(httpCli, cfgMgr, st)
-	mgr.SetEndpoints(Endpoints{
-		ClubBase:     srv.URL,
-		PlatformBase: srv.URL,
-		WWWBase:      srv.URL,
-	})
-	teamCli := mgr.ForAccount(teamAcc.ID)
-	res4, err := teamCli.ClaimClientLoginPhotons(ctx, "manual")
-	if err != nil || res4.Claimed || !res4.Skipped || res4.Status == nil || res4.Status.PersonalAccount {
-		t.Fatalf("expected team account skip with PersonalAccount=false, got %+v err=%v", res4, err)
-	}
-	mu.Lock()
-	if receiveCalls != 1 {
-		t.Fatalf("receive_photon must not be called for non-personal account, got receiveCalls=%d", receiveCalls)
-	}
-	mu.Unlock()
-
-	// 5. CompleteLogin automatically checks client-activity and claims receive_photon when personal + eligible.
+	// 2. Login must not claim anything either.
 	if _, err := cli.CompleteLogin(ctx, personalTok, "test"); err != nil {
 		t.Fatalf("CompleteLogin: %v", err)
 	}
 	mu.Lock()
-	gotReceiveAfterLogin := receiveCalls
+	if writes != 0 {
+		t.Fatalf("login must not post a benefit claim, observed %d writes", writes)
+	}
 	mu.Unlock()
-	if gotReceiveAfterLogin != 2 {
-		t.Fatalf("expected CompleteLogin to auto-claim eligible client login benefit, got receiveCalls=%d", gotReceiveAfterLogin)
+
+	// 3. Grant flag set: received wins and blocks eligibility.
+	mu.Lock()
+	activation["newUserBenefitHasReceived"] = true
+	mu.Unlock()
+	got, err = cli.GetClientLoginBenefitStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetClientLoginBenefitStatus(received): %v", err)
+	}
+	if got.Eligible || !got.Received || !strings.Contains(got.Reason, "已获得") {
+		t.Fatalf("expected received status with reason, got %+v", got)
+	}
+
+	// 4. Trial-membership flag alone also counts as received.
+	resetFixtures()
+	mu.Lock()
+	activation["hasReceivedTrialMembership"] = true
+	mu.Unlock()
+	got, err = cli.GetClientLoginBenefitStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetClientLoginBenefitStatus(trial membership): %v", err)
+	}
+	if !got.Received || got.Eligible {
+		t.Fatalf("trial membership flag must mark the benefit as received, got %+v", got)
+	}
+
+	// 5. Old-activity participation blocks eligibility but is not proof of a grant.
+	resetFixtures()
+	mu.Lock()
+	activity["hasOldActivityLogin"] = true
+	mu.Unlock()
+	got, err = cli.GetClientLoginBenefitStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetClientLoginBenefitStatus(old activity): %v", err)
+	}
+	if got.Received || got.Eligible || !strings.Contains(got.Reason, "旧客户端活动") {
+		t.Fatalf("old activity must block eligibility without claiming a grant, got %+v", got)
+	}
+
+	// 6. Out of the activity period: not eligible, reason names the period.
+	resetFixtures()
+	mu.Lock()
+	activity["isWithinActivityPeriod"] = false
+	mu.Unlock()
+	got, err = cli.GetClientLoginBenefitStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetClientLoginBenefitStatus(out-of-period): %v", err)
+	}
+	if got.Eligible || got.Received || !strings.Contains(got.Reason, "活动期") {
+		t.Fatalf("expected out-of-period status, got %+v", got)
+	}
+
+	// 7. Already past first login: not eligible, reason names first login.
+	resetFixtures()
+	mu.Lock()
+	activity["isFirstLogin"] = false
+	mu.Unlock()
+	got, err = cli.GetClientLoginBenefitStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetClientLoginBenefitStatus(not first login): %v", err)
+	}
+	if got.Eligible || !strings.Contains(got.Reason, "首次登录") {
+		t.Fatalf("expected not-first-login status, got %+v", got)
+	}
+
+	// 8. Activation read failure: status survives, grant state unknown, never eligible.
+	resetFixtures()
+	mu.Lock()
+	activationOK = false
+	mu.Unlock()
+	got, err = cli.GetClientLoginBenefitStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetClientLoginBenefitStatus(activation down): %v", err)
+	}
+	if got.Eligible || got.GrantStateKnown || len(got.Warnings) == 0 || !strings.Contains(got.Reason, "无法确认") {
+		t.Fatalf("expected unknown grant state with warning, got %+v", got)
+	}
+
+	// 9. Activation payload without the grant flag is unknown, not "not received".
+	resetFixtures()
+	mu.Lock()
+	delete(activation, "newUserBenefitHasReceived")
+	mu.Unlock()
+	got, err = cli.GetClientLoginBenefitStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetClientLoginBenefitStatus(activation shape drift): %v", err)
+	}
+	if got.Eligible || got.GrantStateKnown || len(got.Warnings) == 0 {
+		t.Fatalf("missing grant flag must leave the state unknown, got %+v", got)
+	}
+	resetFixtures()
+	mu.Lock()
+	activation["newUserBenefitHasReceived"] = false
+	mu.Unlock()
+
+	// 10. Membership-info failure keeps eligibility but hides membership details.
+	resetFixtures()
+	mu.Lock()
+	infoOK = false
+	mu.Unlock()
+	got, err = cli.GetClientLoginBenefitStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetClientLoginBenefitStatus(info down): %v", err)
+	}
+	if got.Membership != nil || len(got.Warnings) == 0 || !got.Eligible {
+		t.Fatalf("expected eligibility preserved with membership warning, got %+v", got)
+	}
+
+	// 11. Hidden membership is not surfaced to operators.
+	resetFixtures()
+	mu.Lock()
+	info["display"] = false
+	mu.Unlock()
+	got, err = cli.GetClientLoginBenefitStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetClientLoginBenefitStatus(display=false): %v", err)
+	}
+	if got.Membership != nil {
+		t.Fatalf("membership must be omitted when upstream hides it, got %+v", got.Membership)
+	}
+	mu.Lock()
+	info["display"] = true
+	mu.Unlock()
+
+	// 12. Authoritative read failures surface as errors, never as a status.
+	resetFixtures()
+	mu.Lock()
+	activityStatus = http.StatusBadGateway
+	mu.Unlock()
+	if _, err := cli.GetClientLoginBenefitStatus(ctx); err == nil {
+		t.Fatal("expected error when client-activity answers non-200")
+	}
+	resetFixtures()
+	mu.Lock()
+	activityCode = 100001
+	mu.Unlock()
+	if _, err := cli.GetClientLoginBenefitStatus(ctx); err == nil {
+		t.Fatal("expected error when client-activity returns a non-zero code")
+	}
+	resetFixtures()
+	mu.Lock()
+	activityRaw = "{not-json"
+	mu.Unlock()
+	if _, err := cli.GetClientLoginBenefitStatus(ctx); err == nil {
+		t.Fatal("expected error when client-activity returns malformed JSON")
+	}
+	resetFixtures()
+
+	// 13. Team account never becomes eligible, even when every upstream flag allows it.
+	resetFixtures()
+	teamTok := makeTypedTestJWT(812, 912, "teamVersion", time.Now().Add(24*time.Hour))
+	teamAcc, _, err := st.UpsertAccountFromAuth(store.AuthState{Token: teamTok, UserID: 812, OrgID: 912}, "TeamAccount")
+	if err != nil {
+		t.Fatalf("UpsertAccountFromAuth(team): %v", err)
+	}
+	mgr := NewManager(httpCli, cfgMgr, st)
+	mgr.SetEndpoints(Endpoints{ClubBase: srv.URL, PlatformBase: srv.URL, WWWBase: srv.URL})
+	teamStatus, err := mgr.ForAccount(teamAcc.ID).GetClientLoginBenefitStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetClientLoginBenefitStatus(team): %v", err)
+	}
+	if teamStatus.Eligible || teamStatus.PersonalAccount {
+		t.Fatalf("team account must never be eligible, got %+v", teamStatus)
 	}
 }
 
@@ -1899,8 +2063,6 @@ func TestTaskPreExecutionStatusGateStrictSchema(t *testing.T) {
 			_ = json.Unmarshal(raw, &b)
 			lastCancelBody = b
 			_, _ = w.Write([]byte(`{"durationMs":25}`))
-		case r.URL.Path == "/bohrapi/v1/sigma-search/api/v1/scix/membership/client-activity":
-			_, _ = w.Write([]byte(`{"code":0,"data":{"newUserBenefitWithinPeriod":false,"newUserBenefitFirstLogin":false,"hasOldActivityLogin":true}}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}

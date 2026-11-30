@@ -98,7 +98,6 @@ func (s *Server) routes() {
 				r.Post("/tasks/run", s.handleAccountRunOne)
 				r.Post("/tasks/run-all", s.handleAccountRunAll)
 				routeGet(r, "/benefits/client-login", s.handleAccountClientLoginBenefitStatus)
-				r.Post("/benefits/client-login/claim", s.handleAccountClaimClientLoginBenefit)
 			})
 		})
 

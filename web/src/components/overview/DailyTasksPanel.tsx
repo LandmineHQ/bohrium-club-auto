@@ -11,7 +11,6 @@ import { NativeSelect } from "@/components/ui/input"
 import { AlertBox } from "@/components/ui/table"
 import type {
   AccountSummaryView,
-  ClientLoginBenefitClaimResult,
   ClientLoginBenefitStatus,
   DailyTasksResponse,
   TaskJob,
@@ -153,28 +152,6 @@ export function DailyTasksPanel({
     }
   }
 
-  async function claimClientBenefit() {
-    if (!selectedAccountId) return toast.warning("请先添加账号")
-    setBusyKey("claim:client-benefit")
-    try {
-      const res = await apiRequest<{ data?: ClientLoginBenefitClaimResult }>(
-        `/api/accounts/${encodeURIComponent(selectedAccountId)}/benefits/client-login/claim`,
-        { method: "POST" }
-      )
-      const data = res.data
-      if (data?.claimed) {
-        toast.success(data.message || "已领取 10,000 光子客户端首登礼包")
-      } else {
-        toast.info(data?.message || "当前账号暂不可领取客户端首登礼包")
-      }
-      await onRefresh()
-    } catch (err) {
-      toast.error("领取客户端礼包失败: " + (err instanceof Error ? err.message : ""))
-    } finally {
-      setBusyKey("")
-    }
-  }
-
   return (
     <Card>
       <CardHeader>
@@ -235,7 +212,7 @@ export function DailyTasksPanel({
           {clientBenefitError ? (
             <AlertBox variant="warn">客户端首登礼包状态查询失败: {clientBenefitError}</AlertBox>
           ) : clientBenefit ? (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_110px_90px_160px] sm:items-center">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="flex items-start gap-3">
                 <span className="mt-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-700 dark:text-amber-300">
                   一次性
@@ -243,50 +220,44 @@ export function DailyTasksPanel({
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs font-semibold text-foreground">
-                      首次登录 Bohrium 客户端领光子（{clientBenefit.validDays || 90} 天有效）
+                      首次登录 Bohrium 客户端礼包
+                      {clientBenefit.membership?.level ? `（${clientBenefit.membership.level}）` : ""}
                     </span>
-                    <code className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                      bohrium_client_first_login
-                    </code>
+                    {clientBenefit.membership?.expireDate && (
+                      <span className="text-[11px] text-muted-foreground tabular-nums">
+                        会员到期 {clientBenefit.membership.expireDate}
+                      </span>
+                    )}
+                    {clientBenefit.membership?.photonNumber ? (
+                      <span className="text-[11px] text-muted-foreground tabular-nums">
+                        光子额度 {formatNum(clientBenefit.membership.photonNumber)}
+                      </span>
+                    ) : null}
                   </div>
                   <p className="mt-0.5 text-[11px] text-muted-foreground">
                     {clientBenefit.reason ||
-                      "已完成 scix/membership/client-activity 前置校验，可触发客户端首登礼包领取"}
+                      "该账号仍在首登礼包活动期内，礼包由桌面客户端首次激活时自动发放，本程序仅展示状态"}
                   </p>
+                  {clientBenefit.warnings && clientBenefit.warnings.length > 0 && (
+                    <p className="mt-0.5 text-[11px] text-amber-700 dark:text-amber-300">
+                      {clientBenefit.warnings.join("；")}
+                    </p>
+                  )}
                 </div>
               </div>
 
-              <div className="text-xs font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
-                +{formatNum(clientBenefit.rewardPhotons || 10000)} 光子
-              </div>
-
               <div>
-                {clientBenefit.eligible ? (
-                  <Badge variant="warn">可领取</Badge>
-                ) : clientBenefit.claimed ? (
-                  <Badge variant="ok">已领取</Badge>
+                {clientBenefit.received ? (
+                  <Badge variant="ok">已发放</Badge>
                 ) : !clientBenefit.personalAccount ? (
                   <Badge variant="muted">仅个人版</Badge>
+                ) : !clientBenefit.grantStateKnown ? (
+                  <Badge variant="muted">状态未知</Badge>
+                ) : clientBenefit.eligible ? (
+                  <Badge variant="warn">活动期内待客户端激活</Badge>
                 ) : (
-                  <Badge variant="muted">不可领取</Badge>
+                  <Badge variant="muted">不满足条件</Badge>
                 )}
-              </div>
-
-              <div className="flex flex-wrap justify-start gap-1.5 sm:justify-end">
-                <Button
-                  variant={clientBenefit.eligible ? "default" : "outline"}
-                  size="xs"
-                  disabled={!clientBenefit.eligible || busyKey === "claim:client-benefit"}
-                  onClick={claimClientBenefit}
-                >
-                  {busyKey === "claim:client-benefit"
-                    ? "校验领取中..."
-                    : clientBenefit.eligible
-                      ? "领取首登礼包"
-                      : clientBenefit.claimed
-                        ? "已领取"
-                        : "不满足条件"}
-                </Button>
               </div>
             </div>
           ) : null}

@@ -144,13 +144,6 @@ func (c *Client) RunAllWebTasks(ctx context.Context, trigger string, autoClaim b
 		executedAny = true
 	}
 
-	// Also attempt pre-checked one-time client first-login benefit claim (never calls receive_photon unless client-activity grants eligibility).
-	if ctx.Err() == nil {
-		bCtx, bCancel := context.WithTimeout(ctx, 5*time.Second)
-		_, _ = c.ClaimClientLoginPhotons(bCtx, trigger)
-		bCancel()
-	}
-
 	// Give Bohrium backend a brief moment to settle query-events before re-querying task statuses.
 	if executedAny {
 		select {

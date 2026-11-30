@@ -68,28 +68,29 @@ export interface AccountOverviewSummary {
   activeBindings: number
 }
 
-export interface ClientLoginBenefitStatus {
-  eligible: boolean
-  personalAccount: boolean
-  withinPeriod: boolean
-  firstLogin: boolean
-  hasOldActivityLogin: boolean
-  claimed: boolean
-  rewardPhotons: number
-  validDays: number
-  reason?: string
-  checkedAt?: string
+export interface MembershipInfo {
+  display: boolean
+  level?: string
+  expireDate?: string
+  free: boolean
+  photonNumber: number
+  nextBenefitDate?: string
 }
 
-export interface ClientLoginBenefitClaimResult {
-  success: boolean
-  claimed: boolean
-  alreadyClaimed?: boolean
-  skipped?: boolean
-  rewardPhotons: number
-  validDays: number
-  message: string
-  status?: ClientLoginBenefitStatus | null
+export interface ClientLoginBenefitStatus {
+  personalAccount: boolean
+  withinActivityPeriod: boolean
+  firstLogin: boolean
+  hasOldActivityLogin: boolean
+  benefitReceived: boolean
+  trialMembershipReceived: boolean
+  grantStateKnown: boolean
+  eligible: boolean
+  received: boolean
+  membership: MembershipInfo | null
+  warnings: string[]
+  reason: string
+  checkedAt?: string
 }
 
 export interface DailyTaskItem {

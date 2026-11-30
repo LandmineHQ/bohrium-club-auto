@@ -482,32 +482,39 @@ func TestAsyncManualTaskExecutionAndPolling(t *testing.T) {
 	}
 }
 
-func TestClientLoginBenefitAdminEndpoints(t *testing.T) {
+func TestClientLoginBenefitAdminStatusOnly(t *testing.T) {
 	var (
-		mu           sync.Mutex
-		receiveCalls int
-		firstLogin   = true
-		claimedOld   = false
+		mu      sync.Mutex
+		gets    int
+		writes  int
+		activity = map[string]any{
+			"isWithinActivityPeriod": true,
+			"isFirstLogin":           false,
+			"hasOldActivityLogin":    false,
+		}
+		activation = map[string]any{
+			"newUserBenefitHasReceived":  true,
+			"hasReceivedTrialMembership": false,
+		}
+		info = map[string]any{"display": true, "level": "Plus", "expireDate": "2099-01-31", "isFree": true, "photonNumber": 4000}
 	)
 	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
+		if r.Method != http.MethodGet {
+			writes++
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
+		gets++
 		switch r.URL.Path {
 		case "/bohrapi/v1/sigma-search/api/v1/scix/membership/client-activity":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code": 0,
-				"data": map[string]any{
-					"newUserBenefitWithinPeriod": true,
-					"newUserBenefitFirstLogin":   firstLogin,
-					"hasOldActivityLogin":        claimedOld,
-				},
-			})
-		case "/platform-gateway/v1/membership/receive_photon":
-			receiveCalls++
-			firstLogin = false
-			claimedOld = true
-			_, _ = w.Write([]byte(`{"code":0,"data":{"claimed":true}}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": activity})
+		case "/bohrapi/v1/sigma-search/api/v1/scix/membership/activate_application_status":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": activation})
+		case "/bohrapi/v1/sigma-search/api/v1/scix/membership/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": info})
 		case "/bohrapi/v1/account/info":
 			_, _ = w.Write([]byte(`{"code":0,"data":{"userId":9201,"orgId":9202,"name":"BenefitAdmin"}}`))
 		case "/api/platform/session":
@@ -526,9 +533,7 @@ func TestClientLoginBenefitAdminEndpoints(t *testing.T) {
 		SBCloudBase:         upSrv.URL,
 		AgentBase:           upSrv.URL,
 		SigmaLLMBase:        upSrv.URL,
-		PlatformGatewayBase: upSrv.URL,
 	})
-	// Construct a personal-account JWT ("bohrVersion") since ClaimClientLoginPhotons checks token claims offline.
 	hdrB64 := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
 	payB64 := base64.RawURLEncoding.EncodeToString([]byte(`{"exp":4102444800,"identity":{"userId":9201,"orgId":9202,"userType":"bohrVersion"}}`))
 	personalTok := hdrB64 + "." + payB64 + ".sig"
@@ -539,36 +544,33 @@ func TestClientLoginBenefitAdminEndpoints(t *testing.T) {
 		t.Fatalf("UpsertAccountFromAuth: %v", err)
 	}
 
-	// 1. Check status returns eligible=true
 	stReq := httptest.NewRequest(http.MethodGet, "/api/accounts/"+acc.ID+"/benefits/client-login", nil)
 	stReq.Header.Set("X-Admin-Password", pw)
 	stRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(stRec, stReq)
-	if stRec.Code != http.StatusOK || !strings.Contains(stRec.Body.String(), `"eligible":true`) {
+	if stRec.Code != http.StatusOK {
 		t.Fatalf("GET client-login benefit status failed: %d %s", stRec.Code, stRec.Body.String())
 	}
+	body := stRec.Body.String()
+	if !strings.Contains(body, `"received":true`) || !strings.Contains(body, `"eligible":false`) || !strings.Contains(body, `"level":"Plus"`) {
+		t.Fatalf("unexpected benefit status payload: %s", body)
+	}
 
-	// 2. Claim calls receive_photon once
+	// The claim route is gone: posting it must not reach upstream and must 404.
 	clReq := httptest.NewRequest(http.MethodPost, "/api/accounts/"+acc.ID+"/benefits/client-login/claim", nil)
 	clReq.Header.Set("X-Admin-Password", pw)
 	clRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(clRec, clReq)
-	if clRec.Code != http.StatusOK || !strings.Contains(clRec.Body.String(), `"claimed":true`) {
-		t.Fatalf("POST client-login benefit claim failed: %d %s", clRec.Code, clRec.Body.String())
-	}
-
-	// 3. Second claim MUST skip without hitting receive_photon again
-	cl2Req := httptest.NewRequest(http.MethodPost, "/api/accounts/"+acc.ID+"/benefits/client-login/claim", nil)
-	cl2Req.Header.Set("X-Admin-Password", pw)
-	cl2Rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(cl2Rec, cl2Req)
-	if cl2Rec.Code != http.StatusOK || !strings.Contains(cl2Rec.Body.String(), `"skipped":true`) {
-		t.Fatalf("second POST client-login benefit claim should skip: %d %s", cl2Rec.Code, cl2Rec.Body.String())
+	if clRec.Code != http.StatusNotFound {
+		t.Fatalf("claim route should 404, got %d %s", clRec.Code, clRec.Body.String())
 	}
 	mu.Lock()
-	gotCalls := receiveCalls
+	gotWrites, gotGets := writes, gets
 	mu.Unlock()
-	if gotCalls != 1 {
-		t.Fatalf("expected receiveCalls=1, got %d", gotCalls)
+	if gotWrites != 0 {
+		t.Fatalf("benefit endpoints must never write upstream, observed %d writes", gotWrites)
+	}
+	if gotGets < 3 {
+		t.Fatalf("expected the three membership reads, observed %d upstream GETs", gotGets)
 	}
 }

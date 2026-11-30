@@ -24,6 +24,7 @@
 | <span class="api-method post">POST</span> | `/api/accounts/{id}/tasks/run-all` | 管理员 | 异步触发指定账号在 Go 后台执行全部 Web 每日任务（返回 HTTP `202 Accepted` 与 `job.id`） |
 | <span class="api-method post">POST</span> | `/api/accounts/{id}/tasks/run` | 管理员 | 异步触发指定账号执行单项 Web 任务（Body: `{"taskKey":"..."}`，返回 HTTP `202` 与 `job.id`） |
 | <span class="api-method post">POST</span> | `/api/accounts/run-all` | 管理员 | 异步顺序错峰触发全部已启用签到的账号执行每日 Web 任务（返回 HTTP `202` 与 `job.id`） |
+| <span class="api-method get">GET</span> | `/api/accounts/{id}/benefits/client-login` | 管理员 | 查询客户端首登礼包状态（活动期、首登、是否已发放），附当前会员等级、到期日与光子额度（上游标记不展示时省略）；只读，礼包由桌面客户端首次激活时发放，本程序不做领取 |
 | <span class="api-method get">GET</span> | `/api/bohrium/session?accountId=...` | 管理员 | 实时检测指定（或首个）账号的 `brmToken` 登录与社区绑定状态 |
 | <span class="api-method post">POST</span> | `/api/bohrium/wechat/qr` | 管理员 | 申请官方微信扫码二维码 |
 | <span class="api-method get">GET</span> | `/api/bohrium/wechat/poll?sceneId=...&label=...` | 管理员 | 轮询扫码结果；`data.status=binding` 时返回 `data.bindingId` 和 `data.bindingExpiresAt`；成功后入库（默认不入池）并绑定社区 |
@@ -65,7 +66,7 @@
 
 | 方法 | 路径 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
-| <span class="api-method get">GET</span> | `/api/overview` | 管理员 | 一次性聚合会话、积分容量、每日任务、调度状态、语料池统计与近期日志 |
+| <span class="api-method get">GET</span> | `/api/overview` | 管理员 | 一次性聚合会话、积分容量、每日任务与客户端首登礼包状态、调度状态、语料池统计与近期日志 |
 | <span class="api-method get">GET</span> | `/api/tasks` | 管理员 | 拉取当日 4 项每日任务最新状态 |
 | <span class="api-method get">GET</span> | `/api/tasks/jobs` | 管理员 | 查询最近 30 条后台异步任务执行记录及运行态 |
 | <span class="api-method get">GET</span> | `/api/tasks/jobs/{id}` | 管理员 | 轮询单个异步任务详情与完成结果（`running` / `completed` / `failed`） |

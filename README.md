@@ -163,7 +163,7 @@ docs-site/               VitePress 文档工程
 | `POST` | `/api/accounts/run-all` | 立即触发全部启用签到的账号执行每日任务 |
 | `POST` | `/api/accounts/{id}/refresh-token` | 手动续期指定账号 Token 并同步资料 |
 | `POST` | `/api/accounts/{id}/tasks/{claim-all,claim,run,run-all}` | 领取或执行指定账号的每日任务 |
-| `GET` / `POST` | `/api/accounts/{id}/benefits/client-login` & `/claim` | 查询或领取一次性客户端首次登录 10,000 光子礼包（领取前强制状态校验） |
+| `GET` | `/api/accounts/{id}/benefits/client-login` | 查询一次性客户端首登礼包状态（活动期 / 首登 / 是否已发放），附当前会员等级与光子额度（上游标记不展示时省略）；只读展示，不做领取 |
 | `POST` | `/api/bohrium/wechat/qr` & `GET /api/bohrium/wechat/poll` | 微信二维码登录与轮询；需绑定时返回临时 `bindingId` 与到期时间 |
 | `POST` | `/api/bohrium/wechat/binding/code` | 为本次扫码的绑定会话发送手机号验证码（需人工图形验证票据） |
 | `POST` | `/api/bohrium/wechat/binding/complete` | 提交短信验证码完成微信手机号绑定并保存登录态 |

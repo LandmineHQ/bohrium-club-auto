@@ -48,7 +48,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			} else {
 				assetsResp = a
 			}
-			if cb, err := cli.GetClientLoginBenefitStatus(ctx); err != nil {
+			if cb, err := cli.PeekClientLoginBenefitStatus(ctx); err != nil {
 				clientBenefitErr = err.Error()
 			} else {
 				clientBenefit = cb

@@ -22,13 +22,8 @@ const (
 	DefaultSBCloudBaseURL         = "https://sb-cloud.dp.tech"
 	DefaultAgentBaseURL           = "https://agent.bohrium.com"
 	DefaultSigmaLLMBaseURL        = "https://www.bohrium.com/bohrapi/v1/sigma-search/api/v1/scix/llm"
-	DefaultPlatformGatewayBaseURL = "https://platform-gateway.dp.tech"
 
-	DesktopLoginChannel             = "scix-desktop"
-	TaskKeyClientFirstLogin         = "bohrium_client_first_login"
-	ClientLoginBenefitEventSubject  = "client_register"
-	ClientLoginBenefitRewardPhotons = 10000
-	ClientLoginBenefitValidDays     = 90
+	DesktopLoginChannel = "scix-desktop"
 
 	SciXModelCatalogTag   = "shrimp-brain-v2"
 	SciXExecutionScenario = "local_agent"
@@ -63,7 +58,6 @@ type Endpoints struct {
 	SBCloudBase         string
 	AgentBase           string
 	SigmaLLMBase        string
-	PlatformGatewayBase string
 }
 
 func defaultEndpoints() Endpoints {
@@ -74,7 +68,6 @@ func defaultEndpoints() Endpoints {
 		SBCloudBase:         DefaultSBCloudBaseURL,
 		AgentBase:           DefaultAgentBaseURL,
 		SigmaLLMBase:        DefaultSigmaLLMBaseURL,
-		PlatformGatewayBase: DefaultPlatformGatewayBaseURL,
 	}
 }
 
@@ -103,6 +96,12 @@ type Client struct {
 	catalogFetchedAt time.Time
 	catalogUserID    int64
 	sharedCatalog    *sharedCatalogCache
+
+	// Short-lived cache for the read-only desktop first-login benefit status.
+	benefitMu        sync.Mutex
+	benefitCache     *ClientLoginBenefitStatus
+	benefitCachedAt  time.Time
+	benefitTokenTag  string
 
 	// Optional override for reader document status polling interval (tests only; defaults to 2s/3s).
 	readerPollInterval time.Duration
@@ -137,11 +136,6 @@ func (c *Client) SetEndpoints(ep Endpoints) {
 	}
 	if ep.SigmaLLMBase != "" {
 		c.endpoints.SigmaLLMBase = strings.TrimRight(ep.SigmaLLMBase, "/")
-	}
-	if ep.PlatformGatewayBase != "" {
-		c.endpoints.PlatformGatewayBase = strings.TrimRight(ep.PlatformGatewayBase, "/")
-	} else if ep.WWWBase != "" && c.endpoints.PlatformGatewayBase == DefaultPlatformGatewayBaseURL {
-		c.endpoints.PlatformGatewayBase = strings.TrimRight(ep.WWWBase, "/")
 	}
 }
 

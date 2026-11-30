@@ -63,13 +63,6 @@ func (c *Client) CompleteLogin(ctx context.Context, rawToken, method string) (*s
 		Success: true,
 		Message: fmt.Sprintf("登录成功（方式: %s，用户: %s / UID %d）", method, nonEmpty(auth.Nickname, "Bohrium用户"), auth.UserID),
 	})
-	// Pre-checked best-effort claim for the one-time desktop client first-login benefit (10,000 photons).
-	// ClaimClientLoginPhotons never calls receive_photon unless client-activity confirms eligibility.
-	if ctx.Err() == nil {
-		bCtx, bCancel := context.WithTimeout(ctx, 5*time.Second)
-		_, _ = c.ClaimClientLoginPhotons(bCtx, "login")
-		bCancel()
-	}
 	return &auth, nil
 }
 

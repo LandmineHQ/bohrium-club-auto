@@ -479,22 +479,3 @@ func (s *Server) handleAccountClientLoginBenefitStatus(w http.ResponseWriter, r 
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": st})
 }
-
-func (s *Server) handleAccountClaimClientLoginBenefit(w http.ResponseWriter, r *http.Request) {
-	id := s.resolveTargetAccountID(r, "")
-	if id == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "尚未登录任何账号"})
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-	res, err := s.mgr.ForAccount(id).ClaimClientLoginPhotons(ctx, "manual")
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	if res != nil && res.Claimed {
-		_, _ = s.mgr.RefreshAccountBalance(ctx, id)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": res})
-}
