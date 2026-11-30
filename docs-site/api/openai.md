@@ -15,7 +15,7 @@
 
 - **动态模型目录与逐模型启用控制**：调用 `GET /models?tag=shrimp-brain-v2` 实时获取当前账号可用模型（如 `dspro-high`、`dsflash-high`、`kimi-k3`、`kimi-k3.1-pro`、`standard`、`advanced`、`vision`、`title`、`summary`），并缓存 5 分钟。其中 `standard`/`advanced` 与官方客户端一致默认标记为 `hidden` 并禁用，`vision`/`title`/`summary` 等内部辅助模型保留在目录中并默认启用；可在 Web 控制台「Bohrium SciX 模型目录」通过复选框随时启用/禁用任意模型（禁用模型不会出现在 `/v1/models`，通过 `/v1/*` 调用将返回 `403 model_disabled`）。
 - **独立桌面传输层（无浏览器头泄漏）**：对 `/scix/llm/*` 使用独立于 Web 签到的原生 HTTP 传输层——不注入 Chrome `User-Agent` / `Sec-CH-UA*` / `Accept-Language`，也不泄漏 Go 默认 UA，仅携带 `scix.exe` 白名单请求头及 `x-scix-runtime: scix_local`。
-- **桌面执行上下文头与会话粘性**：自动生成或透传补全 unpadded base64url 编码的 `x-scix-execution` 请求头（包含 `version: 1`、`scenario: "local_agent"`、持久化 `storeId`、按会话保持稳定的 `rootSessionId`/`sessionId`/`sessionCreatedAt`、按用户轮次新建并在工具续跑时复用的 `rootRunId`/`runId` 与 `toolCallId`、`purpose`、`recoveryAttempt`、`question`），以及 W3C `traceparent`。
+- **桌面执行上下文头与会话粘性**：自动生成或透传补全 unpadded base64url 编码的 `x-scix-execution` 请求头（包含 `version: 1`、`scenario: "local_agent"`、持久化 `storeId`、按会话保持稳定的 `rootSessionId`/`sessionId`/`sessionCreatedAt`、按用户轮次新建并在工具续跑时复用的 `rootRunId`/`runId` 与 `toolCallId`、`purpose`、`recoveryAttempt`、`question`），以及 W3C `traceparent`。对于由网关管理轮次的调用，同一会话只保留一个待续接槽位：插入的无关请求不会夺走该槽位；续接调用 ID 不匹配时，或槽位中的工具调用超过 **2 小时**未续接时，请求会以新轮次继续转发，超期轮次由后台结算。槽位占用期间产生工具调用的其它轮次会自行结算。调用方显式提供有效执行身份时，仍按该调用方的会话与轮次语义处理。
 - **两层额度预检与兜底（与客户端一致）**：默认开启新轮次 `POST /billing/preflight` 准入预检（仅带 `Authorization`、`traceparent` 与 `x-scix-runtime`，与后续 LLM 请求共享同一 `traceparent`；Agent 多步工具续跑 `role: "tool"` / `function_call_output` 自动跳过重复预检）；若预检拒绝或运行中上游返回光子不足（`insufficient_balance` / `BILLING_PHOTON_NOT_ENOUGH`），统一返回 HTTP `402` 与 `insufficient_quota` / `insufficient_balance` 错误信封。可通过控制台或 `BOHRIUM_GATEWAY_PREFLIGHT=false` 关闭前置预检。
 - **Chat/Responses 上游始终 SSE 流式拉取**：对于 Chat Completions 与 Responses，无论外部调用方传 `stream: true` 还是 `stream: false`，网关对 Bohrium 上游均以 `stream: true`（Chat 模式附带 `stream_options: { include_usage: true }`）发起请求；当调用方要求非流式时，由网关在本地实时聚合 SSE 帧为完整 JSON 响应返回。
 - **CDN / 反代长耗时保活与 `499` 断连识别**：若 Bohrium 上游在大上下文 Prefill 阶段超过 **8 秒**仍未下发响应头，网关会提前向客户端提交 `HTTP 200` 与首个保活帧，并在此后及响应聚合/流式等待期间每 **10 秒**发送标准 SSE `: keepalive` 注释（流式）或前置空白符（非流式 JSON，符合 JSON 规范），帮助请求稳定穿透 Cloudflare（100s）、Nginx/OpenResty（60s）或客户端 30s 首字节超时（8 秒内快速返回的 401/402/400 错误仍完整保留原始状态码与首字节前故障转移）；若客户端或 CDN 提前断开连接，用量日志准确记为 HTTP `499`（与上游 `502` 严格区分）。
@@ -231,7 +231,7 @@ Token 限额示例响应：
 补充说明：
 
 - 光子模式下 `balance` 为向上取整后的整数，仅为便于客户端展示；判断是否仍有剩余额度以 `quota.photon_remaining` 为准。
-- 网关按根轮次（`run`）结算并追踪原生光子账单：工具续跑复用同一轮，待工具结果返回并完成后统一结算；同一 Key 的同轮费用只累计一次（其余请求标记 `shared`），已知零额计为 `priced` / `settled`，与未取到定价的 `unknown` 严格区分。
+- 网关按根轮次（`run`）结算并追踪原生光子账单：被登记的工具续跑复用其轮次并在完成后结算；同一会话的待续接槽位已占用时，其它工具轮次单独结算，相关工具结果会以新轮次继续转发。同一 Key 的同轮费用只累计一次（其余请求标记 `shared`），已知零额计为 `priced` / `settled`，与未取到定价的 `unknown` 严格区分。
 - 清理分析日志不会重置 Key 累计光子总额；服务重启可从保留日志恢复待查询账单，未持久化完成的后台结算或同步任务不跨重启重放。
 - 未设限额时余额随路由池可用总光子变动（路由池为空时返回 `0`）；该端点要求携带具体 API Key，匿名调用返回 HTTP `400`（`api_key_required`）。
 

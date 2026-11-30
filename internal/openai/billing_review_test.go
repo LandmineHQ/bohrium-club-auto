@@ -247,7 +247,7 @@ func TestPhotonTrackerOrdersTitleBeforeContinuationFinish(t *testing.T) {
 	}
 	gw.respDir.RecordRequest(RequestLogEntry{
 		ID: "title-last", APIKeyID: "review-key", AccountID: accountID, Status: http.StatusOK,
-		RunID: runID, SessionID: sessionID,
+		RunID: runID, SessionID: sessionID, ToolResults: []ToolResult{{CallID: "call_review", Content: "found"}},
 	})
 	select {
 	case finish := <-finishes:
@@ -262,6 +262,66 @@ func TestPhotonTrackerOrdersTitleBeforeContinuationFinish(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("continuation never closed its round after the title finished")
+	}
+}
+
+func TestInterleavedRequestKeepsPendingToolRound(t *testing.T) {
+	var calls atomic.Int32
+	gw, accountID, entries, finishes := newBillingReviewGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch calls.Add(1) {
+		case 1:
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Planning\"}\n\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_keep\",\"type\":\"function_call\",\"call_id\":\"call_keep\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{}\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_keep_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"id\":\"fc_keep\",\"type\":\"function_call\",\"call_id\":\"call_keep\",\"name\":\"lookup\",\"arguments\":\"{}\"}]}}\n\n")
+		case 2:
+			// An auxiliary request (the reviewer) that is not a tool continuation.
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"risk\\\":\\\"low\\\",\\\"decision\\\":\\\"allow\\\"}\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_aux\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"allow\"}]}]}}\n\n")
+		default:
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Done\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_keep_2\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done\"}]}]}}\n\n")
+		}
+	})
+
+	reviewRequest(t, gw, accountID, "/v1/responses", map[string]any{"model": "responses-model", "input": "Find a record"})
+	first := nextReviewEntry(t, entries)
+	if len(first.ToolCalls) != 1 {
+		t.Fatalf("first turn did not issue a tool call: %+v", first)
+	}
+
+	reviewRequest(t, gw, accountID, "/v1/responses", map[string]any{"model": "responses-model", "input": "Review the pending call"})
+	auxiliary := nextReviewEntry(t, entries)
+	if auxiliary.RunID == first.RunID {
+		t.Fatalf("auxiliary request reused the pending round: %+v", auxiliary)
+	}
+	sessionKey := store.ScopedSciXSessionID("review-key", accountID, first.SessionID)
+	if openRun, _ := gw.mgr.Store().PeekOpenRun(sessionKey); openRun != first.RunID {
+		t.Fatalf("pending round marker = %q, want %q", openRun, first.RunID)
+	}
+
+	reviewRequest(t, gw, accountID, "/v1/responses", map[string]any{
+		"model": "responses-model",
+		"input": []map[string]any{
+			{"role": "user", "content": "Find a record"},
+			{"type": "function_call", "call_id": "call_keep", "name": "lookup", "arguments": "{}"},
+			{"type": "function_call_output", "call_id": "call_keep", "output": "found"},
+		},
+	})
+	continuation := nextReviewEntry(t, entries)
+	if continuation.RunID != first.RunID || continuation.SessionID != first.SessionID {
+		t.Fatalf("continuation lost its round: first=%+v continuation=%+v", first, continuation)
+	}
+
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case finish := <-finishes:
+			if finish["rootRunId"] == first.RunID {
+				if finish["status"] != "completed" {
+					t.Fatalf("pending round was settled as %v: %v", finish["status"], finish)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("continuation round was never settled")
+		}
 	}
 }
 

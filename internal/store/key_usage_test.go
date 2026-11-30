@@ -504,11 +504,18 @@ func TestScopedSessionOpenRunIsClaimedOnce(t *testing.T) {
 	if session == ScopedSciXSessionID("key-b", "account-a", "session") || session == ScopedSciXSessionID("key-a", "account-b", "session") {
 		t.Fatal("session scope did not isolate key/account")
 	}
-	if err := st.SetOpenRun(session, "run", "call"); err != nil {
-		t.Fatal(err)
+	claimed, err := st.SetOpenRun(session, OpenRun{RunID: "run", CallID: "call", ToolCallIDs: []string{"call_tool"}})
+	if err != nil || !claimed {
+		t.Fatalf("SetOpenRun claimed=%v err=%v", claimed, err)
+	}
+	if second, err := st.SetOpenRun(session, OpenRun{RunID: "second", CallID: "second-call", ToolCallIDs: []string{"second-tool"}}); err != nil || second {
+		t.Fatalf("second round claimed=%v err=%v", second, err)
 	}
 	if run, call := st.PeekOpenRun(session); run != "run" || call != "call" {
 		t.Fatalf("peek = %q, %q", run, call)
+	}
+	if open, err := st.PeekOpenRunMeta(session); err != nil || !open.OwnsToolCall("call_tool") || open.OwnsToolCall("other_tool") || open.StartedAt.IsZero() {
+		t.Fatalf("open run metadata = %+v (err=%v)", open, err)
 	}
 	var claims atomic.Int64
 	var wg sync.WaitGroup

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strings"
 	"time"
@@ -32,6 +33,7 @@ type RouteRequest struct {
 	PrevRespSessionHash string // Session hash of previous_response_id chain
 	ModelHint           string
 	IsToolContinuation  bool
+	ToolCallID          string // Outermost tool call this continuation answers, when known
 	ExcludeAccountIDs   map[string]bool
 }
 
@@ -82,6 +84,32 @@ func NewPoolRouter(mgr *bohrium.Manager) *PoolRouter {
 	}
 }
 
+// continuationRunID resolves the round a tool continuation belongs to. The session's
+// open-round marker is authoritative: a round keeps it while its tool batch is
+// unanswered, so an interleaved request cannot hand the continuation the wrong run.
+// A missing, expired, or foreign marker means the round ended, and the continuation
+// starts a new one instead of failing.
+func (r *PoolRouter) continuationRunID(apiKeyID, accountID, sessionID, toolCallID string) string {
+	sessionKey := store.ScopedSciXSessionID(apiKeyID, accountID, sessionID)
+	open, err := r.store.PeekOpenRunMeta(sessionKey)
+	if err != nil {
+		log.Printf("[billing] session=%s read open round failed: %v", sessionID, err)
+	}
+	switch {
+	case open.RunID == "":
+		log.Printf("[billing] session=%s continuation has no open round; starting a new one", sessionID)
+	case open.StartedAt.IsZero() || time.Since(open.StartedAt) > openRunStaleAfter:
+		// Retain the marker so the settlement sweep can still close this round.
+		log.Printf("[billing] session=%s continuation found an expired round %s; starting a new one", sessionID, open.RunID)
+	case !open.OwnsToolCall(toolCallID):
+		log.Printf("[billing] session=%s continuation call %s belongs to no open round (round %s); starting a new one",
+			sessionID, toolCallID, open.RunID)
+	default:
+		return open.RunID
+	}
+	return bohrium.NewCanonicalUUID()
+}
+
 // SelectAccount resolves which pooled account should handle an OpenAI request.
 func (r *PoolRouter) SelectAccount(ctx context.Context, req RouteRequest) (*RouteDecision, error) {
 	now := time.Now().UTC()
@@ -98,9 +126,8 @@ func (r *PoolRouter) SelectAccount(ctx context.Context, req RouteRequest) (*Rout
 		sessionID := bohrium.DeterministicSessionUUID("direct:" + acc.ID + ":" + req.SessionHash)
 		runID := ""
 		if req.IsToolContinuation {
-			runID, _ = r.store.PeekOpenRun(store.ScopedSciXSessionID(req.APIKeyID, acc.ID, sessionID))
-		}
-		if runID == "" {
+			runID = r.continuationRunID(req.APIKeyID, acc.ID, sessionID, req.ToolCallID)
+		} else {
 			runID = bohrium.NewCanonicalUUID()
 		}
 		return &RouteDecision{
@@ -130,8 +157,12 @@ func (r *PoolRouter) SelectAccount(ctx context.Context, req RouteRequest) (*Rout
 		if !req.ExcludeAccountIDs[binding.AccountID] {
 			acc, ok, aErr := r.store.GetAccount(binding.AccountID)
 			if aErr == nil && ok && acc.IsHealthyForPool(now) {
-				runID := binding.SciXRunID
-				if !req.IsToolContinuation || runID == "" {
+				// A continuation resumes the round that issued its tool calls; every other
+				// request opens its own round so an interleaved call cannot inherit one.
+				runID := ""
+				if req.IsToolContinuation {
+					runID = r.continuationRunID(req.APIKeyID, binding.AccountID, binding.SciXSessionID, req.ToolCallID)
+				} else {
 					runID = bohrium.NewCanonicalUUID()
 				}
 				_ = r.store.TouchSessionBinding(sessionHash, runID, req.ModelHint, now)

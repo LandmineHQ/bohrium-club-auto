@@ -935,7 +935,9 @@ func TestDesktopClientFingerprintAndSciMasterPromptToggle(t *testing.T) {
 	turn1CreatedAt := capUp.execPayload.SessionCreatedAt
 	capUp.mu.Unlock()
 
-	// 1b. Tool continuation in same conversation MUST keep sessionId, rootRunId, runId, sessionCreatedAt and attach toolCallId
+	// 1b. Tool continuation in same conversation MUST keep session affinity, sessionCreatedAt and attach toolCallId.
+	// The previous turn issued no tool call, so no round is waiting for this result; the continuation opens a round
+	// of its own instead of continuing a round that was already settled.
 	reqTool, _ := http.NewRequest(http.MethodPost, gwSrv.URL+"/v1/chat/completions", strings.NewReader(`{
 		"model": "dsflash-high",
 		"stream": false,
@@ -954,9 +956,12 @@ func TestDesktopClientFingerprintAndSciMasterPromptToggle(t *testing.T) {
 	}
 	respTool.Body.Close()
 	capUp.mu.Lock()
-	if capUp.execPayload.SessionID != turn1Sess || capUp.execPayload.RunID != turn1Run || capUp.execPayload.SessionCreatedAt != turn1CreatedAt {
-		t.Fatalf("expected tool continuation to preserve session/run affinity: turn1=(%s,%s,%s) tool=(%s,%s,%s)",
-			turn1Sess, turn1Run, turn1CreatedAt, capUp.execPayload.SessionID, capUp.execPayload.RunID, capUp.execPayload.SessionCreatedAt)
+	if capUp.execPayload.SessionID != turn1Sess || capUp.execPayload.SessionCreatedAt != turn1CreatedAt {
+		t.Fatalf("expected tool continuation to preserve session affinity: turn1=(%s,%s) tool=(%s,%s)",
+			turn1Sess, turn1CreatedAt, capUp.execPayload.SessionID, capUp.execPayload.SessionCreatedAt)
+	}
+	if capUp.execPayload.RunID == turn1Run {
+		t.Fatalf("continuation reused a settled round %s instead of opening one", turn1Run)
 	}
 	if capUp.execPayload.ToolCallID != "call_42" {
 		t.Fatalf("expected toolCallId=call_42 on tool continuation, got %q", capUp.execPayload.ToolCallID)

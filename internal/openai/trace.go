@@ -381,10 +381,16 @@ func buildToolSpanPacket(call store.PendingToolCall) bohrium.OTLPPacket {
 func toolResultsFromMessages(messages []ChatMessage) []ToolResult {
 	var out []ToolResult
 	for _, m := range messages {
-		if !strings.EqualFold(strings.TrimSpace(m.Role), "tool") {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role != "tool" && role != "function" {
 			continue
 		}
 		callID := strings.TrimSpace(m.ToolCallID)
+		if callID == "" && role == "function" {
+			if name := strings.TrimSpace(m.Name); name != "" {
+				callID = "call_" + name
+			}
+		}
 		if callID == "" {
 			continue
 		}

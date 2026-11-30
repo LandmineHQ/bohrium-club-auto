@@ -707,6 +707,7 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			ExplicitAccountID:  explicitAcc,
 			ModelHint:          req.Model,
 			IsToolContinuation: isToolCont,
+			ToolCallID:         lastChatToolCallID(&req),
 			ExcludeAccountIDs:  excluded,
 		})
 		if rErr != nil {
@@ -1200,6 +1201,7 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 			PrevRespSessionHash: prevSessionHash,
 			ModelHint:           req.Model,
 			IsToolContinuation:  isToolCont,
+			ToolCallID:          toolCallID,
 			ExcludeAccountIDs:   excluded,
 		})
 		if rErr != nil {

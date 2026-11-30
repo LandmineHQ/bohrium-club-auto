@@ -30,6 +30,13 @@ const photonDeadline = 5 * time.Minute
 
 const photonTickInterval = 2 * time.Second
 
+// openRunStaleAfter limits reuse of an unanswered tool round. Older markers remain
+// available for background settlement but are no longer routing targets.
+const openRunStaleAfter = 2 * time.Hour
+
+// openRunSweepInterval paces the background scan for abandoned rounds.
+const openRunSweepInterval = time.Minute
+
 type photonPending struct {
 	RequestID     string
 	APIKeyID      string
@@ -57,8 +64,7 @@ type photonPending struct {
 	Done          bool
 	LastCost      float64
 	LastState     string
-	PreviousRun   string
-	PreviousCall  string
+	HoldsOpenRun  bool
 	NewRun        bool
 }
 
@@ -70,14 +76,15 @@ type photonTracker struct {
 	store *store.Store
 	cfg   *config.Manager
 
-	mu           sync.Mutex
-	pending      map[string]*photonPending
-	finishedRuns map[string]time.Time
-	roundTails   map[string]chan struct{}
-	runSteps     map[string]int
-	ctx          context.Context
-	cancel       context.CancelFunc
-	workers      sync.WaitGroup
+	mu               sync.Mutex
+	pending          map[string]*photonPending
+	finishedRuns     map[string]time.Time
+	roundTails       map[string]chan struct{}
+	runSteps         map[string]int
+	staleSweepCursor string
+	ctx              context.Context
+	cancel           context.CancelFunc
+	workers          sync.WaitGroup
 
 	startOnce sync.Once
 	stopOnce  sync.Once
@@ -106,14 +113,28 @@ func newPhotonTracker(mgr *bohrium.Manager, cfg *config.Manager) *photonTracker 
 	}
 }
 
-// ResumePending re-queues unresolved rows after a restart so an interrupted
-// settlement is still followed up instead of staying pending forever.
+// ResumePending restarts billing resolution and the stale-round sweep, then re-queues
+// unresolved usage rows so interrupted work is followed up after a process restart.
 func (p *photonTracker) ResumePending() {
 	if p == nil || p.store == nil {
 		return
 	}
+	p.mu.Lock()
+	select {
+	case <-p.stop:
+		p.mu.Unlock()
+		return
+	default:
+	}
+	p.startResolverLocked()
+	p.mu.Unlock()
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
 	records, err := p.store.ListPendingPhotonRecords(0)
 	if err != nil {
+		log.Printf("[billing] pending usage scan failed: %v", err)
 		return
 	}
 	for _, rec := range records {
@@ -127,6 +148,20 @@ func (p *photonTracker) ResumePending() {
 			PhotonState: rec.PhotonState,
 		})
 	}
+}
+
+func uniqueToolCallIDs(ids []string) []string {
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
 }
 
 // Track registers one completed generation request for photon resolution.
@@ -180,14 +215,50 @@ func (p *photonTracker) Track(entry RequestLogEntry) {
 	}
 	sessionKey := store.ScopedSciXSessionID(item.APIKeyID, item.AccountID, item.SessionID)
 	if p.store != nil && item.SessionID != "" {
-		item.PreviousRun, item.PreviousCall = p.takeOpenRun(sessionKey)
+		open, err := p.store.PeekOpenRunMeta(sessionKey)
+		if err != nil {
+			log.Printf("[billing] run=%s read open round failed: %v", item.RunID, err)
+		}
+		item.NewRun = open.RunID != item.RunID
 		if len(item.ToolCalls) > 0 && status == "completed" {
-			if err := p.store.SetOpenRun(sessionKey, item.RunID, item.CallID); err != nil {
-				log.Printf("[billing] run=%s remember open round failed: %v", item.RunID, err)
+			ids := make([]string, 0, len(item.ToolCalls)+len(open.ToolCallIDs))
+			startedAt := time.Time{}
+			if open.RunID == item.RunID {
+				startedAt = open.StartedAt
+				consumed := make(map[string]bool, len(item.ToolResults))
+				for _, result := range item.ToolResults {
+					consumed[strings.TrimSpace(result.CallID)] = true
+				}
+				for _, id := range open.ToolCallIDs {
+					if !consumed[id] {
+						ids = append(ids, id)
+					}
+				}
+			}
+			for _, call := range item.ToolCalls {
+				if id := strings.TrimSpace(call.ID); id != "" {
+					ids = append(ids, id)
+				}
+			}
+			ids = uniqueToolCallIDs(ids)
+			if len(ids) > 0 {
+				remembered, err := p.store.SetOpenRun(sessionKey, store.OpenRun{
+					RunID: item.RunID, CallID: item.CallID, ToolCallIDs: ids,
+					APIKeyID: item.APIKeyID, AccountID: item.AccountID, SessionID: item.SessionID,
+					StartedAt: startedAt,
+				})
+				if err != nil {
+					log.Printf("[billing] run=%s remember open round failed: %v", item.RunID, err)
+				}
+				item.HoldsOpenRun = remembered
+				if !remembered && err == nil {
+					log.Printf("[billing] run=%s session already has an open round; settling this request separately", item.RunID)
+				}
 			}
 		}
+	} else {
+		item.NewRun = true
 	}
-	item.NewRun = item.PreviousRun != item.RunID
 	runStepKey := sessionKey + "\x00" + item.RunID
 	if item.NewRun || p.runSteps[runStepKey] == 0 {
 		item.StepIndex = 1
@@ -257,6 +328,7 @@ func (p *photonTracker) startResolverLocked() {
 func (p *photonTracker) run() {
 	ticker := time.NewTicker(photonTickInterval)
 	defer ticker.Stop()
+	var lastSweep time.Time
 	for {
 		select {
 		case <-p.stop:
@@ -265,7 +337,73 @@ func (p *photonTracker) run() {
 		case <-ticker.C:
 		}
 		p.pollDue()
+		if now := time.Now().UTC(); now.Sub(lastSweep) >= openRunSweepInterval {
+			lastSweep = now
+			p.sweepStaleOpenRuns(now)
+		}
 	}
+}
+
+// sweepStaleOpenRuns settles rounds whose tool batch was never continued. It runs
+// independently of request traffic so an abandoned round cannot stay unsettled.
+func (p *photonTracker) sweepStaleOpenRuns(now time.Time) {
+	if p == nil || p.store == nil || p.mgr == nil {
+		return
+	}
+	p.mu.Lock()
+	cursor := p.staleSweepCursor
+	p.mu.Unlock()
+	cutoff := now.Add(-openRunStaleAfter)
+	items, err := p.store.ListStaleOpenRuns(cutoff, cursor)
+	if err != nil {
+		log.Printf("[billing] stale open round scan failed: %v", err)
+		return
+	}
+	if len(items) == 0 && cursor != "" {
+		items, err = p.store.ListStaleOpenRuns(cutoff, "")
+		if err != nil {
+			log.Printf("[billing] stale open round scan failed: %v", err)
+			return
+		}
+	}
+	if len(items) > 0 {
+		p.mu.Lock()
+		p.staleSweepCursor = items[len(items)-1].SessionKey
+		p.mu.Unlock()
+	}
+	for _, item := range items {
+		p.settleStaleOpenRun(item)
+	}
+}
+
+func (p *photonTracker) settleStaleOpenRun(item store.OpenRun) {
+	p.mu.Lock()
+	select {
+	case <-p.stop:
+		p.mu.Unlock()
+		return
+	default:
+	}
+	p.workers.Add(1)
+	p.mu.Unlock()
+
+	go func() {
+		defer p.workers.Done()
+		if p.ctx.Err() != nil || item.SessionID == "" || item.AccountID == "" || item.RunID == "" {
+			return
+		}
+		client := p.mgr.ForAccount(item.AccountID)
+		if !p.closeRound(client, item.RunID, item.SessionID, item.CallID, "cancelled", item.APIKeyID, item.AccountID) {
+			return
+		}
+		if err := p.store.ClearOpenRun(item.SessionKey, item.RunID); err != nil {
+			log.Printf("[billing] run=%s clear stale open round failed: %v", item.RunID, err)
+		}
+		log.Printf("[billing] run=%s session=%s abandoned without a tool result; settled cancelled", item.RunID, item.SessionID)
+		p.mu.Lock()
+		delete(p.runSteps, item.SessionKey+"\x00"+item.RunID)
+		p.mu.Unlock()
+	}()
 }
 
 // finishRound calls rounds/finish so the server can settle the order. Failures are
@@ -290,20 +428,22 @@ func (p *photonTracker) finishRound(item *photonPending) {
 			log.Printf("[title] run=%s persist failed: %v", item.RunID, err)
 		}
 	}
-	if item.PreviousRun != "" && item.PreviousRun != item.RunID {
-		p.closeRound(client, item.PreviousRun, item.SessionID, item.PreviousCall, "cancelled", item.APIKeyID, item.AccountID)
-	}
 	if p.mirrorEnabled() {
 		if item.NewRun {
 			p.mirrorSessionStart(client, item, title)
 		}
 		p.mirrorAssistantMessage(client, item)
 	}
-	if len(item.ToolCalls) > 0 && item.FinishStatus == "completed" && p.store != nil {
+	if item.HoldsOpenRun {
 		p.emitTrace(client, item)
 		return
 	}
-	p.closeRound(client, item.RunID, item.SessionID, item.CallID, item.FinishStatus, item.APIKeyID, item.AccountID)
+	if p.closeRound(client, item.RunID, item.SessionID, item.CallID, item.FinishStatus, item.APIKeyID, item.AccountID) && p.store != nil {
+		sessionKey := store.ScopedSciXSessionID(item.APIKeyID, item.AccountID, item.SessionID)
+		if err := p.store.ClearOpenRun(sessionKey, item.RunID); err != nil {
+			log.Printf("[billing] run=%s clear finished round failed: %v", item.RunID, err)
+		}
+	}
 	if p.mirrorEnabled() {
 		p.mirrorSessionEnd(client, item)
 	}
@@ -313,19 +453,19 @@ func (p *photonTracker) finishRound(item *photonPending) {
 	p.emitTrace(client, item)
 }
 
-// closeRound retries transient delivery failures and remembers only acknowledged
-// finishes. The claim also includes the account and key that own the run.
-func (p *photonTracker) closeRound(client *bohrium.Client, runID, sessionID, callID, status, keyID, accountID string) {
+// closeRound retries transient delivery failures and reports whether upstream
+// acknowledged the finish. The claim also includes the account and key that own the run.
+func (p *photonTracker) closeRound(client *bohrium.Client, runID, sessionID, callID, status, keyID, accountID string) bool {
 	claim := store.ScopedSciXSessionID(keyID, accountID, sessionID) + ":" + runID
 	if !p.claimFinish(claim) {
-		return
+		return false
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		ctx, cancel := context.WithTimeout(p.ctx, 20*time.Second)
 		accepted, err := client.FinishSciXRound(ctx, runID, sessionID, callID, status)
 		cancel()
 		if err == nil && accepted {
-			return
+			return true
 		}
 		if p.ctx.Err() != nil {
 			break
@@ -343,14 +483,7 @@ func (p *photonTracker) closeRound(client *bohrium.Client, runID, sessionID, cal
 	p.mu.Lock()
 	delete(p.finishedRuns, claim)
 	p.mu.Unlock()
-}
-
-// takeOpenRun returns the session's unfinished run, if the gateway recorded one.
-func (p *photonTracker) takeOpenRun(sessionID string) (string, string) {
-	if p == nil || p.store == nil {
-		return "", ""
-	}
-	return p.store.TakeOpenRun(sessionID)
+	return false
 }
 
 // fallbackSessionTitle mirrors the client's truncated-first-message fallback.
