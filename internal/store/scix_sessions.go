@@ -211,6 +211,18 @@ func (r OpenRun) OwnsToolCall(callID string) bool {
 	return false
 }
 
+// OwnsAnyToolCall reports whether the recorded round issued any of the given calls,
+// which is how a request that answers a tool batch is matched to its round no matter
+// where the answers sit in the conversation.
+func (r OpenRun) OwnsAnyToolCall(callIDs []string) bool {
+	for _, id := range callIDs {
+		if r.OwnsToolCall(id) {
+			return true
+		}
+	}
+	return false
+}
+
 // PeekOpenRunMeta reads the open round without claiming it, including when it started.
 func (s *Store) PeekOpenRunMeta(sessionKey string) (OpenRun, error) {
 	sessionKey = strings.TrimSpace(sessionKey)

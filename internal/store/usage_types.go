@@ -26,7 +26,7 @@ type GatewayUsageRecord struct {
 	Stream           bool      `json:"stream"`
 	HasTools         bool      `json:"hasTools"`
 	HasVision        bool      `json:"hasVision"`
-	PreflightMode    string    `json:"preflightMode,omitempty"` // "preflight" | "tool_skip" | "disabled"
+	PreflightMode    string    `json:"preflightMode,omitempty"` // "preflight" | "turn_skip" | "disabled" (legacy rows: "tool_skip")
 	SciMasterPrompt  bool      `json:"sciMasterPrompt"`
 	UsageMultiplier  float64   `json:"usageMultiplier"`
 	WeightedTokens   float64   `json:"weightedTokens"`

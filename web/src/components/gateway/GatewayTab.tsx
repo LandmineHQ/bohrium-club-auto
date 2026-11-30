@@ -269,7 +269,7 @@ export function GatewayTab({ data, onRefresh, onRefreshAll }: GatewayTabProps) {
                   checked: preflightMode,
                   set: setPreflightMode,
                   title: "新轮次前执行 Billing Preflight",
-                  desc: "新对话前调用 /billing/preflight，402 时自动切换池内其他健康账号",
+                  desc: "每轮首次调用前打 /billing/preflight，同轮的工具续接不再重复预检；402 时自动切换池内其他健康账号",
                 },
                 {
                   checked: sciMasterPrompt,

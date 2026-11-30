@@ -25,6 +25,13 @@ func newBillingReviewGateway(t *testing.T, upstream http.HandlerFunc) (*Gateway,
 
 func newBillingReviewGatewayWithFinish(t *testing.T, upstream, onFinish http.HandlerFunc) (*Gateway, string, <-chan RequestLogEntry, <-chan map[string]any) {
 	t.Helper()
+	return newBillingReviewGatewayWithHooks(t, upstream, onFinish, nil)
+}
+
+// newBillingReviewGatewayWithHooks also counts billing admissions when preflights
+// is not nil, which lets a test assert the per-turn admission cadence.
+func newBillingReviewGatewayWithHooks(t *testing.T, upstream, onFinish http.HandlerFunc, preflights *atomic.Int32) (*Gateway, string, <-chan RequestLogEntry, <-chan map[string]any) {
+	t.Helper()
 	t.Setenv("BOHRIUM_DATA_DIR", t.TempDir())
 	t.Setenv("BOHRIUM_GATEWAY_SESSION_TITLE", "false")
 	t.Setenv("BOHRIUM_GATEWAY_SESSION_MIRROR", "false")
@@ -50,6 +57,9 @@ func newBillingReviewGatewayWithFinish(t *testing.T, upstream, onFinish http.Han
 		case "/models":
 			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"chat-model","api":"chat_completions"},{"id":"responses-model"},{"id":"title","max_output_tokens":256}],"session_purposes":{"session-title":{"model":"title"}}}`)
 		case "/billing/preflight":
+			if preflights != nil {
+				preflights.Add(1)
+			}
 			_, _ = io.WriteString(w, `{"allowed":true}`)
 		case "/bohrapi/v1/sigma-search/api/v1/scix/llm/billing/sessions":
 			_, _ = io.WriteString(w, `{"rounds":[]}`)

@@ -22,7 +22,7 @@ type reqTelemetry struct {
 	UserAgent       string
 	HasTools        bool
 	HasVision       bool
-	PreflightMode   string // "preflight" | "tool_skip" | "disabled"
+	PreflightMode   string // "preflight" | "turn_skip" | "disabled"
 	SciMasterPrompt bool
 	UsageMultiplier float64
 	RunID           string
@@ -176,12 +176,15 @@ func (g *Gateway) recordFailure(ctx context.Context, endpoint, upstreamAPI, mode
 	g.respDir.RecordRequest(entry)
 }
 
-func (g *Gateway) effectivePreflightMode(isToolCont bool) string {
+// effectivePreflightMode labels how admission was handled for one upstream call.
+// "preflight" means this call opened a turn and was admitted, "turn_skip" means it
+// continued a turn that was already admitted, and "disabled" means the switch is off.
+func (g *Gateway) effectivePreflightMode(continuedTurn bool) string {
 	if g.cfg == nil || !g.cfg.Get().Gateway.PreflightMode {
 		return "disabled"
 	}
-	if isToolCont {
-		return "tool_skip"
+	if continuedTurn {
+		return "turn_skip"
 	}
 	return "preflight"
 }

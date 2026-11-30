@@ -93,6 +93,11 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 		ToolResults:     toolResultsFromResponseItems(turnItems),
 	}
 
+	// Function outputs can sit anywhere in the input, so the router keeps the round a
+	// request answers and admission is read from that decision.
+	answeredCalls := answeredToolCallIDs(baseTel.ToolResults)
+	isContinuation := isToolCont || len(answeredCalls) > 0
+
 	var (
 		lastStatus    int
 		lastErrType   string
@@ -115,8 +120,9 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 			PrevRespAccountID:   prevAccountID,
 			PrevRespSessionHash: prevSessionHash,
 			ModelHint:           req.Model,
-			IsToolContinuation:  isToolCont,
+			IsToolContinuation:  isContinuation,
 			ToolCallID:          toolCallID,
+			ToolCallIDs:         answeredCalls,
 			ExcludeAccountIDs:   excluded,
 		})
 		if rErr != nil {
@@ -133,6 +139,11 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 			g.recordFailure(ctx, "/v1/responses", "", req.Model, "", "", "", req.Stream, status, start, rErr.Error(), tel)
 			return
 		}
+
+		// One billing admission per user turn: the round that issued function calls
+		// is already admitted, so its later steps are forwarded without another preflight.
+		continuedTurn := isToolCont || decision.ContinuedRun
+		tel.PreflightMode = g.effectivePreflightMode(continuedTurn)
 
 		model, _, mErr := g.resolveEnabledModel(ctx, decision.Client, req.Model)
 		if mErr != nil {
@@ -164,7 +175,7 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 			traceparent = bohrium.NewTraceparent()
 		}
 
-		if !isToolCont {
+		if !continuedTurn {
 			if status, errType, code, pubMsg, rawReason, ok := g.runPreflightIfEnabled(ctx, decision.Client, model.ID, traceparent); !ok {
 				if ctx.Err() != nil {
 					g.recordFailure(ctx, "/v1/responses", upstreamAPI, model.ID, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, req.Stream, statusClientClosedRequest, start, ctx.Err().Error(), tel)
