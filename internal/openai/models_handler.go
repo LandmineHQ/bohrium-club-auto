@@ -43,7 +43,16 @@ func (g *Gateway) Preflight(ctx context.Context, accountID, modelID string) (boo
 			accName = acc.DisplayName()
 		}
 	}
-	resolved, _, err := cli.ResolveSciXModel(ctx, modelID)
+	// An admin may preflight a model by the alias it is published under, which outranks a
+	// display-name match on another model exactly as it does on the request path.
+	target := modelID
+	if canonical := g.canonicalModelID(modelID); canonical != "" {
+		target = canonical
+	}
+	resolved, _, err := cli.ResolveSciXModel(ctx, target)
+	if err != nil && target != modelID {
+		resolved, _, err = cli.ResolveSciXModel(ctx, modelID)
+	}
 	if err != nil {
 		return false, "", accName, err
 	}
@@ -274,10 +283,10 @@ func (g *Gateway) BuildOpenAIModelListForKey(ctx context.Context, cat *bohrium.S
 		return list
 	}
 	for _, m := range cat.Data {
-		if !g.IsModelEnabled(m) || !keyAllowsModel(ctx, m.ID) {
+		if !g.IsModelEnabled(m) || !g.keyAllowsCatalogModel(ctx, cat, m.ID) {
 			continue
 		}
-		list.Data = append(list.Data, toOpenAIModel(m))
+		list.Data = append(list.Data, g.toOpenAIModelView(m))
 	}
 	return list
 }
@@ -313,18 +322,21 @@ func (g *Gateway) resolveEnabledModel(ctx context.Context, cli *bohrium.Client, 
 			candidates = append(candidates, m.ID)
 		}
 		for _, cand := range candidates {
-			if m, ok := cat.FindModel(cand); ok && g.IsModelEnabled(m) && keyAllowsModel(ctx, m.ID) {
+			if m, ok := g.findCatalogModel(cat, cand); ok && g.IsModelEnabled(m) && g.keyAllowsCatalogModel(ctx, cat, m.ID) {
 				return m, cat, nil
 			}
 		}
 		return bohrium.SciXModel{}, cat, &modelDisabledError{msg: "no enabled models available in gateway settings"}
 	}
 
-	m, ok := cat.FindModel(req)
+	// Resolution precedence lives in findCatalogModel: an exact catalog ID wins so a stale
+	// alias can never shadow a real model, an exact alias beats the display-name fallback,
+	// and only a name the catalog cannot resolve is retried against a refreshed catalog.
+	m, ok := g.findCatalogModel(cat, req)
 	if !ok && time.Since(cat.FetchedAt) > 5*time.Second {
 		if fresh, rErr := cli.GetSciXModelCatalog(ctx, true); rErr == nil {
 			cat = fresh
-			m, ok = cat.FindModel(req)
+			m, ok = g.findCatalogModel(cat, req)
 		}
 	}
 	if !ok {
@@ -336,11 +348,11 @@ func (g *Gateway) resolveEnabledModel(ctx context.Context, cli *bohrium.Client, 
 	if !g.IsModelEnabled(m) {
 		return bohrium.SciXModel{}, cat, &modelDisabledError{
 			modelID: m.ID,
-			msg:     fmt.Sprintf("model %q is disabled in gateway settings", m.ID),
+			msg:     fmt.Sprintf("model %q is disabled in gateway settings", g.exposedModelID(m.ID)),
 		}
 	}
-	if !keyAllowsModel(ctx, m.ID) {
-		return bohrium.SciXModel{}, cat, rejectModelNotAllowed(m.ID)
+	if !g.keyAllowsCatalogModel(ctx, cat, m.ID) {
+		return bohrium.SciXModel{}, cat, rejectModelNotAllowed(g.exposedModelID(m.ID))
 	}
 	return m, cat, nil
 }
@@ -393,7 +405,7 @@ func (g *Gateway) handleGetModel(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusBadGateway, "upstream_error", "catalog_unavailable", publicMsgCatalogUnavailable)
 		return
 	}
-	WriteJSON(w, http.StatusOK, toOpenAIModel(m))
+	WriteJSON(w, http.StatusOK, g.toOpenAIModelView(m))
 }
 
 // BalanceCurrencyInfo matches the balance_infos convention used by OpenAI-compatible gateways.

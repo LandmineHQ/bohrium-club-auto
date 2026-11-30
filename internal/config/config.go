@@ -291,6 +291,7 @@ func fillMissingDefaults(cfg *Config, dataDir string) {
 	for i := range cfg.Gateway.APIKeys {
 		cfg.Gateway.APIKeys[i].NormalizeQuotaMode()
 	}
+	cfg.Gateway.ModelAliases = NormalizeModelAliases(cfg.Gateway.ModelAliases)
 }
 
 func cloneConfig(src Config) Config {
@@ -316,6 +317,12 @@ func cloneConfig(src Config) Config {
 		cp.Gateway.ModelEnabled = make(map[string]bool, len(src.Gateway.ModelEnabled))
 		for k, v := range src.Gateway.ModelEnabled {
 			cp.Gateway.ModelEnabled[k] = v
+		}
+	}
+	if src.Gateway.ModelAliases != nil {
+		cp.Gateway.ModelAliases = make(map[string]string, len(src.Gateway.ModelAliases))
+		for k, v := range src.Gateway.ModelAliases {
+			cp.Gateway.ModelAliases[k] = v
 		}
 	}
 	return cp

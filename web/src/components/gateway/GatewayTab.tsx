@@ -118,6 +118,36 @@ export function GatewayTab({ data, onRefresh, onRefreshAll }: GatewayTabProps) {
     }
   }
 
+  async function handleSetModelAlias(modelId: string, alias: string) {
+    const trimmed = alias.trim()
+    try {
+      const res = await apiRequest<{ alias?: string; aliasVerified?: boolean }>(
+        `/api/gateway/models/${encodeURIComponent(modelId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ alias: trimmed }),
+        }
+      )
+      const effective = (res.alias || "").trim()
+      if (trimmed && effective !== trimmed) {
+        toast.error(`映射名 ${trimmed} 未能保存，请刷新后重试`)
+      } else {
+        toast.success(
+          trimmed
+            ? `已将模型 ${modelId} 对外映射为 ${effective}（upstream 仍请求 ${modelId}）`
+            : `已清除模型 ${modelId} 的 ID 映射`
+        )
+        if (trimmed && res.aliasVerified === false) {
+          toast.warning("模型目录暂不可用，映射名未与现有模型 ID 及名称去重校验")
+        }
+      }
+      await onRefresh()
+    } catch (err) {
+      toast.error("更新模型映射失败: " + (err instanceof Error ? err.message : ""))
+      throw err
+    }
+  }
+
   function firstEnabledKey(): string {
     const found = apiKeys.find((k) => k.enabled && k.key && (!k.status || k.status === "active"))
     return found?.key || "sk-brm-YOUR_KEY"
@@ -375,8 +405,10 @@ export function GatewayTab({ data, onRefresh, onRefreshAll }: GatewayTabProps) {
         loggedIn={!!data?.bohriumLoggedIn}
         selectedAccountId={pgAccountId}
         modelEnabled={cfg?.modelEnabled}
+        modelAliases={cfg?.modelAliases}
         onRefreshCatalog={onRefresh}
         onToggleModel={handleToggleModel}
+        onSetModelAlias={handleSetModelAlias}
         onPickModel={(mid) => {
           setPgModel(mid)
           toast.info(`已在调试区选中模型 ${mid}`)

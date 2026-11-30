@@ -119,7 +119,7 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 			ExplicitAccountID:   explicitAcc,
 			PrevRespAccountID:   prevAccountID,
 			PrevRespSessionHash: prevSessionHash,
-			ModelHint:           req.Model,
+			ModelHint:           g.canonicalHint(req.Model),
 			IsToolContinuation:  isContinuation,
 			ToolCallID:          toolCallID,
 			ToolCallIDs:         answeredCalls,
@@ -263,7 +263,7 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 			if ctx.Err() == nil {
 				if headersCommitted {
 					if req.Stream {
-						writeCommittedResponsesSSEError(w, &req, model.ID, "upstream_error", "upstream_transport_error", publicMsgUpstreamTransport)
+						writeCommittedResponsesSSEError(w, &req, g.exposedModelID(model.ID), "upstream_error", "upstream_transport_error", publicMsgUpstreamTransport)
 					} else {
 						writeCommittedJSONError(w, "upstream_error", "upstream_transport_error", publicMsgUpstreamTransport)
 					}
@@ -298,7 +298,7 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 			if headersCommitted {
 				errType, code, pubMsg, rawDetail := extractCommittedErrorParts(upResp.StatusCode, errBody)
 				if req.Stream {
-					writeCommittedResponsesSSEError(w, &req, model.ID, errType, code, pubMsg)
+					writeCommittedResponsesSSEError(w, &req, g.exposedModelID(model.ID), errType, code, pubMsg)
 				} else {
 					writeCommittedJSONError(w, errType, code, pubMsg)
 				}
@@ -341,6 +341,9 @@ func (g *Gateway) handleGetResponse(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusNotFound, "invalid_request_error", "response_not_found", fmt.Sprintf("Response %q not found", id))
 		return
 	}
+	// The record stores the canonical model; a client that reads it back must keep seeing
+	// the same published ID that GET /v1/models advertises.
+	exposeResponseMapModel(rec.Response, g.exposedModelID(rec.Model))
 	WriteJSON(w, http.StatusOK, rec.Response)
 }
 

@@ -15,8 +15,9 @@ func (g *Gateway) finishResponsesFromResponsesUpstream(ctx context.Context, w ht
 	keyID, keyName := apiKeyIdentityFromCtx(ctx)
 	ttft := newTTFTTracker(upResp.Body, isSSEContentType(upResp) || req.Stream)
 	tel.capture = ttft
+	echoModel := g.clientModelID(req.Model, model.ID)
 	if req.Stream {
-		terminalResp, usage, sErr := pipeResponsesSSE(ctx, w, ttft, req, g.keepaliveInterval(), headersCommitted)
+		terminalResp, usage, sErr := pipeResponsesSSE(ctx, w, ttft, req, g.keepaliveInterval(), headersCommitted, echoModel)
 		if shouldStore && terminalResp != nil {
 			if id, _ := terminalResp["id"].(string); id != "" {
 				g.respDir.Save(&StoredResponse{
@@ -78,6 +79,7 @@ func (g *Gateway) finishResponsesFromResponsesUpstream(ctx context.Context, w ht
 				})
 			}
 		}
+		exposeResponseMapModel(respMap, echoModel)
 		_ = json.NewEncoder(w).Encode(respMap)
 		flushWriter(w)
 		g.respDir.RecordRequest(buildLogEntry(keyID, keyName, "/v1/responses", "responses", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
@@ -127,6 +129,9 @@ func (g *Gateway) finishResponsesFromResponsesUpstream(ctx context.Context, w ht
 			})
 		}
 	}
+	// The stored snapshot above keeps the canonical ID for chaining and settlement; the
+	// payload the caller receives names the ID /v1/models published.
+	exposeResponseMapModel(respMap, echoModel)
 	if headersCommitted {
 		_ = json.NewEncoder(w).Encode(respMap)
 		flushWriter(w)
@@ -142,9 +147,10 @@ func (g *Gateway) finishResponsesFromChatUpstream(ctx context.Context, w http.Re
 	ttft := newTTFTTracker(upResp.Body, isSSEContentType(upResp) || req.Stream)
 	tel.capture = ttft
 	respID := RandomID("resp_")
+	echoModel := g.clientModelID(req.Model, model.ID)
 
 	if req.Stream {
-		finalResp, usage, sErr := streamChatToResponsesSSE(ctx, w, ttft, req, model.ID, respID, g.keepaliveInterval(), headersCommitted)
+		finalResp, usage, sErr := streamChatToResponsesSSE(ctx, w, ttft, req, echoModel, respID, g.keepaliveInterval(), headersCommitted)
 		tel.OutputText = ttft.OutputText()
 		if shouldStore && finalResp != nil && finalResp.Status != "failed" {
 			respMap := structToMap(finalResp)
@@ -189,7 +195,7 @@ func (g *Gateway) finishResponsesFromChatUpstream(ctx context.Context, w http.Re
 		if chatResp.ID != "" && !strings.HasPrefix(chatResp.ID, "resp_") {
 			respID = "resp_" + strings.ReplaceAll(chatResp.ID, "-", "")
 		}
-		openAIResp := ChatResponseToOpenAIResponse(chatResp, req, model.ID, respID)
+		openAIResp := ChatResponseToOpenAIResponse(chatResp, req, echoModel, respID)
 		tel.OutputText = outputTextFromResponseMap(structToMap(openAIResp))
 		tel.ToolCalls = toolCallsFromResponse(chatResp)
 		tel.collectChatResponse(chatResp)
@@ -240,7 +246,7 @@ func (g *Gateway) finishResponsesFromChatUpstream(ctx context.Context, w http.Re
 	if chatResp.ID != "" && !strings.HasPrefix(chatResp.ID, "resp_") {
 		respID = "resp_" + strings.ReplaceAll(chatResp.ID, "-", "")
 	}
-	openAIResp := ChatResponseToOpenAIResponse(chatResp, req, model.ID, respID)
+	openAIResp := ChatResponseToOpenAIResponse(chatResp, req, echoModel, respID)
 	tel.OutputText = outputTextFromResponseMap(structToMap(openAIResp))
 	tel.ToolCalls = toolCallsFromResponse(chatResp)
 	tel.collectChatResponse(chatResp)

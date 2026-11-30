@@ -73,7 +73,7 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			APIKeyID:           apiKeyScopeFromCtx(ctx),
 			SessionHash:        sessionHash,
 			ExplicitAccountID:  explicitAcc,
-			ModelHint:          req.Model,
+			ModelHint:          g.canonicalHint(req.Model),
 			IsToolContinuation: isContinuation,
 			ToolCallID:         lastChatToolCallID(&req),
 			ToolCallIDs:        answeredCalls,
@@ -294,8 +294,9 @@ func (g *Gateway) finishChatFromChatUpstream(ctx context.Context, w http.Respons
 	keyID, keyName := apiKeyIdentityFromCtx(ctx)
 	ttft := newTTFTTracker(upResp.Body, isSSEContentType(upResp) || req.Stream)
 	tel.capture = ttft
+	echoModel := g.clientModelID(req.Model, model.ID)
 	if req.Stream {
-		usage, sErr := pipeChatSSE(ctx, w, ttft, g.keepaliveInterval(), headersCommitted, req.StreamOptions == nil || req.StreamOptions.IncludeUsage)
+		usage, sErr := pipeChatSSE(ctx, w, ttft, g.keepaliveInterval(), headersCommitted, req.StreamOptions == nil || req.StreamOptions.IncludeUsage, echoModel)
 		tel.OutputText = ttft.OutputText()
 		tel.ToolCalls = mergeToolCalls(tel.ToolCalls, ttft.ToolCalls())
 		status := http.StatusOK
@@ -334,6 +335,9 @@ func (g *Gateway) finishChatFromChatUpstream(ctx context.Context, w http.Respons
 			}
 			tel.ToolCalls = mergeToolCalls(toolCallsFromResponse(parsed), ttft.ToolCalls())
 			tel.collectChatResponse(parsed)
+		}
+		if parsed != nil {
+			exposeParsedChatModel(parsed, echoModel)
 		}
 		_ = json.NewEncoder(w).Encode(parsed)
 		flushWriter(w)
@@ -391,9 +395,10 @@ func (g *Gateway) finishChatFromResponsesUpstream(ctx context.Context, w http.Re
 	keyID, keyName := apiKeyIdentityFromCtx(ctx)
 	ttft := newTTFTTracker(upResp.Body, isSSEContentType(upResp) || req.Stream)
 	tel.capture = ttft
+	echoModel := g.clientModelID(req.Model, model.ID)
 	if req.Stream {
 		includeUsage := req.StreamOptions == nil || req.StreamOptions.IncludeUsage
-		usage, sErr := streamResponsesToChatSSE(ctx, w, ttft, model.ID, includeUsage, g.keepaliveInterval(), headersCommitted)
+		usage, sErr := streamResponsesToChatSSE(ctx, w, ttft, echoModel, includeUsage, g.keepaliveInterval(), headersCommitted)
 		status := http.StatusOK
 		errStr := ""
 		if sErr != nil {
@@ -426,6 +431,7 @@ func (g *Gateway) finishChatFromResponsesUpstream(ctx context.Context, w http.Re
 		tel.ReasoningText = reasoningTextFromResponseMap(respMap)
 		tel.FinishReason = finishReasonFromResponseMap(respMap)
 		usage := usageFromChat(chatResp.Usage)
+		exposeParsedChatModel(chatResp, echoModel)
 		_ = json.NewEncoder(w).Encode(chatResp)
 		flushWriter(w)
 		g.respDir.RecordRequest(buildLogEntry(keyID, keyName, "/v1/chat/completions", "responses", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
@@ -460,6 +466,7 @@ func (g *Gateway) finishChatFromResponsesUpstream(ctx context.Context, w http.Re
 	tel.ReasoningText = reasoningTextFromResponseMap(respMap)
 	tel.FinishReason = finishReasonFromResponseMap(respMap)
 	usage := usageFromChat(chatResp.Usage)
+	exposeParsedChatModel(chatResp, echoModel)
 	if headersCommitted {
 		_ = json.NewEncoder(w).Encode(chatResp)
 		flushWriter(w)

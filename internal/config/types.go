@@ -1,6 +1,7 @@
 package config
 
 import (
+	"sort"
 	"strings"
 	"time"
 )
@@ -108,6 +109,10 @@ type GatewayConfig struct {
 	AnalyticsRetentionDays int             `json:"analyticsRetentionDays"`
 	StoreID                string          `json:"storeId"`
 	ModelEnabled           map[string]bool `json:"modelEnabled,omitempty"`
+	// ModelAliases maps a canonical SciX model ID to the ID the gateway publishes on
+	// /v1/* instead. Requests may use either the alias or the canonical ID, while the
+	// upstream call always keeps the canonical ID. Absent or empty disables aliasing.
+	ModelAliases map[string]string `json:"modelAliases,omitempty"`
 	// SessionMirror mirrors gateway runs into the account's science-space history
 	// the way the desktop host does. Absent means enabled.
 	SessionMirror *bool `json:"sessionMirror,omitempty"`
@@ -153,6 +158,111 @@ func (g GatewayConfig) IsModelEnabled(modelID string, defaultEnabled bool) bool 
 		return v
 	}
 	return defaultEnabled
+}
+
+// ModelAlias returns the ID a canonical model is published and accepted under, or ""
+// when the model keeps its own ID. An alias that resolves to the model itself counts
+// as disabled so a stale entry can never shadow the real ID.
+func (g GatewayConfig) ModelAlias(canonicalID string) string {
+	key := NormalizeModelID(canonicalID)
+	if key == "" || len(g.ModelAliases) == 0 {
+		return ""
+	}
+	lookup := func(canonical string) string {
+		alias := strings.TrimSpace(g.ModelAliases[canonical])
+		if alias == "" || NormalizeModelID(alias) == key {
+			return ""
+		}
+		return alias
+	}
+	if alias := lookup(key); alias != "" {
+		return alias
+	}
+	// Tolerate a hand-edited config whose keys were not normalized yet.
+	bestKey, best := "", ""
+	for canonical := range g.ModelAliases {
+		if NormalizeModelID(canonical) != key {
+			continue
+		}
+		alias := lookup(canonical)
+		if alias == "" {
+			continue
+		}
+		if bestKey == "" || canonical < bestKey {
+			bestKey, best = canonical, alias
+		}
+	}
+	return best
+}
+
+// CanonicalModelID maps a requested alias back to the canonical model ID, preferring
+// the lexicographically smallest claim so the result never depends on map order.
+func (g GatewayConfig) CanonicalModelID(requested string) string {
+	key := NormalizeModelID(requested)
+	if key == "" || len(g.ModelAliases) == 0 {
+		return ""
+	}
+	found := ""
+	for canonical, alias := range g.ModelAliases {
+		if NormalizeModelID(alias) != key {
+			continue
+		}
+		candidate := NormalizeModelID(canonical)
+		if candidate == "" || candidate == key {
+			continue
+		}
+		if found == "" || candidate < found {
+			found = candidate
+		}
+	}
+	return found
+}
+
+// NormalizeModelAliases trims and canonicalizes alias entries and drops the ones that
+// are empty, self-referential, or claim an alias another model already owns. Duplicate
+// claims resolve to the lexicographically smallest canonical key so a hand-edited file
+// and the admin API always agree.
+func NormalizeModelAliases(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	type entry struct{ raw, key string }
+	entries := make([]entry, 0, len(in))
+	for raw := range in {
+		if key := NormalizeModelID(raw); key != "" {
+			entries = append(entries, entry{raw: raw, key: key})
+		}
+	}
+	// Ties on the normalized key (e.g. a hand-edited "Model" and "model") must break on
+	// the raw key: the input order comes from map iteration and would otherwise decide
+	// which claim wins on every reload.
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].key != entries[j].key {
+			return entries[i].key < entries[j].key
+		}
+		return entries[i].raw < entries[j].raw
+	})
+	out := make(map[string]string, len(entries))
+	claimed := make(map[string]string, len(entries))
+	for _, e := range entries {
+		if _, done := out[e.key]; done {
+			continue
+		}
+		alias := strings.TrimSpace(in[e.raw])
+		aliasKey := NormalizeModelID(alias)
+		if aliasKey == "" || aliasKey == e.key {
+			continue
+		}
+		if owner, taken := claimed[aliasKey]; taken && owner != e.key {
+			continue
+		}
+		claimed[aliasKey] = e.key
+		out[e.key] = alias
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // Config holds persisted and environment-overridden application settings.

@@ -20,10 +20,10 @@ func newSSEScanner(r io.Reader) *bufio.Scanner {
 // PipeChatSSE streams Bohrium's native /chat/completions SSE directly to an OpenAI client,
 // filtering `: heartbeat` keepalive comments, guaranteeing a trailing `data: [DONE]`, and capturing usage.
 func PipeChatSSE(w http.ResponseWriter, body io.Reader) (UsageMetrics, error) {
-	return pipeChatSSE(context.Background(), w, body, defaultKeepaliveInterval, false, true)
+	return pipeChatSSE(context.Background(), w, body, defaultKeepaliveInterval, false, true, "")
 }
 
-func pipeChatSSE(ctx context.Context, w http.ResponseWriter, body io.Reader, keepaliveInterval time.Duration, headersCommitted bool, emitUsage bool) (UsageMetrics, error) {
+func pipeChatSSE(ctx context.Context, w http.ResponseWriter, body io.Reader, keepaliveInterval time.Duration, headersCommitted bool, emitUsage bool, clientModelID string) (UsageMetrics, error) {
 	if !headersCommitted {
 		setSSEHeaders(w)
 		flushWriter(w)
@@ -64,7 +64,7 @@ func pipeChatSSE(ctx context.Context, w http.ResponseWriter, body io.Reader, kee
 				continue
 			}
 		}
-		_ = sw.writeString("data: " + data + "\n\n")
+		_ = sw.writeString("data: " + string(rewriteChatChunkModel([]byte(data), clientModelID)) + "\n\n")
 	}
 	if err := sc.Err(); err != nil {
 		return usage, err
@@ -78,10 +78,10 @@ func pipeChatSSE(ctx context.Context, w http.ResponseWriter, body io.Reader, kee
 // PipeResponsesSSE streams Bohrium's native /responses SSE directly to an OpenAI client,
 // filtering `: heartbeat` comments and capturing the completed response object for storage & usage.
 func PipeResponsesSSE(w http.ResponseWriter, body io.Reader, req *ResponsesRequest) (map[string]any, UsageMetrics, error) {
-	return pipeResponsesSSE(context.Background(), w, body, req, defaultKeepaliveInterval, false)
+	return pipeResponsesSSE(context.Background(), w, body, req, defaultKeepaliveInterval, false, "")
 }
 
-func pipeResponsesSSE(ctx context.Context, w http.ResponseWriter, body io.Reader, req *ResponsesRequest, keepaliveInterval time.Duration, headersCommitted bool) (map[string]any, UsageMetrics, error) {
+func pipeResponsesSSE(ctx context.Context, w http.ResponseWriter, body io.Reader, req *ResponsesRequest, keepaliveInterval time.Duration, headersCommitted bool, clientModelID string) (map[string]any, UsageMetrics, error) {
 	if !headersCommitted {
 		setSSEHeaders(w)
 		flushWriter(w)
@@ -132,7 +132,9 @@ func pipeResponsesSSE(ctx context.Context, w http.ResponseWriter, body io.Reader
 					terminalResp = respObj
 					usage = usageFromResponseMap(respObj)
 				}
-				if patched, err := json.Marshal(ev); err == nil {
+				// terminalResp stays canonical for settlement bookkeeping; only the frame the
+				// client receives carries the published alias.
+				if patched, err := json.Marshal(exposeResponseSnapshot(ev, clientModelID)); err == nil {
 					payload = string(patched)
 				}
 			}

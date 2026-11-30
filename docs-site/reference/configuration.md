@@ -29,6 +29,13 @@
 | `BOHRIUM_GATEWAY_OTLP_TRACES` | `true` | 是否开启 OTLP 请求与工具轨迹上报 |
 | `BOHRIUM_GATEWAY_RETENTION_DAYS` | `180` | OpenAI 用量看板 SQLite 记录保留天数（范围 1–3650，超过自动清理） |
 
+### 仅 `data/config.json` 的网关配置项
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `gateway.modelEnabled` | `{}` | 逐模型启用开关（键为规范模型 ID） |
+| `gateway.modelAliases` | `{}` | 模型 ID 映射：`{"<规范模型 ID>": "<对外模型 ID>"}`。映射名会成为 `/v1/models` 暴露的 model id 并可直接调用，响应体也回传映射名，向 upstream 始终请求规范 ID；原 ID 保持可用。留空即不启用 |
+
 ## `data/config.json` 示例
 
 ```json

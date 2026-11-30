@@ -321,6 +321,8 @@ export interface GatewayConfigView {
   storeId?: string
   apiKeys: GatewayApiKey[]
   modelEnabled?: Record<string, boolean>
+  /** 规范模型 ID → 对外暴露的模型 ID（upstream 始终使用规范 ID）；清空后为 null。 */
+  modelAliases?: Record<string, string> | null
 }
 
 export interface SciXModelItem {

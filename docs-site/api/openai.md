@@ -22,6 +22,18 @@
 - **SciMaster 系统提示词开关（默认开启）**：默认对主模型自动前置 Bohrium 桌面客户端原生 `SciMaster` 系统提示词（`title`/`summary`/`vision` 辅助模型与调用方已自带 `You are SciMaster` 前缀的请求不重复注入；`vision` 在桌面客户端中以 `purpose: "read_image"` 运行并使用独立短提示词），可在 Web 控制台「03 OpenAI 网关」或通过 `BOHRIUM_GATEWAY_SCIMASTER_PROMPT=false` 一键关闭以纯透传原始 Prompt。
 - **原生兼容性规范化**：遵循客户端 `chat_completions` / `responses` 兼容规则（Chat 模式将 `developer` 规范化为 `system`、合并 `max_completion_tokens` 到 `max_tokens`、剥离 `store`；Responses 模式将系统提示词放进 `input[0]` 并附带 `prompt_cache_key` 与 `store: false`；函数工具默认补齐 `strict: false`；自动将推理强度 `reasoning_effort` 映射至目标模型支持的档位并过滤上游 `: heartbeat` 心跳注释）。
 
+## 模型 ID 映射（对外重命名）
+
+模型目录中的每个模型都可以配置一个**对外模型 ID**，用于把上游的短 ID 换成可读名称，例如把 `dsflash-high` 对外发布为 `DeepSeek-V4.1-Flash`：
+
+- 在 Web 控制台「Bohrium SciX 模型目录」中，点击模型 ID 右侧的铅笔图标填写映射；映射生效后该 ID 以高亮色显示，并出现信息图标，悬浮可查看原模型 ID。默认不启用。
+- 映射只发生在网关边缘：`GET /v1/models` 与 `GET /v1/models/{id}` 以映射名作为 `model.id` 返回，`/v1/chat/completions`、`/v1/responses` 也可直接用映射名调用；但发往 Bohrium 上游的 `model` 字段始终是原模型 ID，扣费、模型目录缓存与结算归属不受影响。
+- 调用方在响应中读到的 `model` 与它在请求里用的身份一致：以映射名调用时，Chat Completions 与 Responses 的流式帧、非流式响应体、`GET /v1/responses/{id}` 均回传映射名；以原模型 ID 调用时回传原 ID。网关对上游仍只发原 ID，客户端因此不会看到未在 `/v1/models` 中列出的模型 ID。
+- 原模型 ID 保持可用，便于未迁移的客户端继续工作；`gateway.defaultModel` 与 Key 级默认模型既可填原 ID 也可填映射名。映射名不得与原 ID、其它模型 ID、任一模型的名称（`name` / `presentation.name`）或已有映射名重复，也不能包含空白字符与 `/ \ ? # %`，违者返回 `400`；同一映射名被并发写入时后到者返回 `409`。
+- 模型 ID 与映射名冲突时的解析顺序固定为：原模型 ID > 映射名 > 模型名称回退，因此映射名永远不会被另一个模型的名称抢走；若上游后续新增了与现存映射名同名的模型，该 ID 归真实模型所有，建议在模型目录更新后复查映射。
+- API Key 的模型白名单同时匹配原 ID 与映射名，因此按原 ID 配置的白名单不会因为客户端改用映射名而失效；映射名只有在不与其他模型 ID 重名时才扩展白名单，避免越权访问别的模型。用量日志的「模型 / 推理强度」列仍记录原 ID，客户端实际发送的映射名以「别名」标签显示。
+- 配置持久化在 `data/config.json` 的 `gateway.modelAliases`（`{"<原模型 ID>": "<对外模型 ID>"}`），也可直接编辑；手工编辑时若出现同一映射名被多个模型占用，网关按键名排序保留确定的一条并丢弃其余条目（API 写入则返回 `409`），因此控制台写入与直接改文件的结果始终可预测。`/v1/images/generations` 与 `/v1/search` 使用固定服务模型，不参与该映射。
+
 ## 双向跨协议桥接
 
 Bohrium 上游对不同模型限定了原生端点：

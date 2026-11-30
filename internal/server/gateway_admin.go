@@ -3,14 +3,42 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"bohrium-club-auto/internal/bohrium"
 	"bohrium-club-auto/internal/config"
 	"bohrium-club-auto/internal/prompts"
 )
+
+const maxModelAliasLength = 64
+
+// validateModelAlias rejects aliases that cannot round-trip through URLs, headers, or
+// JSON keys, so a saved mapping always stays addressable on /v1/models/{id}.
+func validateModelAlias(alias string) error {
+	if alias == "" {
+		return fmt.Errorf("映射名不能为空")
+	}
+	if utf8.RuneCountInString(alias) > maxModelAliasLength {
+		return fmt.Errorf("映射名不能超过 %d 个字符", maxModelAliasLength)
+	}
+	if strings.ContainsAny(alias, " \t\r\n/\\?#%") {
+		return fmt.Errorf("映射名不能包含空白字符或 / \\ ? # %% 等字符")
+	}
+	if config.NormalizeModelID(alias) == "" {
+		return fmt.Errorf("映射名不能是 scix/ 前缀等无法识别的名称")
+	}
+	for _, r := range alias {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("映射名不能包含控制字符")
+		}
+	}
+	return nil
+}
 
 func (s *Server) handleGatewayStatus(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -46,6 +74,10 @@ func (s *Server) handleGatewayStatus(w http.ResponseWriter, r *http.Request) {
 	if modelEnabled == nil {
 		modelEnabled = map[string]bool{}
 	}
+	modelAliases := gwCfg.ModelAliases
+	if modelAliases == nil {
+		modelAliases = map[string]string{}
+	}
 
 	pgPrompts, _ := prompts.PlaygroundPrompts()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -62,6 +94,7 @@ func (s *Server) handleGatewayStatus(w http.ResponseWriter, r *http.Request) {
 			"storeId":                gwCfg.StoreID,
 			"apiKeys":                s.gatewayAPIKeyViews(gwCfg.APIKeys),
 			"modelEnabled":           modelEnabled,
+			"modelAliases":           modelAliases,
 		},
 		"pool": map[string]any{
 			"pooled":                poolViews,
@@ -171,36 +204,123 @@ func (s *Server) handleGatewayRefreshModels(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleGatewayUpdateModel(w http.ResponseWriter, r *http.Request) {
 	rawID := wildcardParam(r, "id")
-	rawID = strings.TrimPrefix(rawID, "scix/")
-	key := strings.ToLower(strings.TrimSpace(rawID))
+	// Accept every identity a client may use for this model: the published alias, a
+	// `scix/` prefix in any casing, or the canonical ID. All of them resolve to the same
+	// canonical settings key so toggles and mappings never fork.
+	key := s.gateway.CanonicalModelID(rawID)
+	if key == "" {
+		key = config.NormalizeModelID(rawID)
+	}
 	if key == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "模型 ID 不能为空"})
 		return
 	}
 	var body struct {
-		Enabled *bool `json:"enabled"`
+		Enabled *bool   `json:"enabled"`
+		Alias   *string `json:"alias"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Enabled == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请提供有效的 enabled 布尔值"})
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || (body.Enabled == nil && body.Alias == nil) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请提供有效的 enabled 布尔值或 alias 字符串"})
 		return
 	}
-	updated, err := s.cfg.Update(func(c *config.Config) error {
-		if c.Gateway.ModelEnabled == nil {
-			c.Gateway.ModelEnabled = make(map[string]bool)
+
+	aliasRequested := ""
+	aliasVerified := false
+	if body.Alias != nil {
+		aliasRequested = strings.TrimSpace(*body.Alias)
+		if aliasRequested != "" {
+			if err := validateModelAlias(aliasRequested); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			if config.NormalizeModelID(aliasRequested) == config.NormalizeModelID(key) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "映射名不能与原模型 ID 相同"})
+				return
+			}
+			// A published alias must never name another real model (by ID or by display
+			// name), otherwise /v1/models advertises an ID that resolves elsewhere.
+			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			cat, catErr := s.gateway.ListCatalog(ctx, false)
+			cancel()
+			if catErr == nil && cat != nil {
+				aliasVerified = true
+				if m, ok := cat.FindModel(key); !ok || config.NormalizeModelID(m.ID) != config.NormalizeModelID(key) {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "模型 " + key + " 不在当前模型目录中"})
+					return
+				}
+				if other, ok := cat.FindModel(aliasRequested); ok && config.NormalizeModelID(other.ID) != config.NormalizeModelID(key) {
+					writeJSON(w, http.StatusBadRequest, map[string]any{
+						"ok":    false,
+						"error": "映射名 " + aliasRequested + " 与已有模型 " + other.ID + " 的名称或 ID 冲突",
+					})
+					return
+				}
+			}
 		}
-		c.Gateway.ModelEnabled[key] = *body.Enabled
+	}
+
+	var conflictErr error
+	updated, err := s.cfg.Update(func(c *config.Config) error {
+		if body.Enabled != nil {
+			if c.Gateway.ModelEnabled == nil {
+				c.Gateway.ModelEnabled = make(map[string]bool)
+			}
+			c.Gateway.ModelEnabled[key] = *body.Enabled
+		}
+		if body.Alias != nil {
+			if aliasRequested == "" {
+				delete(c.Gateway.ModelAliases, key)
+			} else {
+				// Re-check ownership against the live config: another admin may have claimed
+				// this alias while the catalog request above was in flight.
+				for owner, existing := range c.Gateway.ModelAliases {
+					if config.NormalizeModelID(owner) == key {
+						continue
+					}
+					if config.NormalizeModelID(existing) == config.NormalizeModelID(aliasRequested) {
+						conflictErr = fmt.Errorf("映射名 %s 已被模型 %s 使用", aliasRequested, owner)
+						return conflictErr
+					}
+				}
+				if c.Gateway.ModelAliases == nil {
+					c.Gateway.ModelAliases = make(map[string]string)
+				}
+				c.Gateway.ModelAliases[key] = aliasRequested
+			}
+			c.Gateway.ModelAliases = config.NormalizeModelAliases(c.Gateway.ModelAliases)
+		}
 		return nil
 	})
 	if err != nil {
+		if conflictErr != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": conflictErr.Error()})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":           true,
-		"modelId":      rawID,
-		"enabled":      *body.Enabled,
+		"modelId":      key,
+		"alias":        updated.Gateway.ModelAlias(key),
 		"modelEnabled": updated.Gateway.ModelEnabled,
-	})
+		"modelAliases": updated.Gateway.ModelAliases,
+	}
+	if body.Alias != nil {
+		if aliasRequested != "" {
+			// aliasVerified=false tells a scripted caller that no catalog was reachable, so
+			// the collision check above could not run.
+			resp["aliasVerified"] = aliasVerified
+			if updated.Gateway.ModelAlias(key) == "" {
+				writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "映射名未能保存，请刷新后重试"})
+				return
+			}
+		}
+	}
+	if body.Enabled != nil {
+		resp["enabled"] = *body.Enabled
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleGatewayUpdateSettings(w http.ResponseWriter, r *http.Request) {

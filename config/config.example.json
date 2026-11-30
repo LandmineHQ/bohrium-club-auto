@@ -41,6 +41,7 @@
       "web-search": true,
       "paper-search": true
     },
+    "modelAliases": {},
     "allowNoAuth": false,
     "corsOrigins": "*",
     "preflightMode": true,

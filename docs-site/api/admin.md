@@ -58,6 +58,7 @@
 | <span class="api-method post">POST</span> | `/api/gateway/keys/{id}/regenerate` | 管理员 | 轮换密钥并保留 Key ID、策略和历史用量，旧密钥立即失效 |
 | <span class="api-method delete">DELETE</span> | `/api/gateway/keys/{id}` | 管理员 | 吊销并删除指定 API Key，保留历史用量供审计 |
 | <span class="api-method post">POST</span> | `/api/gateway/preflight` | 管理员 | 测试 `/billing/preflight`（支持指定 `accountId` 或使用路由池） |
+| <span class="api-method patch">PATCH</span> | `/api/gateway/models/{id}` | 管理员 | 更新单个模型的网关设置：Body 为 `{"enabled": true|false}` 和/或 `{"alias": "<对外模型 ID>"}`（`alias` 传空串即清除映射）。路径既接受原模型 ID（可带 `scix/` 前缀），也接受该模型当前对外暴露的映射名。映射名会成为 `/v1/models` 暴露的 model id，响应体中也会回传，但向 upstream 始终请求原模型 ID；映射名不得与原模型 ID、其它模型 ID、任一模型名称或已有映射名重复（`400`），并发抢占同一映射名返回 `409`，模型目录不可用时响应携带 `aliasVerified: false` 表示未做目录级冲突校验 |
 | <span class="api-method post">POST</span> | `/api/gateway/playground` | 管理员 | 控制台在线测试 `/v1/chat/completions` 与 `/v1/responses`（支持自动加权路由或指定 `accountId`） |
 
 ## 每日任务与积分容量
