@@ -16,6 +16,12 @@ import {
 } from "@/components/ui/table"
 import type { SciXModelItem } from "@/types/console"
 
+/** Token budgets keep exact values below 1000 so small auxiliary models stay readable. */
+function formatTokenBudget(v?: number): string {
+  if (!v) return "--"
+  return v >= 1000 ? `${Math.round(v / 1000)}K` : String(v)
+}
+
 interface ModelsCatalogTableProps {
   models: SciXModelItem[]
   catalogError?: string
@@ -155,8 +161,8 @@ export function ModelsCatalogTable({
               const nativeApi = m.api === "chat_completions" ? "chat_completions" : "responses"
               const displayName = m.presentation?.name || m.name || m.id
               const desc = m.presentation?.description || ""
-              const ctxK = m.context_window ? `${Math.round(m.context_window / 1000)}K` : "--"
-              const outK = m.max_output_tokens ? `${Math.round(m.max_output_tokens / 1000)}K` : "--"
+              const ctxK = formatTokenBudget(m.context_window)
+              const outK = formatTokenBudget(m.max_output_tokens)
               const mods = (m.input || ["text"]).join(", ")
               const effs = (m.reasoning_efforts || []).join("/")
               const defEff = m.reasoning_effort || ""
