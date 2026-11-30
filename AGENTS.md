@@ -25,9 +25,9 @@ Follow these rules strictly on every change:
    - **Task 3 (`bohrium_literature_reading`)**: Pick a random PDF from `internal/prompts/data/papers_catalog.json` (100 curated arXiv papers, cached in `data/pdfs/`, or user PDFs in `data/custom_pdfs/`), upload through `literature-sage` (`folder/create` → `file/multipart` → `/api/upload/binary` with `X-Storage-Param` → `file/submit`), register at `scix/reader/entries`, submit a random question from `literature_reading_prompts.json` with `readerEntryId`, report `query-events`, and immediately cancel the workflow.
    - **Task 4 (`bohrium_academic_writing`)**: Pick a random prompt from `academic_writing_prompts.json`, submit chat with `Referer: https://www.bohrium.com/academic-writing`, report `query-events`, and immediately cancel the workflow.
 5. **No CAPTCHA Bypass**: Password login (`platform.bohrium.com/api/account/v3/login`) is only attempted when `/api/captcha/check_user` explicitly returns `skip: true`. Never implement CAPTCHA solving or bypass logic; guide users to WeChat QR login or `brmToken` import.
-6. **Admin Authentication Gate**: Keep all operational `/api/*` endpoints behind `requireAdmin` in `internal/server/server.go`. Only `/healthz`, static SPA assets, and `/api/auth/{status,login,logout}` are publicly reachable.
+6. **Admin Authentication Gate**: Keep all operational `/api/*` endpoints inside the `requireAdminMiddleware` chi route group in `internal/server/server.go`. Only `/healthz`, static SPA assets, and `/api/auth/{status,login,logout}` are publicly reachable.
 7. **No Vendored Upstream Recon or Runtime Secrets**: Never commit `/recon/`, `/bohrium/`, `/data/`, tokens, passwords, or downloaded upstream bundles to Git.
-8. **Pure-Go Static Builds (`CGO_ENABLED=0`)**: Only pure-Go dependencies (specifically `modernc.org/sqlite` pinned for Go 1.24 compatibility) are permitted so `CGO_ENABLED=0` static cross-compilation across all 5 OS/arch targets and minimal Alpine Docker builds remain fast, reproducible, and self-contained.
+8. **Pure-Go Static Builds (`CGO_ENABLED=0`)**: Only pure-Go dependencies (`modernc.org/sqlite`, `github.com/go-chi/chi/v5`, `github.com/google/uuid`) are permitted so `CGO_ENABLED=0` static cross-compilation across all 5 OS/arch targets and minimal Alpine Docker builds remain fast, reproducible, and self-contained.
 9. **Explicit OpenAI Pool Opt-In & 7-Day Binding Cap**: Newly authenticated or migrated accounts MUST default to `poolEnabled = false`. SQLite `session_bindings` MUST strictly enforce a 7-day hard TTL (`created_at + 7d`, physically purged on expiry) and per-account isolated `storeId`.
 10. **Run-Level Photon Accounting**: A round that issued tool calls keeps the session's single open-round marker (run, call, tool-call IDs, owner scope, start time) until a matching continuation completes and upstream accepts settlement; an unrelated request in the same session must neither clear that marker nor cancel that round. A later tool-producing round that cannot claim the occupied slot settles itself on completion. A continuation whose round is missing, whose tool-call ID does not match, or whose marker is older than 2 hours starts a new run and MUST still be forwarded instead of being rejected. Call `rounds/finish` only when the turn completes, fails, or is cancelled, and let the background sweep settle a tool batch that stayed unanswered for more than 2 hours so an abandoned round cannot remain unsettled; clear the marker only after upstream accepts the finish. The optional first-session title call MUST complete before settlement. Count each `(api_key_id, run_id)` once, preserve settled amounts against stale pricing, distinguish unknown costs from known zero, and retain key totals when analytics logs are cleared. Scope local session and tool state by API key and account without changing upstream session IDs.
 
@@ -49,22 +49,22 @@ internal/prompts/                 go:embed loader for prompt corpora & 100-paper
 internal/bohrium/                 Upstream Bohrium API client & multi-account Manager
   endpoints.go                        Host URLs, constants, header builders, JWT parser, AccountStore interface
   manager.go                          Multi-account Client pool manager (per-account isolation, login scopes, balance sync)
-  auth.go                             WeChat QR login, AES-128-CBC password helper, token refresh, club session/enroll
+  auth_login.go / auth_session.go / auth_helpers.go  WeChat QR/OAuth/code/password/token login, token refresh, club session/enroll, AES & CAPTCHA helpers
   wechat_binding.go                   WeChat QR phone binding SMS sender & regist_and_bind client
   tasks.go                            Plaza daily task listing, claim-all/claim-one, 4-task classification
   assets.go                           Photons, wallet, expiring lots, ledger, quotas, storage capacity
   papers.go                           PDF selection, cache, arXiv download + mirror fallback, offline fallback
   desktop_task.go                     Task #2 Bohrium desktop client executor (full 16 tools + SciMaster + immediate stream cancel + query-events)
-  executor.go                         4-task execution orchestration, query-events telemetry (3-attempt retry), immediate cancel
-  scix_llm.go                         Bohrium desktop SciX Sigma LLM client (/models, /billing/preflight, /chat/completions, /responses, /images/generations, per-account storeId)
-  scix_search.go                      Bohrium desktop SciX search client (/scix/search/{service}{path} with fixed provider fallback)
-  scix_billing.go                     Run settlement (rounds/finish), billing session polling, and first-turn session title generation
+  executor.go / executor_tasks.go / executor_reader.go  4-task orchestration, PDF upload/reader polling, query-events telemetry, immediate cancel
+  scix_llm.go / scix_catalog.go       Bohrium desktop SciX Sigma LLM transport, execution headers, preflight & shared model catalog cache
+  scix_search.go / scix_search_parse.go  Bohrium desktop SciX search client & source parser (/scix/search/{service}{path})
+  scix_billing.go / scix_title.go     Run settlement (rounds/finish), billing session polling, and first-turn session title generation
   scix_mirror.go                      Optional read-only local session/event mirror client (gateway.sessionMirror)
   scix_traces.go                      Optional OTLP span trace reporter (gateway.otlpTraces)
-internal/openai/                  OpenAI-compatible /v1/* gateway (weighted-balance PoolRouter, SQLite 7d bindings, failover, per-key token/photon quotas, run-level billing/mirror/traces, bidirectional bridge, /v1/images/generations, /v1/search, SSE stream + tests)
-internal/scheduler/               Multi-account randomized daily scheduler (Asia/Shanghai, per-account jitter + anti-burst gap) + token refresh + balance sync + binding TTL purge
-internal/recon/                   Frontend snapshot/diff engine + contract marker scanner + tests
-internal/server/                  Admin cookie/header auth, rate limiter, REST API, WeChat phone binding session store, embedded SPA router + tests
+internal/openai/                  OpenAI-compatible /v1/* chi gateway (modular handlers for models/chat/responses/images/search/balance, protocol converters, SSE stream bridges, telemetry/TTFT, photon accounting/mirroring, OTLP traces, weighted-balance PoolRouter + tests)
+internal/scheduler/               Multi-account randomized daily scheduler (scheduler.go, manual.go, jobs.go) + token refresh + balance sync + binding TTL purge
+internal/recon/                   Frontend snapshot/diff engine (snapshot.go, diff.go) + contract marker scanner + tests
+internal/server/                  chi-based HTTP server with grouped requireAdminMiddleware routes (server.go, spa.go, auth.go, auth_handlers.go, system_handlers.go, accounts_admin.go, gateway_admin.go, gateway_analytics.go, gateway_keys.go, wechat_binding.go + tests)
 web/                              React + Vite + TypeScript + Tailwind CSS + shadcn/ui frontend (compiled into gitignored web/dist, embedded via web/embed.go)
 docs/BINARY-BUILDS.md             Multi-platform static binary & Docker build/release guide
 docs/RECON-SNAPSHOT.md            Recon snapshot & drift check guide

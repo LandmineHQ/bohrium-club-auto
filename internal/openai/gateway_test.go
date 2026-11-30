@@ -718,8 +718,8 @@ func TestUserBalanceUsesAuthenticatedKeyQuota(t *testing.T) {
 		t.Fatalf("GET removed legacy balance alias: %v", err)
 	}
 	legacyResp.Body.Close()
-	if legacyResp.StatusCode != http.StatusMethodNotAllowed {
-		t.Fatalf("expected removed legacy balance alias to return 405, got %d", legacyResp.StatusCode)
+	if legacyResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected removed legacy balance alias to return 404, got %d", legacyResp.StatusCode)
 	}
 }
 

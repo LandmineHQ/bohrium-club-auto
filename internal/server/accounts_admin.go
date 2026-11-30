@@ -37,14 +37,14 @@ func (s *Server) buildAccountViews() ([]AccountSummaryView, map[string]any) {
 	}
 
 	var (
-		totalPhotons    float64
-		totalOrg        float64
-		onlineCount     int
-		poolCount       int
-		healthyPoolCnt  int
-		checkinDoneCnt  int
-		checkinEnabled  int
-		totalBindings   int
+		totalPhotons   float64
+		totalOrg       float64
+		onlineCount    int
+		poolCount      int
+		healthyPoolCnt int
+		checkinDoneCnt int
+		checkinEnabled int
+		totalBindings  int
 	)
 
 	views := make([]AccountSummaryView, 0, len(accounts))
@@ -110,7 +110,7 @@ func (s *Server) buildAccountViews() ([]AccountSummaryView, map[string]any) {
 }
 
 func (s *Server) resolveTargetAccountID(r *http.Request, bodyAccountID string) string {
-	if id := strings.TrimSpace(r.PathValue("id")); id != "" {
+	if id := pathParam(r, "id"); id != "" {
 		return id
 	}
 	if id := strings.TrimSpace(bodyAccountID); id != "" {
@@ -137,7 +137,7 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAccountDetail(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
+	id := pathParam(r, "id")
 	acc, ok, err := s.store.GetAccount(id)
 	if err != nil || !ok {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "账号不存在"})
@@ -192,7 +192,7 @@ func (s *Server) handleAccountDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
+	id := pathParam(r, "id")
 	var body struct {
 		Label          *string `json:"label"`
 		PoolEnabled    *bool   `json:"poolEnabled"`
@@ -226,7 +226,7 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
+	id := pathParam(r, "id")
 	acc, _, _ := s.store.GetAccount(id)
 	if err := s.mgr.DeleteAccount(id); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
@@ -271,7 +271,7 @@ func (s *Server) handleAccountRefreshToken(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleAccountRefreshBalance(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
+	id := pathParam(r, "id")
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	assets, err := s.mgr.RefreshAccountBalance(ctx, id)
@@ -423,7 +423,7 @@ func (s *Server) handleListTaskJobs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetTaskJob(w http.ResponseWriter, r *http.Request) {
-	jobID := strings.TrimSpace(r.PathValue("id"))
+	jobID := pathParam(r, "id")
 	job, ok := s.scheduler.GetTaskJob(jobID)
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "任务执行记录不存在"})

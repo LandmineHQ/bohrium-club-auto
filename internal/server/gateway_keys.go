@@ -275,7 +275,7 @@ func (s *Server) handleGatewayCreateKey(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleGatewayUpdateKey(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
+	id := pathParam(r, "id")
 	body, err := decodeGatewayAPIKeyRequest(r)
 	if err != nil {
 		writeGatewayKeyMutationError(w, err)
@@ -305,7 +305,7 @@ func (s *Server) handleGatewayUpdateKey(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleGatewayRegenerateKey(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
+	id := pathParam(r, "id")
 	updated, err := s.cfg.Update(func(c *config.Config) error {
 		for i := range c.Gateway.APIKeys {
 			if c.Gateway.APIKeys[i].ID == id {
@@ -332,7 +332,7 @@ func (s *Server) handleGatewayRegenerateKey(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleGatewayDeleteKey(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
+	id := pathParam(r, "id")
 	updated, err := s.cfg.Update(func(c *config.Config) error {
 		next := make([]config.APIKey, 0, len(c.Gateway.APIKeys))
 		removed := false

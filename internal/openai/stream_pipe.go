@@ -1,0 +1,167 @@
+package openai
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+func newSSEScanner(r io.Reader) *bufio.Scanner {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), maxSSELineBytes)
+	return sc
+}
+
+// PipeChatSSE streams Bohrium's native /chat/completions SSE directly to an OpenAI client,
+// filtering `: heartbeat` keepalive comments, guaranteeing a trailing `data: [DONE]`, and capturing usage.
+func PipeChatSSE(w http.ResponseWriter, body io.Reader) (UsageMetrics, error) {
+	return pipeChatSSE(context.Background(), w, body, defaultKeepaliveInterval, false, true)
+}
+
+func pipeChatSSE(ctx context.Context, w http.ResponseWriter, body io.Reader, keepaliveInterval time.Duration, headersCommitted bool, emitUsage bool) (UsageMetrics, error) {
+	if !headersCommitted {
+		setSSEHeaders(w)
+		flushWriter(w)
+	}
+	sw := newSyncKeepaliveWriter(w)
+	stopKA := startKeepalive(ctx, sw, keepaliveInterval, ": keepalive\n\n")
+	defer stopKA()
+
+	var usage UsageMetrics
+	sawDone := false
+	sc := newSSEScanner(body)
+	for sc.Scan() {
+		line := sc.Text()
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, ":") {
+			// Skip Bohrium `: heartbeat` comments and blank separators between comments.
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+		if data == "[DONE]" {
+			sawDone = true
+			_ = sw.writeString("data: [DONE]\n\n")
+			break
+		}
+		if c, isErr := parseInlineChatError(data); isErr {
+			_ = sw.writeString("data: " + string(marshalErrorEnvelopeBytes(c.Type, c.Code, c.PublicMessage)) + "\n\ndata: [DONE]\n\n")
+			return usage, fmt.Errorf("upstream stream error: %s", c.RawDetail)
+		}
+		// Extract token usage if present on chunk
+		var chunk ChatCompletionChunk
+		if json.Unmarshal([]byte(data), &chunk) == nil && chunk.Usage != nil {
+			usage = usageFromChat(chunk.Usage)
+			if !emitUsage && len(chunk.Choices) == 0 {
+				// Caller opted out of usage chunks; the gateway still meters tokens from upstream.
+				continue
+			}
+		}
+		_ = sw.writeString("data: " + data + "\n\n")
+	}
+	if err := sc.Err(); err != nil {
+		return usage, err
+	}
+	if !sawDone {
+		_ = sw.writeString("data: [DONE]\n\n")
+	}
+	return usage, nil
+}
+
+// PipeResponsesSSE streams Bohrium's native /responses SSE directly to an OpenAI client,
+// filtering `: heartbeat` comments and capturing the completed response object for storage & usage.
+func PipeResponsesSSE(w http.ResponseWriter, body io.Reader, req *ResponsesRequest) (map[string]any, UsageMetrics, error) {
+	return pipeResponsesSSE(context.Background(), w, body, req, defaultKeepaliveInterval, false)
+}
+
+func pipeResponsesSSE(ctx context.Context, w http.ResponseWriter, body io.Reader, req *ResponsesRequest, keepaliveInterval time.Duration, headersCommitted bool) (map[string]any, UsageMetrics, error) {
+	if !headersCommitted {
+		setSSEHeaders(w)
+		flushWriter(w)
+	}
+	sw := newSyncKeepaliveWriter(w)
+	stopKA := startKeepalive(ctx, sw, keepaliveInterval, ": keepalive\n\n")
+	defer stopKA()
+
+	var terminalResp map[string]any
+	var usage UsageMetrics
+
+	var curEvent string
+	var dataLines []string
+
+	emitFrame := func() {
+		if len(dataLines) == 0 {
+			curEvent = ""
+			return
+		}
+		payload := strings.Join(dataLines, "\n")
+		var ev map[string]any
+		if json.Unmarshal([]byte(payload), &ev) == nil {
+			typ, _ := ev["type"].(string)
+			if curEvent == "" {
+				curEvent = typ
+			}
+			if curEvent == "error" || typ == "error" {
+				c := classifyUpstreamError(http.StatusBadGateway, []byte(payload))
+				if patched, err := json.Marshal(map[string]any{
+					"type": "error",
+					"error": map[string]any{
+						"type":    c.Type,
+						"code":    c.Code,
+						"message": c.PublicMessage,
+						"param":   nil,
+					},
+				}); err == nil {
+					payload = string(patched)
+				}
+			} else if respObj, ok := ev["response"].(map[string]any); ok {
+				// Patch client-facing previous_response_id & store flags onto response snapshots if present
+				patchClientResponseMeta(respObj, req)
+				if typ == "response.failed" && respObj["error"] != nil {
+					sanitizedErr, _ := sanitizeStreamErrorDetailMap(respObj["error"])
+					respObj["error"] = sanitizedErr
+				}
+				if typ == "response.completed" || typ == "response.incomplete" {
+					terminalResp = respObj
+					usage = usageFromResponseMap(respObj)
+				}
+				if patched, err := json.Marshal(ev); err == nil {
+					payload = string(patched)
+				}
+			}
+		}
+		_ = sw.writeString(formatSSEEvent(curEvent, []byte(payload)))
+		curEvent = ""
+		dataLines = dataLines[:0]
+	}
+
+	sc := newSSEScanner(body)
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" {
+			emitFrame()
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			// Skip `: heartbeat`
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		} else if strings.HasPrefix(line, "data:") {
+			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		}
+	}
+	emitFrame()
+	if err := sc.Err(); err != nil {
+		return terminalResp, usage, err
+	}
+	return terminalResp, usage, nil
+}
