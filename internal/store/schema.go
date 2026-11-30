@@ -132,12 +132,35 @@ CREATE TABLE IF NOT EXISTS gateway_usage_logs (
     reasoning_tokens  INTEGER NOT NULL DEFAULT 0,
     cached_tokens     INTEGER NOT NULL DEFAULT 0,
     total_tokens      INTEGER NOT NULL DEFAULT 0,
-    error             TEXT NOT NULL DEFAULT ''
+    error             TEXT NOT NULL DEFAULT '',
+    error_origin      TEXT NOT NULL DEFAULT '',
+    error_stage       TEXT NOT NULL DEFAULT '',
+    error_code        TEXT NOT NULL DEFAULT '',
+    upstream_status   INTEGER NOT NULL DEFAULT 0,
+    upstream_code     TEXT NOT NULL DEFAULT '',
+    request_group     TEXT NOT NULL DEFAULT '',
+    attempt_index     INTEGER NOT NULL DEFAULT 0,
+    counted           INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_usage_created ON gateway_usage_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_key_created ON gateway_usage_logs(api_key_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_model_created ON gateway_usage_logs(model, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_account_created ON gateway_usage_logs(account_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_origin_created ON gateway_usage_logs(error_origin, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_code_created ON gateway_usage_logs(error_code, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS gateway_error_events (
+    request_id             TEXT PRIMARY KEY,
+    created_at             INTEGER NOT NULL,
+    origin                 TEXT NOT NULL DEFAULT '',
+    stage                  TEXT NOT NULL DEFAULT '',
+    code                   TEXT NOT NULL DEFAULT '',
+    request_json           TEXT NOT NULL DEFAULT '',
+    upstream_request_json  TEXT NOT NULL DEFAULT '',
+    upstream_response_text TEXT NOT NULL DEFAULT '',
+    attempt_chain_json     TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_error_events_created ON gateway_error_events(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS gateway_key_usage_totals (
     api_key_id    TEXT PRIMARY KEY,

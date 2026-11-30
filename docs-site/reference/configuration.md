@@ -28,6 +28,19 @@
 | `BOHRIUM_GATEWAY_SESSION_TITLE` | `true` | 是否在会话首轮自动生成标题（计入同轮光子） |
 | `BOHRIUM_GATEWAY_OTLP_TRACES` | `true` | 是否开启 OTLP 请求与工具轨迹上报 |
 | `BOHRIUM_GATEWAY_RETENTION_DAYS` | `180` | OpenAI 用量看板 SQLite 记录保留天数（范围 1–3650，超过自动清理） |
+| `BOHRIUM_LOG_LEVEL` | `info` | 进程日志级别（`debug`/`info`/`warn`/`error`）；输出为 JSON 结构化日志，网关失败单行可检索 |
+
+## 网关错误取证（`gateway` 配置项）
+
+`/v1/*` 的失败请求会保留足以定位环节的证据，相关配置位于 `data/config.json` 的 `gateway` 节点，可通过 `GET /api/gateway/status` 查看、`PUT /api/gateway/settings` 修改（或直接编辑文件后重启）：
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `errorCapture` | `full` | 证据保留档位：`full` 保存脱敏后的入站请求体与上游载荷；`summary` 仅保存结构摘要；`off` 关闭并存空行 |
+| `errorCaptureMaxBytes` | `262144` | **单次失败请求**的证据总预算（4 KiB ~ 4 MiB）；超出时先丢弃请求体/载荷摘录，仍超出则按比例截断 |
+| `errorCaptureRetentionDays` | `14` | 证据保留天数（1 ~ 365），独立于用量记录保留期；清空用量历史时一并删除；表内最多保留 20000 行 |
+
+证据保存在 SQLite `gateway_error_events` 表，与 `gateway_usage_logs` 的 `request_id` 一一对应；`Authorization`、图片像素与 base64 载荷（含 `b64_json`、`file_data`、`source.data` 等形态）永不落库，查询串中的凭据类参数同样会被替换。
 
 ### 仅 `data/config.json` 的网关配置项
 

@@ -196,6 +196,30 @@ func TestBillingToolLoopAcrossProtocols(t *testing.T) {
 	}
 }
 
+// recordSyntheticFailure mirrors a background review settling a request that has
+// no live scope, exercising the same funnel production failures use.
+func recordSyntheticFailure(gw *Gateway, ctx context.Context, endpoint, upstreamAPI, model, accID, accLabel, routeMode string, stream bool, status int, start time.Time, errMsg string, tel reqTelemetry) {
+	keyID, keyName := apiKeyIdentityFromCtx(ctx)
+	sc := &requestScope{
+		gw: gw, id: RandomID("req_"), endpoint: endpoint, start: start,
+		stream: stream, model: model, upstreamAPI: upstreamAPI,
+		accountID: accID, accountLbl: accLabel, routingMode: routeMode,
+		keyID: keyID, keyName: keyName, tel: tel, counted: true,
+	}
+	var e *GatewayError
+	switch {
+	case status == statusClientClosedRequest:
+		e = newGatewayError("client_disconnected").WithDetail(errMsg)
+	case status >= 500:
+		e = newGatewayError("upstream_error").WithDetail(errMsg)
+	default:
+		e = newGatewayError("upstream_error").WithStatus(status).WithDetail(errMsg)
+	}
+	detail := e.publicDetail()
+	detail.RequestID = sc.id
+	gw.recordFailureScope(ctx, sc, e, detail)
+}
+
 func TestGatewayFailureRetainsSettlementContext(t *testing.T) {
 	for _, status := range []int{statusClientClosedRequest, http.StatusBadGateway} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
@@ -205,7 +229,7 @@ func TestGatewayFailureRetainsSettlementContext(t *testing.T) {
 			tel := reqTelemetry{RunID: bohrium.NewCanonicalUUID(), SessionID: bohrium.NewCanonicalUUID(), CallID: bohrium.NewCanonicalUUID()}
 			ctx := WithCallerKeyIdentity(context.Background(), "review-key", "Review")
 			start := time.Now().Add(-time.Second)
-			gw.recordFailure(ctx, "/v1/chat/completions", "chat_completions", "chat-model", accountID, "Review", "direct", true, status, start, "interrupted", tel)
+			recordSyntheticFailure(gw, ctx, "/v1/chat/completions", "chat_completions", "chat-model", accountID, "Review", "direct", true, status, start, "interrupted", tel)
 			entry := nextReviewEntry(t, entries)
 			if entry.SessionID != tel.SessionID || entry.CallID != tel.CallID || entry.PhotonState != store.PhotonStatePending || !entry.CreatedAt.Equal(start) {
 				t.Fatalf("failure lost billing context: %+v", entry)

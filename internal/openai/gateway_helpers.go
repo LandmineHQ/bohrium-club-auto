@@ -2,9 +2,8 @@ package openai
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -13,24 +12,157 @@ import (
 	"bohrium-club-auto/internal/store"
 )
 
-func (g *Gateway) runPreflightIfEnabled(ctx context.Context, cli *bohrium.Client, modelID, traceparent string) (status int, errType, code, publicMsg, rawDetail string, ok bool) {
+// runPreflightIfEnabled performs the upstream billing admission check. A nil
+// return means the request may proceed; a non-nil error is classified with
+// origin "upstream" and stage "preflight".
+func (g *Gateway) runPreflightIfEnabled(ctx context.Context, cli *bohrium.Client, modelID, traceparent string) *GatewayError {
 	if g.cfg == nil || !g.cfg.Get().Gateway.PreflightMode {
-		return 0, "", "", "", "", true
+		return nil
 	}
 	allowed, reason, err := cli.SciXBillingPreflight(ctx, modelID, traceparent)
 	if err != nil {
 		if errors.Is(err, bohrium.ErrSciXUnauthorized) || isAuthErrorText(err.Error()) {
-			return http.StatusUnauthorized, "authentication_error", "account_expired", publicMsgAccountExpired, "Billing preflight unauthorized: " + err.Error(), false
+			return newGatewayError("account_expired").
+				WithDetail("billing preflight unauthorized: " + err.Error()).
+				WithUpstream(UpstreamFailure{Status: http.StatusUnauthorized, Detail: err.Error()})
 		}
-		return http.StatusBadGateway, "upstream_error", "billing_unavailable", publicMsgBillingUnavailable, "Billing admission unavailable: " + err.Error(), false
+		return newGatewayError("billing_unavailable").
+			WithDetail("billing admission unavailable: " + err.Error())
 	}
 	if !allowed {
 		if reason == "" {
 			reason = "[insufficient_balance] Insufficient balance"
 		}
-		return http.StatusPaymentRequired, "insufficient_quota", "insufficient_balance", publicMsgInsufficientBalance, reason, false
+		return newGatewayError("insufficient_balance").
+			WithDetail(reason).
+			WithUpstream(UpstreamFailure{Status: http.StatusPaymentRequired, Code: "insufficient_balance", Detail: reason})
 	}
-	return 0, "", "", "", "", true
+	return nil
+}
+
+// eAccountExpired promotes an upstream rejection to the account-expiry error
+// while keeping the upstream diagnostics attached.
+func eAccountExpired(up *GatewayError) *GatewayError {
+	e := newGatewayError("account_expired")
+	if up != nil {
+		e.Detail = up.DetailText()
+		if up.Upstream != nil {
+			copied := *up.Upstream
+			e.Upstream = &copied
+		}
+	}
+	return e
+}
+
+// eInsufficientBalance promotes an upstream rejection to a photon-quota error.
+func eInsufficientBalance(up *GatewayError) *GatewayError {
+	e := newGatewayError("insufficient_balance")
+	if up != nil {
+		e.Detail = up.DetailText()
+		if up.Upstream != nil {
+			copied := *up.Upstream
+			e.Upstream = &copied
+		} else {
+			e.Upstream = &UpstreamFailure{Status: http.StatusPaymentRequired}
+		}
+	}
+	return e
+}
+
+// committedFormat picks the writer shape after headers may already be sent.
+func committedFormat(committed, stream bool) failFormat {
+	if !committed {
+		return failJSON
+	}
+	if stream {
+		return failChatSSE
+	}
+	return failCommittedJSON
+}
+
+// committedOrFreshJSON picks the writer shape for buffered JSON bodies.
+func committedOrFreshJSON(committed bool) failFormat {
+	if committed {
+		return failCommittedJSON
+	}
+	return failJSON
+}
+
+// streamFailure classifies a mid-stream read/aggregation failure.
+func streamFailure(ctx context.Context, err error) *GatewayError {
+	if ctx != nil && ctx.Err() != nil {
+		return newGatewayError("client_disconnected").WithDetail(ctx.Err().Error())
+	}
+	var inband *inbandUpstreamError
+	if errors.As(err, &inband) {
+		return newGatewayError("upstream_error").WithDetail(inband.detail)
+	}
+	msg := "stream interrupted"
+	if err != nil {
+		msg = err.Error()
+	}
+	return newGatewayError("upstream_read_error").WithDetail(msg)
+}
+
+// responseFailure classifies a buffered-response failure. A caller that already
+// disconnected outranks the upstream symptom: recording it as 502 would blame
+// the model service for a client-side cancellation.
+func responseFailure(ctx context.Context, code string, err error) *GatewayError {
+	if ctx != nil && ctx.Err() != nil {
+		return newGatewayError("client_disconnected").WithDetail(ctx.Err().Error())
+	}
+	var inband *inbandUpstreamError
+	if errors.As(err, &inband) {
+		return newGatewayError("upstream_error").WithDetail(inband.detail)
+	}
+	e := newGatewayError(code)
+	if err != nil {
+		e.WithDetail(err.Error())
+	}
+	return e
+}
+
+// classifyTransportError distinguishes DNS, TLS, timeout, and generic
+// connection failures so the log names the actual fault.
+func classifyTransportError(err error) *GatewayError {
+	if err == nil {
+		return newGatewayError("upstream_transport_error")
+	}
+	var dnsErr *net.DNSError
+	switch {
+	case errors.As(err, &dnsErr):
+		return newGatewayError("upstream_dns_error").WithDetail(err.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		return newGatewayError("upstream_timeout").WithDetail(err.Error())
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "tls") || strings.Contains(lower, "certificate"):
+		return newGatewayError("upstream_tls_error").WithDetail(err.Error())
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "timed out"):
+		return newGatewayError("upstream_timeout").WithDetail(err.Error())
+	}
+	return newGatewayError("upstream_transport_error").WithDetail(err.Error())
+}
+
+// normalizeRequestError classifies a request-normalization failure: typed
+// validators keep their specific code, everything else is a translation fault.
+func normalizeRequestError(err error) *GatewayError {
+	if err == nil {
+		return newGatewayError("protocol_translation_failed")
+	}
+	var validation *requestValidationError
+	if errors.As(err, &validation) {
+		e := newGatewayError(validation.code)
+		e.WithDetail(validation.msg).WithParam(validation.param)
+		if validation.msg != "" {
+			e.WithMessage(validation.msg)
+		}
+		return e
+	}
+	// Unexpected translator faults keep the registry wording on the wire; the raw
+	// Go error stays in the internal detail field.
+	return newGatewayError("protocol_translation_failed").WithDetail(err.Error())
 }
 
 func (g *Gateway) markAccountInsufficient(accountID, reason string) {
@@ -47,21 +179,22 @@ func (g *Gateway) markAccountExpired(accountID, reason string) {
 	_ = g.mgr.Store().UpdateAccountHealth(accountID, "expired", reason, time.Time{})
 }
 
-func writePoolRouteError(w http.ResponseWriter, err error) int {
-	if errors.Is(err, ErrEmptyPool) {
-		WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "empty_pool", publicMsgEmptyPool)
-		return http.StatusServiceUnavailable
+// poolRouteError classifies a router admission failure. These are decisions of
+// the gateway itself, never of the caller or the upstream model service.
+func poolRouteError(err error) *GatewayError {
+	switch {
+	case errors.Is(err, ErrEmptyPool):
+		return newGatewayError("empty_pool")
+	case errors.Is(err, ErrNoHealthyPoolAccount):
+		return newGatewayError("no_healthy_pool_accounts")
+	case errors.Is(err, bohrium.ErrBohriumNotLoggedIn):
+		return newGatewayError("account_unavailable")
 	}
-	if errors.Is(err, ErrNoHealthyPoolAccount) {
-		WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "no_healthy_pool_accounts", publicMsgNoHealthyPool)
-		return http.StatusServiceUnavailable
+	e := newGatewayError("routing_error")
+	if err != nil {
+		e.WithDetail(err.Error())
 	}
-	if errors.Is(err, bohrium.ErrBohriumNotLoggedIn) {
-		WriteError(w, http.StatusServiceUnavailable, "authentication_error", "account_unavailable", publicMsgAccountUnavailable)
-		return http.StatusServiceUnavailable
-	}
-	WriteError(w, http.StatusBadGateway, "upstream_error", "routing_error", publicMsgRoutingError)
-	return http.StatusBadGateway
+	return e
 }
 
 func shouldFailoverUpstreamStatus(status int, body []byte) bool {
@@ -75,21 +208,6 @@ func shouldFailoverUpstreamStatus(status int, body []byte) bool {
 func isAuthErrorText(msg string) bool {
 	l := strings.ToLower(msg)
 	return strings.Contains(l, "http 401") || strings.Contains(l, "unauthorized") || strings.Contains(l, "not logged in")
-}
-
-func extractUpstreamErrorText(body []byte, status int) string {
-	var parsed ErrorEnvelope
-	if json.Unmarshal(body, &parsed) == nil && parsed.Error.Message != "" {
-		return parsed.Error.Message
-	}
-	s := strings.TrimSpace(string(body))
-	if s == "" {
-		return fmt.Sprintf("upstream returned HTTP %d", status)
-	}
-	if len(s) > 240 {
-		return s[:240] + "..."
-	}
-	return s
 }
 
 func isChatToolContinuation(req *ChatCompletionRequest) bool {

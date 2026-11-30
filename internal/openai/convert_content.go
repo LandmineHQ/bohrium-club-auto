@@ -2,8 +2,32 @@ package openai
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 )
+
+// contentImagePartPath locates the first image part inside a message payload so
+// a modality rejection can name the offending field.
+func contentImagePartPath(base string, index int, content any) string {
+	parts, ok := content.([]any)
+	if !ok {
+		return fmt.Sprintf("%s[%d].content", base, index)
+	}
+	for j, part := range parts {
+		pm, ok := part.(map[string]any)
+		if !ok {
+			continue
+		}
+		typ := strings.ToLower(strings.TrimSpace(fmt.Sprint(pm["type"])))
+		if typ == "image_url" || typ == "input_image" || typ == "image" {
+			return fmt.Sprintf("%s[%d].content[%d]", base, index, j)
+		}
+		if _, has := pm["image_url"]; has {
+			return fmt.Sprintf("%s[%d].content[%d]", base, index, j)
+		}
+	}
+	return fmt.Sprintf("%s[%d].content", base, index)
+}
 
 func pickMaxTokens(a, b *int) int {
 	if a != nil && *a > 0 {

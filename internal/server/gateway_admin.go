@@ -91,6 +91,9 @@ func (s *Server) handleGatewayStatus(w http.ResponseWriter, r *http.Request) {
 			"preflightMode":          gwCfg.PreflightMode,
 			"sciMasterPrompt":        gwCfg.SciMasterPrompt,
 			"analyticsRetentionDays": gwCfg.AnalyticsRetentionDays,
+			"errorCapture":           gwCfg.ErrorCaptureMode(),
+			"errorCaptureMaxBytes":   gwCfg.ErrorCaptureLimit(),
+			"errorCaptureTTLDays":    gwCfg.ErrorCaptureTTLDays(),
 			"storeId":                gwCfg.StoreID,
 			"apiKeys":                s.gatewayAPIKeyViews(gwCfg.APIKeys),
 			"modelEnabled":           modelEnabled,
@@ -332,6 +335,9 @@ func (s *Server) handleGatewayUpdateSettings(w http.ResponseWriter, r *http.Requ
 		PreflightMode          *bool           `json:"preflightMode"`
 		SciMasterPrompt        *bool           `json:"sciMasterPrompt"`
 		AnalyticsRetentionDays *int            `json:"analyticsRetentionDays"`
+		ErrorCapture           *string         `json:"errorCapture"`
+		ErrorCaptureMaxBytes   *int            `json:"errorCaptureMaxBytes"`
+		ErrorCaptureTTLDays    *int            `json:"errorCaptureTTLDays"`
 		ModelEnabled           map[string]bool `json:"modelEnabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -374,6 +380,29 @@ func (s *Server) handleGatewayUpdateSettings(w http.ResponseWriter, r *http.Requ
 			}
 			c.Gateway.AnalyticsRetentionDays = d
 		}
+		if body.ErrorCapture != nil {
+			mode := strings.ToLower(strings.TrimSpace(*body.ErrorCapture))
+			switch mode {
+			case "off", "summary", "full":
+				c.Gateway.ErrorCapture = mode
+			default:
+				return &badInputError{"错误取证档位需为 off、summary 或 full"}
+			}
+		}
+		if body.ErrorCaptureMaxBytes != nil {
+			n := *body.ErrorCaptureMaxBytes
+			if n < 4096 || n > 4*1024*1024 {
+				return &badInputError{"错误取证单次上限需在 4 KiB ~ 4 MiB 之间"}
+			}
+			c.Gateway.ErrorCaptureMaxBytes = n
+		}
+		if body.ErrorCaptureTTLDays != nil {
+			d := *body.ErrorCaptureTTLDays
+			if d < 1 || d > 365 {
+				return &badInputError{"错误取证保留天数需在 1 ~ 365 天之间"}
+			}
+			c.Gateway.ErrorCaptureRetentionDays = d
+		}
 		return nil
 	})
 	if err != nil {
@@ -383,6 +412,10 @@ func (s *Server) handleGatewayUpdateSettings(w http.ResponseWriter, r *http.Requ
 	var purged int64
 	if body.AnalyticsRetentionDays != nil {
 		purged, _ = s.store.PurgeExpiredGatewayUsage(time.Now().UTC(), updated.Gateway.AnalyticsRetentionDays)
+	}
+	if body.ErrorCaptureTTLDays != nil {
+		n, _ := s.store.PurgeExpiredErrorEvents(time.Now().UTC(), updated.Gateway.ErrorCaptureTTLDays())
+		purged += n
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,

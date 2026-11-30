@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,22 +36,28 @@ func isNativeServiceEndpoint(path string) bool {
 // serveNativeService shares pool selection, key/model policy, safe failover and
 // round-level accounting without pretending these tool calls are chat requests.
 func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, call nativeServiceCall) {
+	sc := scopeFrom(r.Context())
 	start := time.Now()
-	if !keyAllowsModel(r.Context(), call.Model) {
-		WriteError(w, http.StatusForbidden, "invalid_request_error", "model_not_allowed", rejectModelNotAllowed(call.Model).Error())
+	if sc != nil {
+		start = sc.start
+		sc.setUpstream(call.UpstreamAPI, call.Model)
+	}
+	ctx := r.Context()
+	if !keyAllowsModel(ctx, call.Model) {
+		g.fail(w, ctx, newGatewayError("model_not_allowed").WithMessage(rejectModelNotAllowed(call.Model).Error()), failOptions{})
 		return
 	}
 	if !g.cfg.Get().Gateway.IsModelEnabled(call.Model, true) {
-		WriteError(w, http.StatusForbidden, "invalid_request_error", "model_disabled", "The requested service model is disabled.")
+		g.fail(w, ctx, newGatewayError("model_disabled").WithMessage("The requested service model is disabled."), failOptions{})
 		return
 	}
 	timeout := call.Timeout
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	scope := apiKeyScopeFromCtx(ctx) + ":native:" + r.URL.Path + ":" + call.Model
+	scope := apiKeyScopeFromCtx(reqCtx) + ":native:" + r.URL.Path + ":" + call.Model
 	sessionHash := ComputeSessionHash(scope, r.Header.Get("x-session-id"), "", "", bohrium.NewCanonicalUUID())
 	baseTel := reqTelemetry{
 		RequestedModel: call.Model,
@@ -60,26 +67,44 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 		InputText:      call.Question,
 		PreflightMode:  "not_applicable",
 	}
+	if sc != nil {
+		sc.setTelemetry(baseTel)
+	}
 	excluded := make(map[string]bool)
-	explicit := explicitAccountFromCtx(ctx)
+	explicit := explicitAccountFromCtx(reqCtx)
 	attempts := maxFailoverAttempts
 	if explicit != "" {
 		attempts = 1
 	}
-	var last *sanitizedUpstreamError
+	var lastErr *GatewayError
+	// pending holds a superseded attempt whose row is flushed at the next
+	// iteration, so its run still settles while the terminal attempt is recorded
+	// exactly once by fail.
+	var (
+		pending      *GatewayError
+		pendingStart time.Time
+	)
 	for attempt := 0; attempt < attempts; attempt++ {
-		decision, err := g.router.SelectAccount(ctx, RouteRequest{
-			APIKeyID: apiKeyScopeFromCtx(ctx), SessionHash: sessionHash,
+		if pending != nil {
+			g.recordNativeAttempt(sc, pending, pendingStart)
+			pending = nil
+		}
+		if sc != nil {
+			sc.clearUpstreamResponse()
+		}
+		attemptStart := time.Now()
+		decision, err := g.router.SelectAccount(reqCtx, RouteRequest{
+			APIKeyID: apiKeyScopeFromCtx(reqCtx), SessionHash: sessionHash,
 			ExplicitAccountID: explicit, ModelHint: call.Model, ExcludeAccountIDs: excluded,
 		})
 		if err != nil {
-			if last != nil {
-				WriteError(w, last.Status, last.Type, last.Code, last.PublicMessage)
-			} else {
-				status := writePoolRouteError(w, err)
-				g.recordFailure(ctx, r.URL.Path, call.UpstreamAPI, call.Model, "", "", "", false, status, start, err.Error(), baseTel)
-			}
+			// A superseded attempt was already flushed as its own row, so the
+			// terminal failure here is the routing error, not that attempt.
+			g.fail(w, ctx, poolRouteError(err), failOptions{})
 			return
+		}
+		if sc != nil {
+			sc.setRoute(decision)
 		}
 		tel := baseTel
 		trace := bohrium.NewTraceparent()
@@ -88,20 +113,21 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 		}
 		if call.Preflight {
 			tel.PreflightMode = g.effectivePreflightMode(false)
-			if status, typ, code, msg, raw, ok := g.runPreflightIfEnabled(ctx, decision.Client, call.Model, trace); !ok {
-				c := sanitizedUpstreamError{Status: status, Type: typ, Code: code, PublicMessage: msg, RawDetail: raw}
-				if status == http.StatusUnauthorized && explicit == "" {
-					g.markAccountExpired(decision.Account.ID, raw)
-					c.Status = http.StatusServiceUnavailable
-				} else if status == http.StatusPaymentRequired && explicit == "" {
-					g.markAccountInsufficient(decision.Account.ID, raw)
+			if pErr := g.runPreflightIfEnabled(reqCtx, decision.Client, call.Model, trace); pErr != nil {
+				if pErr.UpstreamStatus() == http.StatusUnauthorized && explicit == "" {
+					g.markAccountExpired(decision.Account.ID, pErr.DetailText())
+					lastErr = eAccountExpired(pErr)
+				} else if pErr.UpstreamStatus() == http.StatusPaymentRequired && explicit == "" {
+					g.markAccountInsufficient(decision.Account.ID, pErr.DetailText())
+					lastErr = eInsufficientBalance(pErr)
 				} else {
-					WriteError(w, c.Status, c.Type, c.Code, c.PublicMessage)
-					g.recordFailure(ctx, r.URL.Path, call.UpstreamAPI, call.Model, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, false, c.Status, start, raw, tel)
+					g.fail(w, ctx, pErr, failOptions{})
 					return
 				}
 				excluded[decision.Account.ID] = true
-				last = &c
+				if sc != nil {
+					sc.noteAttempt(lastErr, attemptStart)
+				}
 				continue
 			}
 		}
@@ -113,86 +139,90 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 		})
 		tel.RunID, tel.SessionID, tel.CallID = executionIDs(execution, decision.SciXRunID)
 		tel.Traceparent = trace
-		resp, err := call.Invoke(ctx, decision.Client, execution, trace)
+		tel.Bridged = false
+		if sc != nil {
+			sc.setTelemetry(tel)
+			sc.setUpstreamExecution(execution, trace)
+		}
+		resp, err := call.Invoke(reqCtx, decision.Client, execution, trace)
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			status, code, msg := http.StatusBadGateway, "upstream_transport_error", publicMsgUpstreamTransport
-			logStatus := status
-			if ctx.Err() != nil {
-				if errors.Is(r.Context().Err(), context.Canceled) {
-					logStatus = statusClientClosedRequest
+			e := classifyTransportError(err)
+			if reqCtx.Err() != nil {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					e = newGatewayError("client_disconnected").WithDetail(ctx.Err().Error())
 				} else {
-					status, logStatus, code, msg = http.StatusGatewayTimeout, http.StatusGatewayTimeout, "upstream_timeout", "Upstream service timed out; please retry shortly."
+					e = newGatewayError("upstream_timeout").WithDetail(reqCtx.Err().Error())
 				}
 			}
-			g.recordFailure(ctx, r.URL.Path, call.UpstreamAPI, call.Model, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, false, logStatus, start, err.Error(), tel)
-			if r.Context().Err() == nil {
-				WriteError(w, status, "upstream_error", code, msg)
-			}
+			g.fail(w, ctx, e, failOptions{Format: failSilentIfCanceled(ctx)})
 			return // A transport failure may already have incurred cost; never replay it.
 		}
 		if resp == nil || resp.Body == nil {
-			g.recordFailure(ctx, r.URL.Path, call.UpstreamAPI, call.Model, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, false, http.StatusBadGateway, start, "missing service response", tel)
-			WriteError(w, http.StatusBadGateway, "upstream_error", "invalid_upstream_response", publicMsgInvalidUpstreamResp)
+			g.fail(w, ctx, newGatewayError("invalid_upstream_response").WithDetail("missing service response"), failOptions{})
 			return
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxNativeServiceResponseBytes+1))
 		_ = resp.Body.Close()
-		if readErr != nil || len(raw) > maxNativeServiceResponseBytes || ctx.Err() != nil {
+		if readErr != nil || len(raw) > maxNativeServiceResponseBytes || reqCtx.Err() != nil {
 			detail := "service response exceeds 64 MiB"
 			if readErr != nil {
 				detail = readErr.Error()
 			}
-			status, logStatus, code, msg := http.StatusBadGateway, http.StatusBadGateway, "invalid_upstream_response", publicMsgInvalidUpstreamResp
-			if ctx.Err() != nil {
-				detail = ctx.Err().Error()
-				if errors.Is(r.Context().Err(), context.Canceled) {
-					logStatus = statusClientClosedRequest
+			e := newGatewayError("invalid_upstream_response").WithDetail(detail)
+			if reqCtx.Err() != nil {
+				detail = reqCtx.Err().Error()
+				if errors.Is(ctx.Err(), context.Canceled) {
+					e = newGatewayError("client_disconnected").WithDetail(detail)
 				} else {
-					status, logStatus, code, msg = http.StatusGatewayTimeout, http.StatusGatewayTimeout, "upstream_timeout", "Upstream service timed out; please retry shortly."
+					e = newGatewayError("upstream_timeout").WithDetail(detail)
 				}
 			}
-			g.recordFailure(ctx, r.URL.Path, call.UpstreamAPI, call.Model, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, false, logStatus, start, detail, tel)
-			if r.Context().Err() == nil {
-				WriteError(w, status, "upstream_error", code, msg)
-			}
+			g.fail(w, ctx, e, failOptions{Format: failSilentIfCanceled(ctx)})
 			return
 		}
 		tel.RequestID = strings.TrimSpace(resp.Header.Get("x-request-id"))
+		if sc != nil {
+			sc.setTelemetry(tel)
+		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if sc != nil {
+				sc.captureUpstreamResponse(resp, raw)
+			}
 			c := classifyUpstreamError(resp.StatusCode, raw)
 			providerError := r.URL.Path == "/v1/search" && resp.Header.Get("X-Native-Search-Provider-Error") == "1"
-			if providerError && (c.InsufficientBalance || c.Status == http.StatusUnauthorized || c.Status == http.StatusForbidden) {
-				c = sanitizedUpstreamError{Status: http.StatusBadGateway, Type: "upstream_error", Code: "search_provider_error", PublicMessage: "Search provider is temporarily unavailable; please retry shortly.", RawDetail: c.RawDetail}
+			if providerError && (c.Code == "insufficient_balance" ||
+				c.Status == http.StatusUnauthorized || c.Status == http.StatusForbidden) {
+				c = newGatewayError("search_provider_error").WithDetail(c.DetailText())
 			}
-			// Each submitted account attempt is recorded and settled independently;
-			// a provider fallback inside a search stays within this same root run.
-			g.recordFailure(ctx, r.URL.Path, call.UpstreamAPI, call.Model, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, false, c.Status, start, c.RawDetail, tel)
-			if explicit == "" && (resp.StatusCode == http.StatusUnauthorized || c.InsufficientBalance) {
+			// A superseded attempt is flushed as its own row on the next iteration
+			// so its run still settles; the final attempt is recorded once by fail.
+			if explicit == "" && (resp.StatusCode == http.StatusUnauthorized || c.Code == "insufficient_balance") {
 				if resp.StatusCode == http.StatusUnauthorized {
-					g.markAccountExpired(decision.Account.ID, c.RawDetail)
-					c.Status = http.StatusServiceUnavailable
+					g.markAccountExpired(decision.Account.ID, c.DetailText())
+					c = eAccountExpired(c)
 				} else {
-					g.markAccountInsufficient(decision.Account.ID, c.RawDetail)
+					g.markAccountInsufficient(decision.Account.ID, c.DetailText())
+					c = eInsufficientBalance(c)
 				}
 				excluded[decision.Account.ID] = true
-				last = &c
+				lastErr = c
+				pending, pendingStart = c, attemptStart
 				continue
 			}
 			copyNativeResponseHeaders(w, resp.Header)
-			WriteError(w, c.Status, c.Type, c.Code, c.PublicMessage)
+			g.fail(w, ctx, c, failOptions{})
 			return
 		}
 		body, usage, decodeErr := call.Decode(raw)
 		if decodeErr != nil {
-			g.recordFailure(ctx, r.URL.Path, call.UpstreamAPI, call.Model, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, false, http.StatusBadGateway, start, decodeErr.Error(), tel)
-			WriteError(w, http.StatusBadGateway, "upstream_error", "invalid_upstream_response", publicMsgInvalidUpstreamResp)
+			g.fail(w, ctx, newGatewayError("invalid_upstream_response").WithDetail(decodeErr.Error()), failOptions{})
 			return
 		}
 		keyID, keyName := apiKeyIdentityFromCtx(ctx)
-		g.respDir.RecordRequest(buildLogEntry(keyID, keyName, r.URL.Path, call.UpstreamAPI, call.Model, decision, false, http.StatusOK, start, 0, usage, "", tel))
+		g.record(sc, buildLogEntry(keyID, keyName, r.URL.Path, call.UpstreamAPI, call.Model, decision, false, http.StatusOK, start, 0, usage, "", tel))
 		copyNativeResponseHeaders(w, resp.Header)
 		w.Header().Set("X-Bohrium-Routing-Mode", decision.Mode)
 		w.Header().Set("Content-Type", "application/json")
@@ -201,15 +231,60 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 		_, _ = w.Write(body)
 		return
 	}
-	if last != nil {
-		WriteError(w, last.Status, last.Type, last.Code, last.PublicMessage)
+	if lastErr == nil {
+		lastErr = newGatewayError("routing_error")
 	}
+	g.fail(w, ctx, lastErr, failOptions{})
+}
+
+// failSilentIfCanceled suppresses a body when the caller already went away.
+func failSilentIfCanceled(ctx context.Context) failFormat {
+	if ctx != nil && ctx.Err() != nil {
+		return failSilent
+	}
+	return failJSON
+}
+
+// recordNativeAttempt persists one superseded account attempt without ending the
+// request, so the failover chain stays auditable and the attempt's run settles.
+// Superseded attempts are not caller requests, so they never count towards the
+// key's request totals.
+func (g *Gateway) recordNativeAttempt(sc *requestScope, e *GatewayError, started time.Time) {
+	if sc == nil || e == nil {
+		return
+	}
+	sc.noteAttempt(e, started)
+	if g == nil || g.respDir == nil {
+		return
+	}
+	keyID, keyName := sc.keyID, sc.keyName
+	entry := buildLogEntry(keyID, keyName, sc.endpoint, sc.upstreamAPI, sc.model, nil, false, e.Status, sc.start, 0, UsageMetrics{}, e.DetailText(), sc.tel)
+	entry.ID = sc.id + "-" + strconv.Itoa(len(sc.attempts))
+	entry.RequestGroup = sc.id
+	entry.AccountID = sc.accountID
+	entry.AccountLabel = sc.accountLbl
+	entry.RoutingMode = sc.routingMode
+	entry.ErrorOrigin = e.Origin
+	entry.ErrorStage = e.Stage
+	entry.ErrorCode = e.Code
+	entry.UpstreamStatus = e.UpstreamStatus()
+	entry.UpstreamCode = e.UpstreamCode()
+	entry.AttemptIndex = len(sc.attempts)
+	entry.Uncounted = true
+	g.respDir.RecordRequest(entry)
 }
 
 func copyNativeResponseHeaders(w http.ResponseWriter, h http.Header) {
-	for _, name := range []string{"Retry-After", "Openai-Request-Id", "X-Request-Id", "X-Service-Call-Id"} {
+	if v := strings.TrimSpace(h.Get("Retry-After")); v != "" && len(v) <= 512 && !strings.ContainsAny(v, "\r\n") {
+		w.Header().Set("Retry-After", v)
+	}
+	for _, name := range []string{"Openai-Request-Id", "X-Request-Id"} {
 		if v := strings.TrimSpace(h.Get(name)); v != "" && len(v) <= 512 && !strings.ContainsAny(v, "\r\n") {
-			w.Header().Set(name, v)
+			w.Header().Set("X-Upstream-Request-Id", v)
+			break
 		}
+	}
+	if v := strings.TrimSpace(h.Get("X-Service-Call-Id")); v != "" && len(v) <= 512 && !strings.ContainsAny(v, "\r\n") {
+		w.Header().Set("X-Service-Call-Id", v)
 	}
 }

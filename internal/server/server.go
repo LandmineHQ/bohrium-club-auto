@@ -142,6 +142,7 @@ func (s *Server) routes() {
 			routeGet(r, "/status", s.handleGatewayStatus)
 			routeGet(r, "/analytics", s.handleGatewayAnalytics)
 			routeGet(r, "/analytics/logs", s.handleGatewayAnalyticsLogs)
+			routeGet(r, "/analytics/error/{requestId}", s.handleGatewayErrorEvent)
 			r.Post("/analytics/purge", s.handleGatewayPurgeAnalytics)
 			r.Put("/pool", s.handleGatewaySetPool)
 			routeGet(r, "/bindings", s.handleGatewayListBindings)

@@ -1,0 +1,569 @@
+package openai
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"bohrium-club-auto/internal/store"
+)
+
+const ctxKeyRequestScope ctxKey = "bohrium_request_scope"
+
+// failFormat selects how a classified failure is written back to the caller.
+type failFormat int
+
+const (
+	// failJSON writes a fresh JSON error envelope.
+	failJSON failFormat = iota
+	// failCommittedJSON appends to an already committed non-streaming response.
+	failCommittedJSON
+	// failChatSSE appends an SSE error chunk to a committed chat stream.
+	failChatSSE
+	// failResponsesSSE appends a response.failed event to a committed stream.
+	failResponsesSSE
+	// failSilent records the failure without writing a body, for callers that
+	// already disconnected.
+	failSilent
+)
+
+// failOptions carries the few call-site specifics the writer cannot infer.
+type failOptions struct {
+	Format       failFormat
+	ResponsesReq *ResponsesRequest
+	ModelID      string
+}
+
+// requestScope is the per-request record shared by the middleware, handlers, and
+// the single error writer. It owns the request ID, the captured evidence, and the
+// failover attempt chain, so a failure can be described without re-plumbing
+// arguments through every call.
+type requestScope struct {
+	gw       *Gateway
+	id       string
+	endpoint string
+	method   string
+	start    time.Time
+
+	stream      bool
+	keyID       string
+	keyName     string
+	clientIP    string
+	userAgent   string
+	model       string
+	upstreamAPI string
+	accountID   string
+	accountLbl  string
+	routingMode string
+	counted     bool
+
+	tel      reqTelemetry
+	attempts []attemptRecord
+	failed   bool
+	// usage and firstTokenMs carry what a stream observed before it broke, so a
+	// failed row still meters the tokens the upstream already produced.
+	usage        UsageMetrics
+	firstTokenMs int64
+
+	// Evidence inputs are retained cheaply and only turned into a snapshot when
+	// a failure actually occurs; see buildEvidence.
+	inMeta     inboundMeta
+	rawInbound []byte
+	upPath     string
+	upExec     string
+	upTrace    string
+	rawPayload []byte
+	inbound    *inboundCapture
+	upReq      *upstreamRequestCapture
+	upResp     *upstreamResponseCapture
+}
+
+// withRequestScope installs the per-request record.
+func withRequestScope(ctx context.Context, sc *requestScope) context.Context {
+	return context.WithValue(ctx, ctxKeyRequestScope, sc)
+}
+
+// scopeFrom returns the per-request record, if one was installed.
+func scopeFrom(ctx context.Context) *requestScope {
+	if ctx == nil {
+		return nil
+	}
+	if sc, ok := ctx.Value(ctxKeyRequestScope).(*requestScope); ok {
+		return sc
+	}
+	return nil
+}
+
+// requestScopeMiddleware creates the per-request record and publishes the local
+// request ID on every response, including errors.
+func (g *Gateway) requestScopeMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sc := &requestScope{
+			gw:        g,
+			id:        RandomID("req_"),
+			endpoint:  r.URL.Path,
+			method:    r.Method,
+			start:     time.Now(),
+			clientIP:  extractClientIP(r),
+			userAgent: strings.TrimSpace(r.Header.Get("User-Agent")),
+			counted:   true,
+		}
+		w.Header().Set("X-Request-Id", sc.id)
+		next.ServeHTTP(w, r.WithContext(withRequestScope(r.Context(), sc)))
+	})
+}
+
+// stamp attaches scope identity to a successfully recorded request row.
+func (sc *requestScope) stamp(entry *RequestLogEntry) {
+	if sc == nil || entry == nil {
+		return
+	}
+	entry.ID = sc.id
+	entry.RequestGroup = sc.id
+	entry.Uncounted = !sc.counted
+}
+
+// setTelemetry records the telemetry snapshot that the final write will use.
+func (sc *requestScope) setTelemetry(tel reqTelemetry) {
+	if sc != nil {
+		sc.tel = tel
+	}
+}
+
+// setStream records whether the caller asked for a stream.
+func (sc *requestScope) setStream(stream bool) {
+	if sc != nil {
+		sc.stream = stream
+	}
+}
+
+// setKeyIdentity records the authenticated caller key.
+func (sc *requestScope) setKeyIdentity(id, name string) {
+	if sc == nil {
+		return
+	}
+	sc.keyID, sc.keyName = id, name
+}
+
+// setRoute records the account chosen for the current attempt.
+func (sc *requestScope) setRoute(decision *RouteDecision) {
+	if sc == nil || decision == nil {
+		return
+	}
+	sc.accountID = decision.Account.ID
+	sc.accountLbl = decision.Account.DisplayName()
+	sc.routingMode = decision.Mode
+}
+
+// setUpstream records the resolved upstream protocol and model.
+func (sc *requestScope) setUpstream(upstreamAPI, modelID string) {
+	if sc == nil {
+		return
+	}
+	if upstreamAPI != "" {
+		sc.upstreamAPI = upstreamAPI
+	}
+	if modelID != "" {
+		sc.model = modelID
+	}
+}
+
+// rememberInbound retains the caller body and metadata so a later failure can
+// describe the request. Nothing is parsed here: the success path stays free.
+func (sc *requestScope) rememberInbound(r *http.Request, body []byte) {
+	if sc == nil {
+		return
+	}
+	sc.inMeta = inboundMetaFromRequest(r)
+	sc.rawInbound = body
+}
+
+// rememberUpstreamRequest retains the exact payload sent upstream for the same
+// reason: it is only summarized if the request fails.
+func (sc *requestScope) rememberUpstreamRequest(subPath string, payload []byte, execHeader, traceparent string) {
+	if sc == nil {
+		return
+	}
+	sc.upPath = subPath
+	sc.rawPayload = payload
+	sc.upExec = execHeader
+	sc.upTrace = traceparent
+}
+
+// setUsage records the token usage and first-token latency observed before a
+// failure, so the failure row keeps the quota and latency accounting main kept.
+func (sc *requestScope) setUsage(usage UsageMetrics, firstTokenMs int64) {
+	if sc == nil {
+		return
+	}
+	sc.usage = usage
+	sc.firstTokenMs = firstTokenMs
+}
+
+// clearUpstreamResponse drops the previous attempt's upstream capture so a later
+// transport failure cannot inherit an earlier attempt's status or body.
+func (sc *requestScope) clearUpstreamResponse() {
+	if sc != nil {
+		sc.upResp = nil
+	}
+}
+
+// setUpstreamExecution records the execution header actually sent upstream so a
+// failed native call still shows its session/run/call identity.
+func (sc *requestScope) setUpstreamExecution(execHeader, traceparent string) {
+	if sc == nil {
+		return
+	}
+	sc.upExec = execHeader
+	if traceparent != "" {
+		sc.upTrace = traceparent
+	}
+}
+
+// buildEvidence turns the retained inputs into the stored snapshot. It is called
+// once, from the failure path, and is a no-op when capture is disabled.
+func (sc *requestScope) buildEvidence() {
+	if sc == nil || sc.gw == nil {
+		return
+	}
+	mode, maxBytes := sc.gw.capturePolicy()
+	if mode == captureOff {
+		return
+	}
+	if sc.inbound == nil && sc.rawInbound != nil {
+		sc.inbound = newInboundCapture(sc.inMeta, sc.rawInbound, mode, maxBytes)
+	}
+	if sc.upReq == nil && sc.rawPayload != nil {
+		sc.upReq = newUpstreamRequestCapture(sc.upPath, sc.rawPayload, sc.upExec, sc.upTrace, mode, maxBytes)
+	}
+}
+
+// captureUpstreamResponse stores the upstream status and a bounded body excerpt.
+func (sc *requestScope) captureUpstreamResponse(resp *http.Response, body []byte) {
+	if sc == nil || sc.gw == nil || resp == nil {
+		return
+	}
+	mode, _ := sc.gw.capturePolicy()
+	if mode == captureOff {
+		return
+	}
+	capture := &upstreamResponseCapture{
+		Status:      resp.StatusCode,
+		RequestID:   extractUpstreamRequestID(resp),
+		ContentType: strings.TrimSpace(resp.Header.Get("Content-Type")),
+		RetryAfter:  strings.TrimSpace(resp.Header.Get("Retry-After")),
+	}
+	if mode == captureFull {
+		capture.BodyExcerpt, capture.Truncated = upstreamExcerpt(body)
+	}
+	sc.upResp = capture
+}
+
+// noteAttempt appends one failed failover attempt to the request chain.
+func (sc *requestScope) noteAttempt(e *GatewayError, started time.Time) {
+	if sc == nil || e == nil {
+		return
+	}
+	sc.attempts = append(sc.attempts, attemptRecord{
+		Attempt:        len(sc.attempts) + 1,
+		AccountID:      sc.accountID,
+		AccountLabel:   sc.accountLbl,
+		RoutingMode:    sc.routingMode,
+		UpstreamAPI:    sc.upstreamAPI,
+		Model:          sc.model,
+		Status:         e.Status,
+		Origin:         e.Origin,
+		Stage:          e.Stage,
+		Code:           e.Code,
+		UpstreamStatus: e.UpstreamStatus(),
+		UpstreamCode:   e.UpstreamCode(),
+		DurationMs:     time.Since(started).Milliseconds(),
+		Detail:         truncateText(e.DetailText(), 1024),
+	})
+}
+
+// rawErrorCode is a small helper for building ad-hoc classification.
+func upstreamErrorFrom(status int, body []byte) *GatewayError {
+	return classifyUpstreamError(status, body)
+} // fail is the single writer for every /v1/* failure. It labels the response,
+// persists the usage row and the evidence event, and emits one process log line.
+func (g *Gateway) fail(w http.ResponseWriter, ctx context.Context, e *GatewayError, opts failOptions) {
+	if e == nil {
+		e = newGatewayError("internal_error")
+	}
+	sc := scopeFrom(ctx)
+	if sc != nil && sc.failed {
+		return
+	}
+	if sc != nil {
+		sc.failed = true
+		if e.Upstream == nil && sc.upResp != nil && sc.upResp.Status >= 400 {
+			e.WithUpstream(UpstreamFailure{Status: sc.upResp.Status, RequestID: sc.upResp.RequestID})
+		}
+		// Evidence is materialized here, on the failure path only.
+		sc.buildEvidence()
+	}
+
+	detail := e.publicDetail()
+	if sc != nil {
+		detail.RequestID = sc.id
+	}
+	if shouldExposeDebug(ctx) && sc != nil {
+		detail.Debug = sc.debugPayload(e)
+	}
+
+	committed := opts.Format != failJSON
+	if opts.Format != failSilent && !committed {
+		w.Header().Set("X-Bohrium-Error-Origin", e.Origin)
+		w.Header().Set("X-Bohrium-Error-Stage", e.Stage)
+		w.Header().Set("X-Bohrium-Error-Code", e.Code)
+	}
+	// A caller that already went away must not be written to; the row still records it.
+	if e.Code == "client_disconnected" {
+		opts.Format = failSilent
+	}
+
+	switch opts.Format {
+	case failChatSSE:
+		writeChatSSEError(w, detail)
+	case failResponsesSSE:
+		req := opts.ResponsesReq
+		if req == nil {
+			req = &ResponsesRequest{}
+		}
+		writeResponsesSSEError(w, req, opts.ModelID, detail)
+	case failCommittedJSON:
+		writeErrorEnvelope(w, e.Status, detail, true)
+	case failSilent:
+		// Caller is gone; record only.
+	default:
+		writeErrorEnvelope(w, e.Status, detail, false)
+	}
+
+	g.recordFailureScope(ctx, sc, e, detail)
+}
+
+// record stamps scope identity onto a successful row and persists it.
+func (g *Gateway) record(sc *requestScope, entry RequestLogEntry) {
+	if g == nil || g.respDir == nil {
+		return
+	}
+	if sc != nil {
+		sc.stamp(&entry)
+	}
+	g.respDir.RecordRequest(entry)
+}
+
+// debugPayload exposes full internals to admin-authenticated console calls only.
+func (sc *requestScope) debugPayload(e *GatewayError) *ErrorDebug {
+	debug := &ErrorDebug{
+		Detail:   e.DetailText(),
+		Attempts: append([]attemptRecord(nil), sc.attempts...),
+	}
+	if e.Upstream != nil {
+		debug.UpstreamStatus = e.Upstream.Status
+		debug.UpstreamCode = e.Upstream.Code
+		debug.UpstreamType = e.Upstream.Type
+	}
+	return debug
+}
+
+// recordFailureScope persists the usage row, the evidence event, and the log line.
+func (g *Gateway) recordFailureScope(ctx context.Context, sc *requestScope, e *GatewayError, detail ErrorDetail) {
+	var (
+		keyID, keyName string
+		endpoint       = ""
+		model          string
+		stream         bool
+		start          = time.Now()
+		tel            reqTelemetry
+		attempts       []attemptRecord
+		requestID      = detail.RequestID
+		inbound        *inboundCapture
+		upReq          *upstreamRequestCapture
+		upResp         *upstreamResponseCapture
+		accountID      string
+		accountLbl     string
+		routingMode    string
+		upstreamAPI    string
+		counted        = e.Counted
+		usage          UsageMetrics
+		firstTokenMs   int64
+	)
+	if sc != nil {
+		keyID, keyName = sc.keyID, sc.keyName
+		endpoint = sc.endpoint
+		model = sc.model
+		stream = sc.stream
+		start = sc.start
+		tel = sc.tel
+		attempts = sc.attempts
+		inbound = sc.inbound
+		upReq, upResp = sc.upReq, sc.upResp
+		accountID, accountLbl, routingMode = sc.accountID, sc.accountLbl, sc.routingMode
+		upstreamAPI = sc.upstreamAPI
+		counted = counted && sc.counted
+		usage, firstTokenMs = sc.usage, sc.firstTokenMs
+	}
+	if keyID == "" {
+		keyID, keyName = apiKeyIdentityFromCtx(ctx)
+	}
+	if requestID == "" {
+		requestID = RandomID("req_")
+	}
+
+	entry := buildLogEntry(keyID, keyName, endpoint, upstreamAPI, model, nil, stream, e.Status, start, firstTokenMs, usage, e.DetailText(), tel)
+	entry.ID = requestID
+	entry.RequestGroup = requestID
+	entry.AccountID = accountID
+	entry.AccountLabel = accountLbl
+	entry.RoutingMode = routingMode
+	entry.ErrorOrigin = e.Origin
+	entry.ErrorStage = e.Stage
+	entry.ErrorCode = e.Code
+	entry.UpstreamStatus = e.UpstreamStatus()
+	entry.UpstreamCode = e.UpstreamCode()
+	entry.Uncounted = !counted
+	// 1-based ordinal of the attempt that produced this row; native failover rows
+	// carry their own ordinal, so the pair (request_group, attempt_index) is unique.
+	entry.AttemptIndex = len(attempts) + 1
+	if g.respDir != nil {
+		_, budget := g.capturePolicy()
+		reqJSON, upReqJSON, upRespJSON, chainJSON := marshalEvidence(inbound, upReq, upResp, attempts, budget)
+		g.respDir.RecordRequest(entry)
+		if reqJSON != "" || upReqJSON != "" || upRespJSON != "" || chainJSON != "" {
+			g.respDir.RecordErrorEvent(store.GatewayErrorEvent{
+				RequestID:            requestID,
+				CreatedAt:            start.UTC(),
+				Origin:               e.Origin,
+				Stage:                e.Stage,
+				Code:                 e.Code,
+				RequestJSON:          reqJSON,
+				UpstreamRequestJSON:  upReqJSON,
+				UpstreamResponseText: upRespJSON,
+				AttemptChainJSON:     chainJSON,
+			})
+		}
+	}
+
+	logGatewayFailure(sc, e, detail, accountLbl, upstreamAPI, model, endpoint, stream)
+}
+
+// marshalEvidence renders the four evidence documents under one shared budget so
+// a single failed request cannot write two full-size payloads. When the total
+// exceeds the budget the redacted body excerpts are dropped first; the structural
+// summaries and the attempt chain always survive.
+func marshalEvidence(inbound *inboundCapture, upReq *upstreamRequestCapture, upResp *upstreamResponseCapture, attempts []attemptRecord, budget int) (reqJSON, upReqJSON, upRespJSON, chainJSON string) {
+	reqJSON = marshalCapture(inbound)
+	upReqJSON = marshalCapture(upReq)
+	upRespJSON = marshalCapture(upResp)
+	chainJSON = marshalCapture(attempts)
+	if budget <= 0 {
+		return
+	}
+	total := len(reqJSON) + len(upReqJSON) + len(upRespJSON) + len(chainJSON)
+	if total <= budget {
+		return
+	}
+	// Drop the heaviest optional content first and keep the summaries.
+	if inbound != nil {
+		inbound.BodyExcerpt = ""
+		reqJSON = marshalCapture(inbound)
+	}
+	if upReq != nil {
+		upReq.PayloadExcerpt = ""
+		upReqJSON = marshalCapture(upReq)
+	}
+	total = len(reqJSON) + len(upReqJSON) + len(upRespJSON) + len(chainJSON)
+	if total > budget && upResp != nil {
+		upResp.BodyExcerpt = ""
+		upRespJSON = marshalCapture(upResp)
+		total = len(reqJSON) + len(upReqJSON) + len(upRespJSON) + len(chainJSON)
+	}
+	if total <= budget {
+		return
+	}
+	// Last resort: bound each document so the row can never exceed the budget.
+	fields := []*string{&reqJSON, &upReqJSON, &upRespJSON, &chainJSON}
+	for total > budget {
+		largest := -1
+		for i, f := range fields {
+			if largest < 0 || len(*f) > len(*fields[largest]) {
+				largest = i
+			}
+		}
+		if largest < 0 || len(*fields[largest]) == 0 {
+			break
+		}
+		target := fields[largest]
+		*target = truncateText(*target, len(*target)*3/4)
+		total = len(reqJSON) + len(upReqJSON) + len(upRespJSON) + len(chainJSON)
+	}
+	return reqJSON, upReqJSON, upRespJSON, chainJSON
+}
+
+func marshalCapture(v any) string {
+	if v == nil {
+		return ""
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+// logGatewayFailure emits one structured line per failure so `docker logs` can
+// answer "who failed" without opening the database.
+func logGatewayFailure(sc *requestScope, e *GatewayError, detail ErrorDetail, account, upstreamAPI, model, endpoint string, stream bool) {
+	attrs := []any{
+		"req_id", detail.RequestID,
+		"origin", e.Origin,
+		"stage", e.Stage,
+		"code", e.Code,
+		"endpoint", endpoint,
+		"model", model,
+		"status", e.Status,
+		"stream", stream,
+		"msg", detail.Message,
+	}
+	if sc != nil {
+		attrs = append(attrs, "attempt", len(sc.attempts)+1, "dur_ms", time.Since(sc.start).Milliseconds(), "client", sc.clientIP)
+	}
+	if account != "" {
+		attrs = append(attrs, "account", account)
+	}
+	if upstreamAPI != "" {
+		attrs = append(attrs, "upstream_api", upstreamAPI)
+	}
+	if st := e.UpstreamStatus(); st != 0 {
+		attrs = append(attrs, "upstream_status", st)
+	}
+	if c := e.UpstreamCode(); c != "" {
+		attrs = append(attrs, "upstream_code", c)
+	}
+	if p := strings.TrimSpace(e.Param); p != "" {
+		attrs = append(attrs, "param", p)
+	}
+	if d := strings.TrimSpace(e.Detail); d != "" && e.Origin == OriginGateway {
+		attrs = append(attrs, "detail", truncateText(d, 512))
+	}
+	if e.Status >= 500 {
+		slog.Error("gateway request failed", attrs...)
+		return
+	}
+	slog.Warn("gateway request failed", attrs...)
+}
+
+// shouldExposeDebug reports whether the caller may receive internal diagnostics
+// (only the admin-authenticated console playground sets it).
+func shouldExposeDebug(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(ctxKeyExposeDebug).(bool)
+	return v
+}

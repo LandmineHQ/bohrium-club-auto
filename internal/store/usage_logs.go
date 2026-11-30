@@ -50,6 +50,14 @@ func (s *Store) ensureUsageColumns() error {
 		{"photon_cost", "REAL"},
 		{"photon_state", "TEXT NOT NULL DEFAULT ''"},
 		{"photon_currency", "TEXT NOT NULL DEFAULT ''"},
+		{"error_origin", "TEXT NOT NULL DEFAULT ''"},
+		{"error_stage", "TEXT NOT NULL DEFAULT ''"},
+		{"error_code", "TEXT NOT NULL DEFAULT ''"},
+		{"upstream_status", "INTEGER NOT NULL DEFAULT 0"},
+		{"upstream_code", "TEXT NOT NULL DEFAULT ''"},
+		{"request_group", "TEXT NOT NULL DEFAULT ''"},
+		{"attempt_index", "INTEGER NOT NULL DEFAULT 0"},
+		{"counted", "INTEGER NOT NULL DEFAULT 1"},
 	}
 	for _, m := range migrations {
 		if existing[m.col] {
@@ -69,7 +77,9 @@ const usageSelectColumns = `
 	stream, has_tools, has_vision, preflight_mode, sci_master_prompt,
 	usage_multiplier, weighted_tokens, status, first_token_ms, duration_ms,
 	prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens, total_tokens, error,
-	run_id, COALESCE(photon_cost, -1), photon_state, photon_currency
+	run_id, COALESCE(photon_cost, -1), photon_state, photon_currency,
+	error_origin, error_stage, error_code, upstream_status, upstream_code,
+	request_group, attempt_index, counted
 `
 
 func scanUsageRecord(scanner interface{ Scan(dest ...any) error }) (GatewayUsageRecord, error) {
@@ -77,6 +87,7 @@ func scanUsageRecord(scanner interface{ Scan(dest ...any) error }) (GatewayUsage
 		r                                                        GatewayUsageRecord
 		tsSec                                                    int64
 		bridged, stream, hasTools, hasVision, sciMasterPromptInt int
+		countedInt                                               int
 	)
 	err := scanner.Scan(
 		&r.ID, &tsSec, &r.APIKeyID, &r.APIKeyName, &r.AccountID, &r.AccountLabel,
@@ -86,6 +97,8 @@ func scanUsageRecord(scanner interface{ Scan(dest ...any) error }) (GatewayUsage
 		&r.UsageMultiplier, &r.WeightedTokens, &r.Status, &r.FirstTokenMs, &r.DurationMs,
 		&r.PromptTokens, &r.CompletionTokens, &r.ReasoningTokens, &r.CachedTokens, &r.TotalTokens, &r.Error,
 		&r.RunID, &r.PhotonCost, &r.PhotonState, &r.PhotonCurrency,
+		&r.ErrorOrigin, &r.ErrorStage, &r.ErrorCode, &r.UpstreamStatus, &r.UpstreamCode,
+		&r.RequestGroup, &r.AttemptIndex, &countedInt,
 	)
 	if err != nil {
 		return r, err
@@ -96,6 +109,7 @@ func scanUsageRecord(scanner interface{ Scan(dest ...any) error }) (GatewayUsage
 	r.HasTools = hasTools != 0
 	r.HasVision = hasVision != 0
 	r.SciMasterPrompt = sciMasterPromptInt != 0
+	r.Uncounted = countedInt == 0
 	if r.TotalTokens == 0 && (r.PromptTokens > 0 || r.CompletionTokens > 0) {
 		r.TotalTokens = r.PromptTokens + r.CompletionTokens
 	}
@@ -176,8 +190,10 @@ func (s *Store) RecordGatewayUsage(rec GatewayUsageRecord) error {
 			stream, has_tools, has_vision, preflight_mode, sci_master_prompt,
 			usage_multiplier, weighted_tokens, status, first_token_ms, duration_ms,
 			prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens, total_tokens, error,
-			run_id, photon_cost, photon_state, photon_currency
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			run_id, photon_cost, photon_state, photon_currency,
+			error_origin, error_stage, error_code, upstream_status, upstream_code,
+			request_group, attempt_index, counted
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		rec.ID, rec.CreatedAt.UTC().Unix(), rec.APIKeyID, rec.APIKeyName, rec.AccountID, rec.AccountLabel,
 		rec.Model, rec.RequestedModel, rec.ReasoningEffort, rec.Endpoint, rec.UpstreamAPI, boolToInt(rec.Bridged),
@@ -186,6 +202,8 @@ func (s *Store) RecordGatewayUsage(rec GatewayUsageRecord) error {
 		rec.UsageMultiplier, rec.WeightedTokens, rec.Status, rec.FirstTokenMs, rec.DurationMs,
 		rec.PromptTokens, rec.CompletionTokens, rec.ReasoningTokens, rec.CachedTokens, rec.TotalTokens, rec.Error,
 		rec.RunID, rec.photonCostArg(), rec.PhotonState, rec.PhotonCurrency,
+		rec.ErrorOrigin, rec.ErrorStage, rec.ErrorCode, rec.UpstreamStatus, rec.UpstreamCode,
+		rec.RequestGroup, rec.AttemptIndex, boolToInt(!rec.Uncounted),
 	)
 	if err != nil {
 		return err
@@ -210,15 +228,19 @@ func (s *Store) RecordGatewayUsage(rec GatewayUsageRecord) error {
 			return fmt.Errorf("gateway request ID %q belongs to another billing identity", rec.ID)
 		}
 	}
-	if _, err := tx.Exec(`
-		INSERT INTO gateway_key_usage_totals (api_key_id, request_count, total_tokens, last_used_at)
-		VALUES (?, 1, ?, ?)
-		ON CONFLICT(api_key_id) DO UPDATE SET
-			request_count = request_count + 1,
-			total_tokens = total_tokens + excluded.total_tokens,
-			last_used_at = MAX(last_used_at, excluded.last_used_at)
-	`, rec.APIKeyID, rec.TotalTokens, rec.CreatedAt.UTC().Unix()); err != nil {
-		return err
+	// Rejections decided before routing keep a row but must not accumulate key
+	// usage, otherwise rate-limiting a caller would consume its own quota.
+	if !rec.Uncounted {
+		if _, err := tx.Exec(`
+			INSERT INTO gateway_key_usage_totals (api_key_id, request_count, total_tokens, last_used_at)
+			VALUES (?, 1, ?, ?)
+			ON CONFLICT(api_key_id) DO UPDATE SET
+				request_count = request_count + 1,
+				total_tokens = total_tokens + excluded.total_tokens,
+				last_used_at = MAX(last_used_at, excluded.last_used_at)
+		`, rec.APIKeyID, rec.TotalTokens, rec.CreatedAt.UTC().Unix()); err != nil {
+			return err
+		}
 	}
 	if photonStateRank(photonState) > 0 {
 		if err := updateGatewayUsagePhoton(tx, rec.ID, photonState, photonCost); err != nil {
@@ -280,7 +302,7 @@ func (s *Store) ClearGatewayUsageInTimezone(now time.Time, timezone string) (int
 		SELECT CASE WHEN api_key_id = '' THEN 'default' ELSE api_key_id END,
 		       ?, COUNT(*),
 		       COALESCE(SUM(CASE WHEN total_tokens > 0 THEN total_tokens ELSE prompt_tokens + completion_tokens END), 0)
-		FROM gateway_usage_logs WHERE created_at >= ?
+		FROM gateway_usage_logs WHERE created_at >= ? AND counted = 1
 		GROUP BY CASE WHEN api_key_id = '' THEN 'default' ELSE api_key_id END
 		ON CONFLICT(api_key_id, day_start) DO UPDATE SET
 			request_count = request_count + excluded.request_count,
@@ -293,6 +315,9 @@ func (s *Store) ClearGatewayUsageInTimezone(now time.Time, timezone string) (int
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
+	if _, err := tx.Exec(`DELETE FROM gateway_error_events`); err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -384,6 +409,18 @@ func (s *Store) ListGatewayUsageLogs(opts UsageLogsQueryOptions) (*UsageLogsPage
 	case "error":
 		clauses = append(clauses, "(status < 200 OR status >= 300 OR error != '')")
 	}
+	if o := strings.TrimSpace(opts.Origin); o != "" && !strings.EqualFold(o, "all") {
+		clauses = append(clauses, "error_origin = ?")
+		args = append(args, o)
+	}
+	if st := strings.TrimSpace(opts.Stage); st != "" && !strings.EqualFold(st, "all") {
+		clauses = append(clauses, "error_stage = ?")
+		args = append(args, st)
+	}
+	if code := strings.TrimSpace(opts.Code); code != "" {
+		clauses = append(clauses, "error_code = ?")
+		args = append(args, code)
+	}
 	switch strings.ToLower(strings.TrimSpace(opts.Stream)) {
 	case "true", "1", "sse":
 		clauses = append(clauses, "stream = 1")
@@ -394,9 +431,10 @@ func (s *Store) ListGatewayUsageLogs(opts UsageLogsQueryOptions) (*UsageLogsPage
 		like := "%" + q + "%"
 		clauses = append(clauses, `(
 			client_ip LIKE ? OR user_agent LIKE ? OR model LIKE ? OR requested_model LIKE ? OR
-			api_key_name LIKE ? OR account_label LIKE ? OR request_id LIKE ? OR session_hash LIKE ? OR error LIKE ?
+			api_key_name LIKE ? OR account_label LIKE ? OR request_id LIKE ? OR session_hash LIKE ? OR
+			error LIKE ? OR error_code LIKE ? OR error_stage LIKE ? OR error_origin LIKE ?
 		)`)
-		for i := 0; i < 9; i++ {
+		for i := 0; i < 12; i++ {
 			args = append(args, like)
 		}
 	}

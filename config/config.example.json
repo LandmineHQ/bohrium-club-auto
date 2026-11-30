@@ -50,6 +50,9 @@
     "sessionTitle": true,
     "otlpTraces": true,
     "analyticsRetentionDays": 180,
+    "errorCapture": "full",
+    "errorCaptureMaxBytes": 262144,
+    "errorCaptureRetentionDays": 14,
     "storeId": ""
   },
   "taskDelaySec": 3,

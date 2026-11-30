@@ -12,30 +12,43 @@ import (
 )
 
 func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
+	sc := scopeFrom(r.Context())
 	start := time.Now()
+	if sc != nil {
+		start = sc.start
+	}
+
 	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 	if err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_request_error", "read_error", "Failed to read request body")
+		g.fail(w, r.Context(), newGatewayError("read_error").WithDetail(err.Error()), failOptions{})
 		return
 	}
 	if int64(len(bodyBytes)) > maxRequestBodyBytes {
-		WriteError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "payload_too_large", "Request payload exceeds 32 MiB limit")
+		g.fail(w, r.Context(), newGatewayError("payload_too_large"), failOptions{})
 		return
+	}
+	if sc != nil {
+		sc.rememberInbound(r, bodyBytes)
 	}
 
 	var req ResponsesRequest
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body: "+err.Error())
+		g.fail(w, r.Context(), newGatewayError("invalid_json").WithDetail(err.Error()), failOptions{})
 		return
 	}
+	if sc != nil {
+		sc.setStream(req.Stream)
+	}
 	if req.Background != nil && *req.Background {
-		WriteError(w, http.StatusBadRequest, "invalid_request_error", "unsupported_parameter", "background=true is not supported; use synchronous streaming or non-streaming requests")
+		g.fail(w, r.Context(), newGatewayError("unsupported_parameter").
+			WithParam("background").
+			WithMessage("background=true is not supported; use synchronous streaming or non-streaming requests"), failOptions{})
 		return
 	}
 
 	turnItems, err := ParseResponsesInputItems(req.Input, g.respDir)
 	if err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_request_error", "invalid_input", err.Error())
+		g.fail(w, r.Context(), newGatewayError("invalid_input").WithParam("input").WithMessage(err.Error()).WithDetail(err.Error()), failOptions{})
 		return
 	}
 
@@ -49,7 +62,9 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.PreviousResponseID) != "" {
 		prevItems, prevInstr, rootID, accID, sessHash, found := g.respDir.BuildChainItems(strings.TrimSpace(req.PreviousResponseID))
 		if !found {
-			WriteError(w, http.StatusNotFound, "invalid_request_error", "previous_response_not_found", fmt.Sprintf("previous_response_id %q was not found", req.PreviousResponseID))
+			g.fail(w, r.Context(), newGatewayError("previous_response_not_found").
+				WithParam("previous_response_id").
+				WithMessage(fmt.Sprintf("previous_response_id %q was not found", req.PreviousResponseID)), failOptions{})
 			return
 		}
 		allItems = append(allItems, prevItems...)
@@ -63,7 +78,8 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 	allItems = append(allItems, turnItems...)
 
 	if len(allItems) == 0 && (effectiveInstr == nil || strings.TrimSpace(*effectiveInstr) == "") {
-		WriteError(w, http.StatusBadRequest, "invalid_request_error", "missing_required_parameter", "Responses API requires input or instructions")
+		g.fail(w, r.Context(), newGatewayError("missing_required_parameter").
+			WithMessage("Responses API requires input or instructions"), failOptions{})
 		return
 	}
 
@@ -92,26 +108,28 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 		InputText:       inputTextFromResponseItems(allItems),
 		ToolResults:     toolResultsFromResponseItems(turnItems),
 	}
-
 	// Function outputs can sit anywhere in the input, so the router keeps the round a
 	// request answers and admission is read from that decision.
 	answeredCalls := answeredToolCallIDs(baseTel.ToolResults)
 	isContinuation := isToolCont || len(answeredCalls) > 0
 
-	var (
-		lastStatus    int
-		lastErrType   string
-		lastErrCode   string
-		lastErrMsg    string
-		lastRawErrMsg string
-	)
+	if sc != nil {
+		sc.setTelemetry(baseTel)
+		sc.setUpstream("", strings.TrimSpace(req.Model))
+	}
 
 	attempts := maxFailoverAttempts
 	if explicitAcc != "" {
 		attempts = 1
 	}
 
+	var lastErr *GatewayError
+
 	for attempt := 0; attempt < attempts; attempt++ {
+		if sc != nil {
+			sc.clearUpstreamResponse()
+		}
+		attemptStart := time.Now()
 		tel := baseTel
 		decision, rErr := g.router.SelectAccount(ctx, RouteRequest{
 			APIKeyID:            apiKeyScopeFromCtx(ctx),
@@ -126,18 +144,15 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 			ExcludeAccountIDs:   excluded,
 		})
 		if rErr != nil {
-			if attempt > 0 && lastStatus > 0 {
-				WriteError(w, lastStatus, lastErrType, lastErrCode, lastErrMsg)
-				logMsg := lastRawErrMsg
-				if logMsg == "" {
-					logMsg = lastErrMsg
-				}
-				g.recordFailure(ctx, "/v1/responses", "", req.Model, "", "", "", req.Stream, lastStatus, start, logMsg, tel)
+			if lastErr != nil {
+				g.fail(w, r.Context(), lastErr, failOptions{})
 				return
 			}
-			status := writePoolRouteError(w, rErr)
-			g.recordFailure(ctx, "/v1/responses", "", req.Model, "", "", "", req.Stream, status, start, rErr.Error(), tel)
+			g.fail(w, r.Context(), poolRouteError(rErr), failOptions{})
 			return
+		}
+		if sc != nil {
+			sc.setRoute(decision)
 		}
 
 		// One billing admission per user turn: the round that issued function calls
@@ -147,12 +162,16 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 
 		model, _, mErr := g.resolveEnabledModel(ctx, decision.Client, req.Model)
 		if mErr != nil {
-			retry, stCode, errType, errCode, pubMsg, rawMsg := g.handleResolveModelError(ctx, w, "/v1/responses", req.Model, decision, req.Stream, start, tel, explicitAcc, mErr)
+			modelErr, retry := g.classifyModelError(ctx, mErr, explicitAcc, decision)
 			if retry {
 				excluded[decision.Account.ID] = true
-				lastStatus, lastErrType, lastErrCode, lastErrMsg, lastRawErrMsg = stCode, errType, errCode, pubMsg, rawMsg
+				if sc != nil {
+					sc.noteAttempt(modelErr, attemptStart)
+				}
+				lastErr = modelErr
 				continue
 			}
+			g.fail(w, r.Context(), modelErr, failOptions{})
 			return
 		}
 
@@ -163,6 +182,10 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 		tel.ReasoningEffort = resolveRecordedReasoningEffort(reqEffort, model, nil)
 		if strings.TrimSpace(req.Model) == model.ID {
 			tel.RequestedModel = ""
+		}
+		if sc != nil {
+			sc.setUpstream(upstreamAPI, model.ID)
+			sc.setTelemetry(tel)
 		}
 
 		traceparent := ""
@@ -176,28 +199,34 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if !continuedTurn {
-			if status, errType, code, pubMsg, rawReason, ok := g.runPreflightIfEnabled(ctx, decision.Client, model.ID, traceparent); !ok {
+			if pErr := g.runPreflightIfEnabled(ctx, decision.Client, model.ID, traceparent); pErr != nil {
 				if ctx.Err() != nil {
-					g.recordFailure(ctx, "/v1/responses", upstreamAPI, model.ID, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, req.Stream, statusClientClosedRequest, start, ctx.Err().Error(), tel)
+					g.fail(w, r.Context(), newGatewayError("client_disconnected").WithDetail(ctx.Err().Error()), failOptions{Format: failSilent})
 					return
 				}
-				if status == http.StatusUnauthorized {
-					if explicitAcc == "" {
-						g.markAccountExpired(decision.Account.ID, rawReason)
-						excluded[decision.Account.ID] = true
-						lastStatus, lastErrType, lastErrCode, lastErrMsg, lastRawErrMsg = http.StatusServiceUnavailable, "authentication_error", "account_expired", publicMsgAccountExpired, rawReason
-						continue
-					}
-					status = http.StatusServiceUnavailable
-				}
-				if status == http.StatusPaymentRequired && explicitAcc == "" {
-					g.markAccountInsufficient(decision.Account.ID, rawReason)
+				if pErr.UpstreamStatus() == http.StatusUnauthorized && explicitAcc == "" {
+					g.markAccountExpired(decision.Account.ID, pErr.DetailText())
 					excluded[decision.Account.ID] = true
-					lastStatus, lastErrType, lastErrCode, lastErrMsg, lastRawErrMsg = status, errType, code, pubMsg, rawReason
+					if sc != nil {
+						sc.noteAttempt(pErr, attemptStart)
+					}
+					lastErr = eAccountExpired(pErr)
 					continue
 				}
-				WriteError(w, status, errType, code, pubMsg)
-				g.recordFailure(ctx, "/v1/responses", upstreamAPI, model.ID, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, req.Stream, status, start, rawReason, tel)
+				if pErr.UpstreamStatus() == http.StatusPaymentRequired && explicitAcc == "" {
+					g.markAccountInsufficient(decision.Account.ID, pErr.DetailText())
+					excluded[decision.Account.ID] = true
+					if sc != nil {
+						sc.noteAttempt(pErr, attemptStart)
+					}
+					lastErr = pErr
+					continue
+				}
+				status := pErr.Status
+				if status == http.StatusUnauthorized {
+					status = http.StatusServiceUnavailable
+				}
+				g.fail(w, r.Context(), pErr.WithStatus(status), failOptions{})
 				return
 			}
 		}
@@ -221,15 +250,16 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 			payloadMap, question, normErr = ResponsesToChatRequest(&req, model, allItems, effectiveInstr, opts)
 		}
 		if normErr != nil {
-			WriteError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", normErr.Error())
-			g.recordFailure(ctx, "/v1/responses", upstreamAPI, model.ID, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, req.Stream, http.StatusBadRequest, start, normErr.Error(), tel)
+			g.fail(w, r.Context(), normalizeRequestError(normErr), failOptions{})
 			return
 		}
 		tel.ReasoningEffort = resolveRecordedReasoningEffort(reqEffort, model, payloadMap)
+		if sc != nil {
+			sc.setTelemetry(tel)
+		}
 		payloadBytes, err := json.Marshal(payloadMap)
 		if err != nil {
-			WriteError(w, http.StatusInternalServerError, "server_error", "marshal_error", publicMsgMarshalError)
-			g.recordFailure(ctx, "/v1/responses", upstreamAPI, model.ID, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, req.Stream, http.StatusInternalServerError, start, err.Error(), tel)
+			g.fail(w, r.Context(), newGatewayError("marshal_error").WithDetail(err.Error()), failOptions{})
 			return
 		}
 
@@ -250,6 +280,10 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 		if tel.TitlePrompt == "" {
 			tel.TitlePrompt = question
 		}
+		if sc != nil {
+			sc.rememberUpstreamRequest(subPath, payloadBytes, execHdr, traceparent)
+			sc.setTelemetry(tel)
+		}
 		// Track the SciX session itself so direct requests only generate one title.
 		if isNew, err := g.scixSessionNew(ctx, decision.Account.ID, tel.SessionID); err == nil && isNew {
 			tel.FirstTurn = true
@@ -259,56 +293,48 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 		upResp, err := decision.Client.DoSciXLLM(ctx, subPath, payloadBytes, true, execHdr, traceparent)
 		headersCommitted := preKA.Stop()
 		if err != nil {
-			status := classifyStreamErrorStatus(ctx)
-			if ctx.Err() == nil {
-				if headersCommitted {
-					if req.Stream {
-						writeCommittedResponsesSSEError(w, &req, g.exposedModelID(model.ID), "upstream_error", "upstream_transport_error", publicMsgUpstreamTransport)
-					} else {
-						writeCommittedJSONError(w, "upstream_error", "upstream_transport_error", publicMsgUpstreamTransport)
-					}
-				} else {
-					WriteError(w, http.StatusBadGateway, "upstream_error", "upstream_transport_error", publicMsgUpstreamTransport)
-				}
+			if ctx.Err() != nil {
+				g.fail(w, r.Context(), newGatewayError("client_disconnected").WithDetail(ctx.Err().Error()), failOptions{Format: failSilent})
+				return
 			}
-			g.recordFailure(ctx, "/v1/responses", upstreamAPI, model.ID, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, req.Stream, status, start, err.Error(), tel)
+			g.fail(w, r.Context(), classifyTransportError(err), responsesFailOptions(headersCommitted, req.Stream, &req, g.clientModelID(req.Model, model.ID)))
 			return
 		}
 		tel.RequestID = extractUpstreamRequestID(upResp)
+		if sc != nil {
+			sc.setTelemetry(tel)
+		}
 
 		if upResp.StatusCode < 200 || upResp.StatusCode >= 300 {
 			errBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 256*1024))
 			_ = upResp.Body.Close()
+			if sc != nil {
+				sc.captureUpstreamResponse(upResp, errBody)
+			}
+			// Surface the upstream request ID on rejections too, as main did.
+			copyUpstreamRequestID(w, upResp)
 
+			upErr := classifyUpstreamError(upResp.StatusCode, errBody)
 			if explicitAcc == "" && shouldFailoverUpstreamStatus(upResp.StatusCode, errBody) {
-				errTxt := extractUpstreamErrorText(errBody, upResp.StatusCode)
 				if upResp.StatusCode == http.StatusUnauthorized {
-					g.markAccountExpired(decision.Account.ID, errTxt)
-					lastStatus, lastErrType, lastErrCode, lastErrMsg, lastRawErrMsg = http.StatusUnauthorized, "authentication_error", "account_expired", publicMsgAccountExpired, errTxt
+					g.markAccountExpired(decision.Account.ID, upErr.DetailText())
+					upErr = eAccountExpired(upErr)
 				} else {
-					g.markAccountInsufficient(decision.Account.ID, errTxt)
-					lastStatus, lastErrType, lastErrCode, lastErrMsg, lastRawErrMsg = http.StatusPaymentRequired, "insufficient_quota", "insufficient_balance", publicMsgInsufficientBalance, errTxt
+					g.markAccountInsufficient(decision.Account.ID, upErr.DetailText())
+					upErr = eInsufficientBalance(upErr)
 				}
 				if !headersCommitted {
 					excluded[decision.Account.ID] = true
+					if sc != nil {
+						sc.noteAttempt(upErr, attemptStart)
+					}
+					lastErr = upErr
 					continue
 				}
 			}
 
-			if headersCommitted {
-				errType, code, pubMsg, rawDetail := extractCommittedErrorParts(upResp.StatusCode, errBody)
-				if req.Stream {
-					writeCommittedResponsesSSEError(w, &req, g.exposedModelID(model.ID), errType, code, pubMsg)
-				} else {
-					writeCommittedJSONError(w, errType, code, pubMsg)
-				}
-				g.recordFailure(ctx, "/v1/responses", upstreamAPI, model.ID, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, req.Stream, upResp.StatusCode, start, rawDetail, tel)
-				return
-			}
-
-			copyUpstreamRequestID(w, upResp)
-			rawDetail := forwardUpstreamError(w, upResp.StatusCode, errBody)
-			g.recordFailure(ctx, "/v1/responses", upstreamAPI, model.ID, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, req.Stream, upResp.StatusCode, start, rawDetail, tel)
+			// Echo the ID the caller used so an aliased model stays consistent.
+			g.fail(w, r.Context(), upErr, responsesFailOptions(headersCommitted, req.Stream, &req, g.clientModelID(req.Model, model.ID)))
 			return
 		}
 
@@ -326,19 +352,41 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	WriteError(w, lastStatus, lastErrType, lastErrCode, lastErrMsg)
-	logMsg := lastRawErrMsg
-	if logMsg == "" {
-		logMsg = lastErrMsg
+	if lastErr == nil {
+		lastErr = newGatewayError("routing_error")
 	}
-	g.recordFailure(ctx, "/v1/responses", "", req.Model, "", "", "", req.Stream, lastStatus, start, logMsg, baseTel)
+	g.fail(w, r.Context(), lastErr, failOptions{})
+}
+
+// responsesCommittedFormat picks the writer shape for /v1/responses, which uses
+// the response.failed event instead of a chat-style SSE error chunk.
+func responsesCommittedFormat(committed, stream bool) failFormat {
+	if !committed {
+		return failJSON
+	}
+	if stream {
+		return failResponsesSSE
+	}
+	return failCommittedJSON
+}
+
+// responsesFailOptions builds the writer options, keeping the caller's request
+// and the published model ID on committed stream failures so the synthesized
+// response.failed event mirrors what the caller sent.
+func responsesFailOptions(committed, stream bool, req *ResponsesRequest, modelID string) failOptions {
+	opts := failOptions{Format: responsesCommittedFormat(committed, stream)}
+	if opts.Format == failResponsesSSE {
+		opts.ResponsesReq = req
+		opts.ModelID = modelID
+	}
+	return opts
 }
 
 func (g *Gateway) handleGetResponse(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
 	rec, ok := g.respDir.Get(id)
 	if !ok || rec.Response == nil {
-		WriteError(w, http.StatusNotFound, "invalid_request_error", "response_not_found", fmt.Sprintf("Response %q not found", id))
+		g.fail(w, r.Context(), newGatewayError("response_not_found").WithMessage(fmt.Sprintf("Response %q not found", id)), failOptions{})
 		return
 	}
 	// The record stores the canonical model; a client that reads it back must keep seeing
@@ -350,7 +398,7 @@ func (g *Gateway) handleGetResponse(w http.ResponseWriter, r *http.Request) {
 func (g *Gateway) handleDeleteResponse(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
 	if !g.respDir.Delete(id) {
-		WriteError(w, http.StatusNotFound, "invalid_request_error", "response_not_found", fmt.Sprintf("Response %q not found", id))
+		g.fail(w, r.Context(), newGatewayError("response_not_found").WithMessage(fmt.Sprintf("Response %q not found", id)), failOptions{})
 		return
 	}
 	WriteJSON(w, http.StatusOK, map[string]any{
@@ -364,7 +412,7 @@ func (g *Gateway) handleGetResponseInputItems(w http.ResponseWriter, r *http.Req
 	id := pathParam(r, "id")
 	rec, ok := g.respDir.Get(id)
 	if !ok {
-		WriteError(w, http.StatusNotFound, "invalid_request_error", "response_not_found", fmt.Sprintf("Response %q not found", id))
+		g.fail(w, r.Context(), newGatewayError("response_not_found").WithMessage(fmt.Sprintf("Response %q not found", id)), failOptions{})
 		return
 	}
 	items := rec.InputItems

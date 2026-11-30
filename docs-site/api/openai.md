@@ -22,6 +22,33 @@
 - **SciMaster 系统提示词开关（默认开启）**：默认对主模型自动前置 Bohrium 桌面客户端原生 `SciMaster` 系统提示词（`title`/`summary`/`vision` 辅助模型与调用方已自带 `You are SciMaster` 前缀的请求不重复注入；`vision` 在桌面客户端中以 `purpose: "read_image"` 运行并使用独立短提示词），可在 Web 控制台「03 OpenAI 网关」或通过 `BOHRIUM_GATEWAY_SCIMASTER_PROMPT=false` 一键关闭以纯透传原始 Prompt。
 - **原生兼容性规范化**：遵循客户端 `chat_completions` / `responses` 兼容规则（Chat 模式将 `developer` 规范化为 `system`、合并 `max_completion_tokens` 到 `max_tokens`、剥离 `store`；Responses 模式将系统提示词放进 `input[0]` 并附带 `prompt_cache_key` 与 `store: false`；函数工具默认补齐 `strict: false`；自动将推理强度 `reasoning_effort` 映射至目标模型支持的档位并过滤上游 `: heartbeat` 心跳注释）。
 
+## 错误来源、错误码与失败取证
+
+每个 `/v1/*` 错误响应都在标准 OpenAI 信封内标注失败发生的环节，调用方无需登录控制台即可判断应当修改请求、调整网关配置还是等待上游恢复。
+
+- **响应信封**：`error` 对象在 `message`、`type`、`code` 之外新增 `origin`、`stage`、`request_id`、`upstream_status` 四个字段（`upstream_status` 仅在上游确有状态码时出现，否则整个字段省略）；`message` 以 `[client]`、`[club-auto]`、`[upstream]` 前缀开头，即使只被复制到工单或截图也不会丢失来源。
+  ```json
+  {
+    "error": {
+      "message": "[club-auto] model \"dspro-high\" does not support image inputs; use a vision-capable model (param: messages[0].content[1])",
+      "type": "invalid_request_error",
+      "param": "messages[0].content[1]",
+      "code": "unsupported_input_modality",
+      "origin": "club-auto",
+      "stage": "validate",
+      "request_id": "req_9f2c7a1b4e60"
+    }
+  }
+  ```
+- **`origin`（谁的问题）**：`client` 表示调用方请求本身不符合要求（无效或过期 Key、限流、额度耗尽、JSON 非法、超出体积、Key 白名单不含该模型、主动断连）；`club-auto` 表示网关本地判断或本地故障（能力校验、参数不支持、协议转换、路由池为空、模型被管理员关闭、本地存储、未预期缺陷）；`upstream` 表示上游服务或到上游的链路（模型目录、计费预检、DNS/TLS/连接、上游非 2xx、流中断）。
+- **`stage`（哪一步）**：`ingress`｜`decode`｜`admission`｜`model`｜`validate`｜`translate`｜`catalog`｜`preflight`｜`transport`｜`upstream_response`｜`stream`｜`storage`｜`internal`，与上表一一对应，便于按环节定位。
+- **响应头**：所有响应携带 `X-Request-Id`（本站请求 ID，与用量记录行 ID 一致，且始终指向最终尝试那一行）；未提交响应体的错误额外携带 `X-Bohrium-Error-Origin`、`X-Bohrium-Error-Stage`、`X-Bohrium-Error-Code`——流式响应已开始后发生的错误无法再补写响应头，只能通过流内的错误帧与 `error.request_id` 关联；上游返回的请求 ID 经白名单过滤后通过 `X-Upstream-Request-Id` 单独透传（上游拒绝时同样透传），不覆盖本站 ID。
+- **未知端点与错误方法**：`/v1/*` 下的未知路径返回 `404`（`code = "unsupported_endpoint"`），不支持的方法返回 `405`（`code = "method_not_allowed"`），两者同样是标准错误信封并带来源标注。
+- **与旧版的错误码差异**：除下文列出的补充外，原有 `code` 取值保持不变；仅两处因需要区分来源而拆分为新码——上游 `429` 记为 `upstream_rate_limited`（原为 `rate_limit_exceeded`，该码现在专指调用方限流），上游 `413` 记为 `upstream_payload_too_large`。上游 `422` 仍返回 `422`。
+- **脱敏边界不变**：上游 URL、主机、IP、端口、服务品牌词与原始报文仍不会出现在对客响应中；上游 4xx 也一律使用固定文案，原始原因只写入服务端用量记录。
+- **失败取证**：失败请求按 `gateway.errorCapture` 策略留存证据（默认 `full`），包含入站请求结构摘要与脱敏后的请求体、发往上游的载荷摘要、上游响应原文（截断 16 KiB）、以及多次故障转移的完整失败链路；单次失败的证据总量受 `gateway.errorCaptureMaxBytes`（默认 256 KiB）约束，图片与内联二进制（data URI、`b64_json`、`file_data`、`source.data` 等）会被替换为 `[image: <mime> <bytes>]` / `[binary: <bytes>]` 摘要，查询串中的凭据参数同样被替换，`Authorization` 永不落库。记录保存在 SQLite `gateway_error_events` 表（最多 20000 行），按 `gateway.errorCaptureRetentionDays`（默认 14 天）清理，可通过控制台「详细使用记录」详情面板或 `GET /api/gateway/analytics/error/{requestId}` 查看。
+- **失败计次口径**：一次调用只产生一条"根"记录（`X-Request-Id` 指向它）；`/v1/images/generations` 与 `/v1/search` 的故障转移会为被放弃的账号另记一行（`request_group` 相同、`attempt_index` 为各自序号），这些行标记为不计入密钥累计用量，只用于该轮次的结算与排障。上游在 `200` 流中返回的错误事件（SSE `error` 块、`response.failed`）同样记为失败，不会显示为成功。
+- **控制台视图**：用量记录表新增「来源 / 错误码」列与来源、环节筛选；详情面板给出错误来源、环节、错误码、上游状态、对客消息、内部详情、请求快照与失败链路时间线。管理端「控制台调试」请求额外附带 `error.debug`（含内部详情与整条尝试链），外部调用方永远拿不到该字段。
 ## 模型 ID 映射（对外重命名）
 
 模型目录中的每个模型都可以配置一个**对外模型 ID**，用于把上游的短 ID 换成可读名称，例如把 `dsflash-high` 对外发布为 `DeepSeek-V4.1-Flash`：
@@ -35,6 +62,8 @@
 - 配置持久化在 `data/config.json` 的 `gateway.modelAliases`（`{"<原模型 ID>": "<对外模型 ID>"}`），也可直接编辑；手工编辑时若出现同一映射名被多个模型占用，网关按键名排序保留确定的一条并丢弃其余条目（API 写入则返回 `409`），因此控制台写入与直接改文件的结果始终可预测。`/v1/images/generations` 与 `/v1/search` 使用固定服务模型，不参与该映射。
 
 ## 双向跨协议桥接
+
+
 
 Bohrium 上游对不同模型限定了原生端点：
 - 主力模型（`dspro-high`、`dsflash-high`、`kimi-k3`、`kimi-k3.1-pro`、`standard`、`advanced`）原生使用 `/chat/completions`。

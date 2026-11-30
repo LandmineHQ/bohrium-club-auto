@@ -113,6 +113,9 @@ func (s *Server) handleGatewayAnalyticsLogs(w http.ResponseWriter, r *http.Reque
 		AccountID: strings.TrimSpace(q.Get("accountId")),
 		Status:    strings.TrimSpace(q.Get("status")),
 		Stream:    strings.TrimSpace(q.Get("stream")),
+		Origin:    strings.TrimSpace(q.Get("origin")),
+		Stage:     strings.TrimSpace(q.Get("stage")),
+		Code:      strings.TrimSpace(q.Get("code")),
 		Query:     strings.TrimSpace(q.Get("q")),
 		Timezone:  cfg.Schedule.Timezone,
 		Now:       time.Now().UTC(),
@@ -150,6 +153,44 @@ func (s *Server) handleGatewayAnalyticsLogs(w http.ResponseWriter, r *http.Reque
 	})
 }
 
+// handleGatewayErrorEvent returns the retained diagnostics (request snapshot,
+// upstream payload/response, failover chain) for one failed gateway request.
+func (s *Server) handleGatewayErrorEvent(w http.ResponseWriter, r *http.Request) {
+	requestID := pathParam(r, "requestId")
+	ev, ok := s.gateway.ErrorEvent(requestID)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"ok":    false,
+			"error": "该请求未留存错误详情（可能未失败、已过保留期或被清理）",
+		})
+		return
+	}
+	rawJSON := func(s string) any {
+		if s == "" {
+			return nil
+		}
+		var v any
+		if json.Unmarshal([]byte(s), &v) != nil {
+			return s
+		}
+		return v
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true,
+		"event": map[string]any{
+			"requestId": ev.RequestID,
+			"createdAt": ev.CreatedAt,
+			"origin":    ev.Origin,
+			"stage":     ev.Stage,
+			"code":      ev.Code,
+		},
+		"request":          rawJSON(ev.RequestJSON),
+		"upstreamRequest":  rawJSON(ev.UpstreamRequestJSON),
+		"upstreamResponse": rawJSON(ev.UpstreamResponseText),
+		"attempts":         rawJSON(ev.AttemptChainJSON),
+	})
+}
+
 func (s *Server) handleGatewayPurgeAnalytics(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ClearAll bool `json:"clearAll"`
@@ -167,6 +208,13 @@ func (s *Server) handleGatewayPurgeAnalytics(w http.ResponseWriter, r *http.Requ
 			retDays = config.DefaultAnalyticsRetentionDays
 		}
 		purged, err = s.store.PurgeExpiredGatewayUsage(time.Now().UTC(), retDays)
+		if err == nil {
+			capDays := s.cfg.Get().Gateway.ErrorCaptureRetentionDays
+			if capDays <= 0 {
+				capDays = config.DefaultErrorCaptureRetentionDays
+			}
+			_, _ = s.store.PurgeExpiredErrorEvents(time.Now().UTC(), capDays)
+		}
 	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
@@ -270,6 +318,9 @@ func (s *Server) handleGatewayPlayground(w http.ResponseWriter, r *http.Request)
 	b, _ := json.Marshal(reqPayload)
 	subCtx := context.WithValue(r.Context(), chi.RouteCtxKey, nil)
 	subCtx = openai.WithCallerKeyIdentity(subCtx, "playground", "控制台调试")
+	// The console is admin-authenticated, so failures may carry internal detail
+	// that external /v1/* callers never receive.
+	subCtx = openai.WithExposeDebug(subCtx)
 	if strings.TrimSpace(body.AccountID) != "" {
 		subCtx = openai.WithExplicitAccountID(subCtx, body.AccountID)
 	}

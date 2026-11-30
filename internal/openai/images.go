@@ -105,16 +105,19 @@ func decodeImageGenerationRequest(body []byte) (imageGenerationRequest, error) {
 func (g *Gateway) handleImageGenerations(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 	if err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_request_error", "read_error", "Failed to read request body")
+		g.fail(w, r.Context(), newGatewayError("read_error").WithDetail(err.Error()), failOptions{})
 		return
 	}
 	if len(body) > maxRequestBodyBytes {
-		WriteError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "payload_too_large", "Request payload exceeds 32 MiB limit")
+		g.fail(w, r.Context(), newGatewayError("payload_too_large"), failOptions{})
 		return
+	}
+	if sc := scopeFrom(r.Context()); sc != nil {
+		sc.rememberInbound(r, body)
 	}
 	req, err := decodeImageGenerationRequest(body)
 	if err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_request_error", "invalid_image_request", err.Error())
+		g.fail(w, r.Context(), newGatewayError("invalid_image_request").WithMessage(err.Error()).WithDetail(err.Error()), failOptions{})
 		return
 	}
 	// response_format is a local compatibility option. The native desktop client
@@ -124,8 +127,11 @@ func (g *Gateway) handleImageGenerations(w http.ResponseWriter, r *http.Request)
 		"quality": req.Quality, "background": req.Background, "output_format": req.OutputFormat,
 	})
 	if err != nil {
-		WriteError(w, http.StatusInternalServerError, "server_error", "marshal_error", publicMsgMarshalError)
+		g.fail(w, r.Context(), newGatewayError("marshal_error").WithDetail(err.Error()), failOptions{})
 		return
+	}
+	if sc := scopeFrom(r.Context()); sc != nil {
+		sc.rememberUpstreamRequest("/images/generations", payload, "", "")
 	}
 	g.serveNativeService(w, r, nativeServiceCall{
 		Model: req.Model, Question: req.Prompt, Purpose: "generate_image",

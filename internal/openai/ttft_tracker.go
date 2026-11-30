@@ -235,10 +235,35 @@ func (t *ttftTrackingReader) FirstTokenMs(start time.Time) int64 {
 	return ms
 }
 
+// safeUpstreamRequestID accepts only opaque identifier characters so an upstream
+// header cannot be used to smuggle a URL, brand token, or injected value into a
+// client response.
+func safeUpstreamRequestID(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" || len(v) > 128 {
+		return ""
+	}
+	for _, r := range v {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '-', r == '_', r == '.', r == ':':
+		default:
+			return ""
+		}
+	}
+	return v
+}
+
+// copyUpstreamRequestID exposes the upstream request ID without clobbering the
+// gateway's own X-Request-Id, which is the key into gateway_usage_logs.
 func copyUpstreamRequestID(w http.ResponseWriter, resp *http.Response) {
+	if w == nil || resp == nil {
+		return
+	}
 	for _, h := range []string{"X-Request-Id", "Openai-Request-Id"} {
-		if v := strings.TrimSpace(resp.Header.Get(h)); v != "" {
-			w.Header().Set(h, v)
+		if v := safeUpstreamRequestID(resp.Header.Get(h)); v != "" {
+			w.Header().Set("X-Upstream-Request-Id", v)
+			return
 		}
 	}
 }

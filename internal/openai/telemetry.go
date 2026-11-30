@@ -1,7 +1,6 @@
 package openai
 
 import (
-	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -160,20 +159,6 @@ func executionIDs(header, fallbackRunID string) (runID, sessionID, callID string
 		runID = strings.TrimSpace(fallbackRunID)
 	}
 	return runID, sessionID, callID
-}
-
-func (g *Gateway) recordFailure(ctx context.Context, endpoint, upstreamAPI, model, accID, accLabel, routeMode string, stream bool, status int, start time.Time, errMsg string, tel reqTelemetry) {
-	keyID, keyName := apiKeyIdentityFromCtx(ctx)
-	reqModel := tel.RequestedModel
-	if reqModel == model {
-		reqModel = ""
-	}
-	tel.RequestedModel = reqModel
-	entry := buildLogEntry(keyID, keyName, endpoint, upstreamAPI, model, nil, stream, status, start, 0, UsageMetrics{}, errMsg, tel)
-	entry.AccountID = accID
-	entry.AccountLabel = accLabel
-	entry.RoutingMode = routeMode
-	g.respDir.RecordRequest(entry)
 }
 
 // effectivePreflightMode labels how admission was handled for one upstream call.

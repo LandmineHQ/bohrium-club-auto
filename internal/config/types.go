@@ -121,6 +121,49 @@ type GatewayConfig struct {
 	SessionTitle *bool `json:"sessionTitle,omitempty"`
 	// Traces uploads one OTLP span packet per served request. Absent means enabled.
 	Traces *bool `json:"otlpTraces,omitempty"`
+	// ErrorCapture selects how much of a failed request is retained: "full"
+	// (default, redacted request/upstream bodies), "summary" (structure only),
+	// or "off".
+	ErrorCapture string `json:"errorCapture,omitempty"`
+	// ErrorCaptureMaxBytes caps one stored capture. Absent means 256 KiB.
+	ErrorCaptureMaxBytes int `json:"errorCaptureMaxBytes,omitempty"`
+	// ErrorCaptureRetentionDays purges retained captures. Absent means 14 days.
+	ErrorCaptureRetentionDays int `json:"errorCaptureRetentionDays,omitempty"`
+}
+
+// DefaultErrorCaptureMaxBytes bounds one stored failed-request capture.
+const DefaultErrorCaptureMaxBytes = 256 * 1024
+
+// DefaultErrorCaptureRetentionDays bounds how long failed-request captures live.
+const DefaultErrorCaptureRetentionDays = 14
+
+// ErrorCaptureMode returns the normalized capture policy. An empty value keeps
+// the historical default of storing full redacted evidence for failures.
+func (g GatewayConfig) ErrorCaptureMode() string {
+	switch strings.ToLower(strings.TrimSpace(g.ErrorCapture)) {
+	case "off":
+		return "off"
+	case "summary":
+		return "summary"
+	default:
+		return "full"
+	}
+}
+
+// ErrorCaptureLimit returns the per-request evidence budget in bytes.
+func (g GatewayConfig) ErrorCaptureLimit() int {
+	if g.ErrorCaptureMaxBytes > 0 {
+		return g.ErrorCaptureMaxBytes
+	}
+	return DefaultErrorCaptureMaxBytes
+}
+
+// ErrorCaptureTTLDays returns how long failed-request evidence is retained.
+func (g GatewayConfig) ErrorCaptureTTLDays() int {
+	if g.ErrorCaptureRetentionDays > 0 {
+		return g.ErrorCaptureRetentionDays
+	}
+	return DefaultErrorCaptureRetentionDays
 }
 
 // TracesEnabled reports whether OTLP trace uploads are enabled.

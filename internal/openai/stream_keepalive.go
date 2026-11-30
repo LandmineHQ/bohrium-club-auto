@@ -218,52 +218,37 @@ func beginNonStreamJSONKeepalive(ctx context.Context, w http.ResponseWriter, int
 	return startKeepalive(ctx, newSyncKeepaliveWriter(w), interval, " ")
 }
 
-func writeCommittedJSONError(w http.ResponseWriter, errType, code, message string) {
-	var codeVal any
-	if code != "" {
-		codeVal = code
+// writeErrorEnvelope writes an OpenAI error envelope, either as a fresh response
+// or appended to an already committed non-streaming body.
+func writeErrorEnvelope(w http.ResponseWriter, status int, detail ErrorDetail, committed bool) {
+	if !committed {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(status)
 	}
-	_ = json.NewEncoder(w).Encode(ErrorEnvelope{
-		Error: ErrorDetail{
-			Message: message,
-			Type:    errType,
-			Param:   nil,
-			Code:    codeVal,
-		},
-	})
-	flushWriter(w)
+	_ = json.NewEncoder(w).Encode(ErrorEnvelope{Error: detail})
+	if committed {
+		flushWriter(w)
+	}
 }
 
-func writeCommittedChatSSEError(w http.ResponseWriter, errType, code, message string) {
-	var codeVal any
-	if code != "" {
-		codeVal = code
-	}
-	b, _ := json.Marshal(ErrorEnvelope{
-		Error: ErrorDetail{
-			Message: message,
-			Type:    errType,
-			Param:   nil,
-			Code:    codeVal,
-		},
-	})
+// writeChatSSEError terminates a committed chat stream with a classified error.
+func writeChatSSEError(w http.ResponseWriter, detail ErrorDetail) {
+	b, _ := json.Marshal(ErrorEnvelope{Error: detail})
 	_, _ = io.WriteString(w, "data: "+string(b)+"\n\ndata: [DONE]\n\n")
 	flushWriter(w)
 }
 
-func writeCommittedResponsesSSEError(w http.ResponseWriter, req *ResponsesRequest, modelID, errType, code, message string) {
+// writeResponsesSSEError terminates a committed Responses stream with a
+// response.failed event carrying the classified error.
+func writeResponsesSSEError(w http.ResponseWriter, req *ResponsesRequest, modelID string, detail ErrorDetail) {
+	if req == nil {
+		req = &ResponsesRequest{}
+	}
 	now := time.Now().UTC().Unix()
 	failedResp := buildResponseEnvelope(RandomID("resp_"), modelID, now, &now, "failed", nil, []map[string]any{}, nil, req)
-	var codeVal any
-	if code != "" {
-		codeVal = code
-	}
-	failedResp.Error = &ErrorDetail{
-		Message: message,
-		Type:    errType,
-		Param:   nil,
-		Code:    codeVal,
-	}
+	failed := detail
+	failedResp.Error = &failed
 	b, _ := json.Marshal(map[string]any{
 		"type":            "response.failed",
 		"sequence_number": 0,

@@ -64,6 +64,19 @@ type RequestLogEntry struct {
 	PhotonCost       float64          `json:"photonCost,omitempty"`
 	PhotonState      string           `json:"photonState,omitempty"`
 	Error            string           `json:"error,omitempty"`
+	// ErrorOrigin/Stage/Code classify a failure: who failed, at which step, and
+	// with which stable code. Empty for successful requests.
+	ErrorOrigin    string `json:"errorOrigin,omitempty"`
+	ErrorStage     string `json:"errorStage,omitempty"`
+	ErrorCode      string `json:"errorCode,omitempty"`
+	UpstreamStatus int    `json:"upstreamStatus,omitempty"`
+	UpstreamCode   string `json:"upstreamCode,omitempty"`
+	// RequestGroup links failover attempts of one caller request.
+	RequestGroup string `json:"requestGroup,omitempty"`
+	AttemptIndex int    `json:"attemptIndex,omitempty"`
+	// Uncounted marks a rejection decided before routing so it does not
+	// contribute to per-key usage totals.
+	Uncounted bool `json:"uncounted,omitempty"`
 }
 
 // StatsSnapshot summarizes gateway traffic since server boot.
@@ -190,6 +203,9 @@ func (rs *ResponseStore) FindItemByID(itemID string) (map[string]any, bool) {
 
 // RecordRequest updates in-memory gateway metrics and recent request ring buffer.
 func (rs *ResponseStore) RecordRequest(entry RequestLogEntry) {
+	if rs == nil {
+		return
+	}
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	if entry.Timestamp.IsZero() {
@@ -263,11 +279,51 @@ func (rs *ResponseStore) RecordRequest(entry RequestLogEntry) {
 			PhotonState:      entry.PhotonState,
 			PhotonCurrency:   photonCurrencyFor(entry.PhotonState),
 			Error:            entry.Error,
+			ErrorOrigin:      entry.ErrorOrigin,
+			ErrorStage:       entry.ErrorStage,
+			ErrorCode:        entry.ErrorCode,
+			UpstreamStatus:   entry.UpstreamStatus,
+			UpstreamCode:     entry.UpstreamCode,
+			RequestGroup:     entry.RequestGroup,
+			AttemptIndex:     entry.AttemptIndex,
+			Uncounted:        entry.Uncounted,
 		})
 	}
 	if rs.onRecorded != nil {
 		rs.onRecorded(entry)
 	}
+}
+
+// RecordErrorEvent persists the diagnostic artifacts of a failed request.
+func (rs *ResponseStore) RecordErrorEvent(ev store.GatewayErrorEvent) {
+	if rs == nil || rs.db == nil {
+		return
+	}
+	_ = rs.db.RecordErrorEvent(ev)
+}
+
+// ErrorEvent returns the stored diagnostics for a request, if retained.
+func (rs *ResponseStore) ErrorEvent(requestID string) (*store.GatewayErrorEvent, bool) {
+	if rs == nil || rs.db == nil {
+		return nil, false
+	}
+	return rs.db.GetErrorEvent(requestID)
+}
+
+// ErrorEvent returns the retained diagnostics of one failed gateway request.
+func (g *Gateway) ErrorEvent(requestID string) (*store.GatewayErrorEvent, bool) {
+	if g == nil || g.respDir == nil {
+		return nil, false
+	}
+	return g.respDir.ErrorEvent(requestID)
+}
+
+// PurgeErrorEvents drops error artifacts older than retentionDays.
+func (rs *ResponseStore) PurgeErrorEvents(now time.Time, retentionDays int) (int64, error) {
+	if rs == nil || rs.db == nil {
+		return 0, nil
+	}
+	return rs.db.PurgeExpiredErrorEvents(now, retentionDays)
 }
 
 // photonCurrencyFor keeps the persisted currency column consistent with state.

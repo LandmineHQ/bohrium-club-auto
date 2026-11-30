@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -28,7 +29,25 @@ import (
 // Version is overridden at build time via -ldflags "-X main.Version=...".
 var Version = "dev"
 
+// setupStructuredLogging installs a JSON slog handler so gateway failures are
+// machine-parsable in container logs. Level comes from BOHRIUM_LOG_LEVEL
+// (debug|info|warn|error), defaulting to info.
+func setupStructuredLogging() {
+	level := slog.LevelInfo
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("BOHRIUM_LOG_LEVEL"))) {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn", "warning":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	}
+	handler := slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level})
+	slog.SetDefault(slog.New(handler))
+}
+
 func main() {
+	setupStructuredLogging()
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "version", "--version", "-v":

@@ -136,13 +136,36 @@ export function PlaygroundPanel({
 
       if (!res.ok) {
         const errData = (await res.json().catch(() => ({}))) as {
-          error?: string | { message?: string }
+          error?:
+            | string
+            | {
+                message?: string
+                origin?: string
+                stage?: string
+                code?: string
+                request_id?: string
+                upstream_status?: number
+                debug?: { detail?: string }
+              }
         }
+        const detail = typeof errData.error === "object" ? errData.error : undefined
         const msg =
-          (typeof errData.error === "object" ? errData.error?.message : errData.error) ||
+          detail?.message ||
+          (typeof errData.error === "string" ? errData.error : "") ||
           `HTTP ${res.status}`
+        // 明确展示失败环节：club-auto 本地拦截 / upstream 上游拒绝 / client 调用方问题。
+        const tags = [
+          detail?.origin ? `来源 ${detail.origin}` : "",
+          detail?.stage ? `环节 ${detail.stage}` : "",
+          detail?.code ? `错误码 ${detail.code}` : "",
+          detail?.upstream_status ? `上游 HTTP ${detail.upstream_status}` : "",
+          detail?.request_id ? `请求 ID ${detail.request_id}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
         setStatusBadge(`失败 (HTTP ${res.status})`)
-        setAnswer(msg)
+        setAnswer(tags ? `${msg}\n\n${tags}` : msg)
+        setReasoning(detail?.debug?.detail ? `内部诊断：${detail.debug.detail}` : "")
         toast.error("调试请求失败: " + msg)
         return
       }

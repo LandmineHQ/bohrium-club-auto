@@ -78,52 +78,33 @@ func (e *modelNotFoundError) Error() string {
 	return e.msg
 }
 
-func (g *Gateway) handleResolveModelError(
-	ctx context.Context,
-	w http.ResponseWriter,
-	endpoint string,
-	requestedModel string,
-	decision *RouteDecision,
-	stream bool,
-	start time.Time,
-	tel reqTelemetry,
-	explicitAcc string,
-	mErr error,
-) (retryAccount bool, status int, errType, errCode, publicMsg, rawErrMsg string) {
+// classifyModelError turns a model-resolution failure into a classified error.
+// It reports whether the account should be excluded and the request retried.
+func (g *Gateway) classifyModelError(ctx context.Context, mErr error, explicitAcc string, decision *RouteDecision) (*GatewayError, bool) {
 	if ctx.Err() != nil {
-		g.recordFailure(ctx, endpoint, "", requestedModel, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, stream, statusClientClosedRequest, start, ctx.Err().Error(), tel)
-		return false, statusClientClosedRequest, "", "", "", ctx.Err().Error()
+		return newGatewayError("client_disconnected").WithDetail(ctx.Err().Error()), false
 	}
 	var notAllowedErr *modelNotAllowedError
 	if errors.As(mErr, &notAllowedErr) {
-		WriteError(w, http.StatusForbidden, "invalid_request_error", "model_not_allowed", notAllowedErr.Error())
-		g.recordFailure(ctx, endpoint, "", requestedModel, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, stream, http.StatusForbidden, start, notAllowedErr.Error(), tel)
-		return false, http.StatusForbidden, "invalid_request_error", "model_not_allowed", notAllowedErr.Error(), notAllowedErr.Error()
+		return newGatewayError("model_not_allowed").WithMessage(notAllowedErr.Error()).WithDetail(notAllowedErr.Error()), false
 	}
 	var disErr *modelDisabledError
 	if errors.As(mErr, &disErr) {
-		WriteError(w, http.StatusForbidden, "invalid_request_error", "model_disabled", disErr.Error())
-		g.recordFailure(ctx, endpoint, "", requestedModel, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, stream, http.StatusForbidden, start, disErr.Error(), tel)
-		return false, http.StatusForbidden, "invalid_request_error", "model_disabled", disErr.Error(), disErr.Error()
+		return newGatewayError("model_disabled").WithMessage(disErr.Error()).WithDetail(disErr.Error()), false
 	}
 	var notFoundErr *modelNotFoundError
 	if errors.As(mErr, &notFoundErr) {
-		WriteError(w, http.StatusBadRequest, "invalid_request_error", "model_not_found", notFoundErr.Error())
-		g.recordFailure(ctx, endpoint, "", requestedModel, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, stream, http.StatusBadRequest, start, notFoundErr.Error(), tel)
-		return false, http.StatusBadRequest, "invalid_request_error", "model_not_found", notFoundErr.Error(), notFoundErr.Error()
+		return newGatewayError("model_not_found").WithMessage(notFoundErr.Error()).WithDetail(notFoundErr.Error()), false
 	}
 	if isAuthErrorText(mErr.Error()) {
-		if explicitAcc == "" {
+		if decision != nil {
 			g.markAccountExpired(decision.Account.ID, mErr.Error())
-			return true, http.StatusServiceUnavailable, "authentication_error", "account_expired", publicMsgAccountExpired, mErr.Error()
 		}
-		WriteError(w, http.StatusServiceUnavailable, "authentication_error", "account_expired", publicMsgAccountExpired)
-		g.recordFailure(ctx, endpoint, "", requestedModel, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, stream, http.StatusServiceUnavailable, start, mErr.Error(), tel)
-		return false, http.StatusServiceUnavailable, "authentication_error", "account_expired", publicMsgAccountExpired, mErr.Error()
+		e := newGatewayError("account_expired").WithDetail(mErr.Error()).WithStatus(http.StatusServiceUnavailable)
+		e.WithUpstream(UpstreamFailure{Status: http.StatusUnauthorized, Detail: mErr.Error()})
+		return e, explicitAcc == ""
 	}
-	WriteError(w, http.StatusBadGateway, "upstream_error", "catalog_unavailable", publicMsgCatalogUnavailable)
-	g.recordFailure(ctx, endpoint, "", requestedModel, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, stream, http.StatusBadGateway, start, mErr.Error(), tel)
-	return false, http.StatusBadGateway, "upstream_error", "catalog_unavailable", publicMsgCatalogUnavailable, mErr.Error()
+	return newGatewayError("catalog_unavailable").WithDetail(mErr.Error()), false
 }
 
 // IsModelEnabled reports whether m is active on the OpenAI-compatible gateway.
@@ -364,14 +345,15 @@ func (g *Gateway) handleListModels(w http.ResponseWriter, r *http.Request) {
 
 	cli, _, err := g.router.SelectCatalogClient(false)
 	if err != nil {
-		writePoolRouteError(w, err)
+		g.fail(w, r.Context(), poolRouteError(err), failOptions{})
 		return
 	}
 	cat, err := cli.GetSciXModelCatalog(ctx, force)
 	if err != nil {
-		WriteError(w, http.StatusBadGateway, "upstream_error", "catalog_unavailable", publicMsgCatalogUnavailable)
+		g.fail(w, r.Context(), newGatewayError("catalog_unavailable").WithDetail(err.Error()), failOptions{})
 		return
 	}
+
 	WriteJSON(w, http.StatusOK, g.BuildOpenAIModelListForKey(r.Context(), cat))
 }
 
@@ -382,27 +364,19 @@ func (g *Gateway) handleGetModel(w http.ResponseWriter, r *http.Request) {
 
 	cli, _, err := g.router.SelectCatalogClient(false)
 	if err != nil {
-		writePoolRouteError(w, err)
+		g.fail(w, r.Context(), poolRouteError(err), failOptions{})
 		return
 	}
 	m, _, err := g.resolveEnabledModel(ctx, cli, id)
 	if err != nil {
-		var notAllowedErr *modelNotAllowedError
-		if errors.As(err, &notAllowedErr) {
-			WriteError(w, http.StatusNotFound, "invalid_request_error", "model_not_allowed", notAllowedErr.Error())
-			return
+		e, _ := g.classifyModelError(ctx, err, "", nil)
+		// Model lookup failures on GET /v1/models/{id} are reported as 404 unless
+		// the catalog itself was unreachable.
+		switch e.Code {
+		case "model_not_allowed", "model_disabled", "model_not_found":
+			e.WithStatus(http.StatusNotFound)
 		}
-		var disErr *modelDisabledError
-		if errors.As(err, &disErr) {
-			WriteError(w, http.StatusNotFound, "invalid_request_error", "model_disabled", disErr.Error())
-			return
-		}
-		var notFoundErr *modelNotFoundError
-		if errors.As(err, &notFoundErr) {
-			WriteError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", notFoundErr.Error())
-			return
-		}
-		WriteError(w, http.StatusBadGateway, "upstream_error", "catalog_unavailable", publicMsgCatalogUnavailable)
+		g.fail(w, r.Context(), e, failOptions{})
 		return
 	}
 	WriteJSON(w, http.StatusOK, g.toOpenAIModelView(m))

@@ -572,6 +572,106 @@ export interface GatewayUsageLogItem {
   photonState?: "pending" | "priced" | "settled" | "unknown" | "shared"
   photonCurrency?: "PHOTON"
   error?: string
+  /** 错误来源：调用方(client) / 网关(club-auto) / 上游(upstream)。 */
+  errorOrigin?: "client" | "club-auto" | "upstream" | ""
+  /** 失败所在环节，如 validate / preflight / transport / upstream_response。 */
+  errorStage?: string
+  /** 稳定错误码，如 unsupported_input_modality / upstream_invalid_request。 */
+  errorCode?: string
+  /** 上游 HTTP 状态（仅 origin=upstream 时存在）。 */
+  upstreamStatus?: number
+  /** 上游错误码（若上游提供）。 */
+  upstreamCode?: string
+  /** 同一次调用多次故障转移尝试共享的分组 ID。 */
+  requestGroup?: string
+  /** 故障转移尝试序号，0 表示无重试。 */
+  attemptIndex?: number
+  /** true 表示该行不计入密钥累计用量（路由前的拒绝）。 */
+  uncounted?: boolean
+}
+
+/** 单个失败请求留存的诊断详情（GET /api/gateway/analytics/error/{requestId}）。 */
+export interface GatewayErrorEventDetail {
+  ok: boolean
+  event?: {
+    requestId: string
+    createdAt: string
+    origin: string
+    stage: string
+    code: string
+  }
+  request?: RequestCapture | null
+  upstreamRequest?: UpstreamRequestCapture | null
+  upstreamResponse?: UpstreamResponseCapture | null
+  attempts?: AttemptRecord[] | null
+}
+
+export interface RequestCapture {
+  method?: string
+  path?: string
+  query?: string
+  user_agent?: string
+  content_type?: string
+  content_length?: number
+  body_bytes?: number
+  body_sha256?: string
+  auth_present?: boolean
+  truncated?: boolean
+  parsed?: RequestShape | null
+  body_excerpt?: string
+}
+
+export interface RequestShape {
+  model?: string
+  stream?: boolean
+  message_count?: number
+  roles?: string[]
+  input_items?: number
+  tool_count?: number
+  tool_choice?: string
+  max_tokens?: number
+  reasoning_effort?: string
+  instructions?: boolean
+  images?: Array<{ path: string; kind: string; mime?: string; bytes?: number; sha256?: string }>
+}
+
+export interface UpstreamRequestCapture {
+  path?: string
+  payload_bytes?: number
+  stream?: boolean
+  session_id?: string
+  run_id?: string
+  call_id?: string
+  purpose?: string
+  traceparent?: string
+  images?: Array<{ path: string; kind: string; mime?: string; bytes?: number }>
+  truncated?: boolean
+  payload_excerpt?: string
+}
+
+export interface UpstreamResponseCapture {
+  status?: number
+  request_id?: string
+  content_type?: string
+  retry_after?: string
+  body_excerpt?: string
+  truncated?: boolean
+}
+
+export interface AttemptRecord {
+  attempt: number
+  account_id?: string
+  account_label?: string
+  routing_mode?: string
+  upstream_api?: string
+  status: number
+  origin: string
+  stage: string
+  code: string
+  upstream_status?: number
+  upstream_code?: string
+  duration_ms: number
+  detail?: string
 }
 
 export interface UsageLogsPageResponse {

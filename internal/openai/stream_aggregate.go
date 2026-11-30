@@ -48,6 +48,9 @@ func AggregateChatSSE(body io.Reader, fallbackModel string) (*ChatCompletionResp
 		if data == "[DONE]" {
 			break
 		}
+		if c, isErr := parseInlineChatError(data); isErr {
+			return nil, newInbandUpstreamError(c.DetailText())
+		}
 		var chunk ChatCompletionChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue

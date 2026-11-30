@@ -137,7 +137,7 @@ func (s *Store) gatewayDailyUsage(now time.Time, timezone, apiKeyID string) (map
 	logQuery := `
 		SELECT api_key_id, COUNT(*),
 		       COALESCE(SUM(CASE WHEN total_tokens > 0 THEN total_tokens ELSE prompt_tokens + completion_tokens END), 0)
-		FROM gateway_usage_logs WHERE created_at >= ?`
+		FROM gateway_usage_logs WHERE created_at >= ? AND counted = 1`
 	logArgs := []any{dayStart}
 	if apiKeyID != "" {
 		logQuery += ` AND api_key_id = ?`

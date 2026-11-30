@@ -82,17 +82,18 @@ func clampCacheKey(k string) string {
 // into the exact payload shape expected by Bohrium desktop client's /api/v1/scix/llm/chat/completions.
 func NormalizeChatRequestForSciX(req *ChatCompletionRequest, model bohrium.SciXModel, opts SciXRequestOptions) (map[string]any, string, error) {
 	if len(req.Messages) == 0 {
-		return nil, "", fmt.Errorf("messages array is required and cannot be empty")
+		return nil, "", invalidRequest("invalid_parameter", "messages", "messages array is required and cannot be empty")
 	}
 	if req.N != nil && *req.N != 1 {
-		return nil, "", fmt.Errorf("only n=1 is supported")
+		return nil, "", invalidRequest("invalid_parameter", "n", "only n=1 is supported")
 	}
 
 	outMsgs := make([]map[string]any, 0, len(req.Messages))
 	question := ""
 	hasImage := false
+	imagePartPath := ""
 
-	for _, m := range req.Messages {
+	for i, m := range req.Messages {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
 		switch role {
 		case "developer":
@@ -170,6 +171,7 @@ func NormalizeChatRequestForSciX(req *ChatCompletionRequest, model bohrium.SciXM
 		normContent, contentText, imgFound := normalizeChatContent(m.Content)
 		if imgFound {
 			hasImage = true
+			imagePartPath = contentImagePartPath("messages", i, m.Content)
 		}
 		if role == "user" && contentText != "" {
 			question = contentText
@@ -179,7 +181,7 @@ func NormalizeChatRequestForSciX(req *ChatCompletionRequest, model bohrium.SciXM
 	}
 
 	if hasImage && len(model.Input) > 0 && !model.SupportsImage() {
-		return nil, "", fmt.Errorf("model %q does not support image inputs; use a vision-capable model such as kimi-k3, kimi-k3.1-pro, advanced, or vision", model.ID)
+		return nil, "", invalidRequest("unsupported_input_modality", imagePartPath, fmt.Sprintf("model %q does not support image inputs; use a vision-capable model such as kimi-k3, kimi-k3.1-pro, advanced, or vision", model.ID))
 	}
 
 	outMsgs = injectSciMasterIntoChatMessages(outMsgs, model.ID, opts.SciMasterPrompt)
@@ -257,18 +259,19 @@ func NormalizeChatRequestForSciX(req *ChatCompletionRequest, model bohrium.SciXM
 // for responses-native models (vision, title, summary, etc.), placing system prompt in input[0] matching brain.mjs.
 func ChatToResponsesRequest(req *ChatCompletionRequest, model bohrium.SciXModel, opts SciXRequestOptions) (map[string]any, string, error) {
 	if len(req.Messages) == 0 {
-		return nil, "", fmt.Errorf("messages array is required and cannot be empty")
+		return nil, "", invalidRequest("invalid_parameter", "messages", "messages array is required and cannot be empty")
 	}
 	if req.N != nil && *req.N != 1 {
-		return nil, "", fmt.Errorf("only n=1 is supported")
+		return nil, "", invalidRequest("invalid_parameter", "n", "only n=1 is supported")
 	}
 
 	var instructionsParts []string
 	inputItems := make([]map[string]any, 0, len(req.Messages))
 	question := ""
 	hasImage := false
+	imagePartPath := ""
 
-	for _, m := range req.Messages {
+	for i, m := range req.Messages {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
 		switch role {
 		case "system", "developer":
@@ -291,6 +294,7 @@ func ChatToResponsesRequest(req *ChatCompletionRequest, model bohrium.SciXModel,
 			parts, plainText, imgFound := chatContentToResponsesParts(m.Content, "user")
 			if imgFound {
 				hasImage = true
+				imagePartPath = contentImagePartPath("messages", i, m.Content)
 			}
 			if plainText != "" {
 				question = plainText
@@ -339,7 +343,7 @@ func ChatToResponsesRequest(req *ChatCompletionRequest, model bohrium.SciXModel,
 	}
 
 	if hasImage && len(model.Input) > 0 && !model.SupportsImage() {
-		return nil, "", fmt.Errorf("model %q does not support image inputs", model.ID)
+		return nil, "", invalidRequest("unsupported_input_modality", imagePartPath, fmt.Sprintf("model %q does not support image inputs", model.ID))
 	}
 
 	instructionRole := "system"

@@ -288,6 +288,18 @@ func fillMissingDefaults(cfg *Config, dataDir string) {
 	if cfg.Gateway.AnalyticsRetentionDays <= 0 {
 		cfg.Gateway.AnalyticsRetentionDays = DefaultAnalyticsRetentionDays
 	}
+	switch strings.ToLower(strings.TrimSpace(cfg.Gateway.ErrorCapture)) {
+	case "off", "summary", "full":
+		cfg.Gateway.ErrorCapture = strings.ToLower(strings.TrimSpace(cfg.Gateway.ErrorCapture))
+	default:
+		cfg.Gateway.ErrorCapture = "full"
+	}
+	if cfg.Gateway.ErrorCaptureMaxBytes <= 0 {
+		cfg.Gateway.ErrorCaptureMaxBytes = DefaultErrorCaptureMaxBytes
+	}
+	if cfg.Gateway.ErrorCaptureRetentionDays <= 0 {
+		cfg.Gateway.ErrorCaptureRetentionDays = DefaultErrorCaptureRetentionDays
+	}
 	for i := range cfg.Gateway.APIKeys {
 		cfg.Gateway.APIKeys[i].NormalizeQuotaMode()
 	}

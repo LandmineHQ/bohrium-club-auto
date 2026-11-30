@@ -170,6 +170,13 @@ func (s *Scheduler) tick() {
 		if purged, err := s.store.PurgeExpiredGatewayUsage(nowUTC, retDays); err == nil && purged > 0 {
 			log.Printf("[scheduler] purged %d expired OpenAI usage log(s) (>%dd retention)", purged, retDays)
 		}
+		capDays := cfg.Gateway.ErrorCaptureRetentionDays
+		if capDays <= 0 {
+			capDays = config.DefaultErrorCaptureRetentionDays
+		}
+		if purged, err := s.store.PurgeExpiredErrorEvents(nowUTC, capDays); err == nil && purged > 0 {
+			log.Printf("[scheduler] purged %d expired gateway error capture(s) (>%dd retention)", purged, capDays)
+		}
 	}
 
 	accounts, err := s.store.ListAccounts()

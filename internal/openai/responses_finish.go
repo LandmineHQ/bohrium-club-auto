@@ -12,12 +12,19 @@ import (
 )
 
 func (g *Gateway) finishResponsesFromResponsesUpstream(ctx context.Context, w http.ResponseWriter, req *ResponsesRequest, model bohrium.SciXModel, decision *RouteDecision, turnItems []map[string]any, effectiveInstr *string, shouldStore bool, upResp *http.Response, start time.Time, tel reqTelemetry, headersCommitted bool) {
+	sc := scopeFrom(ctx)
+	if sc != nil {
+		sc.setTelemetry(tel)
+	}
 	keyID, keyName := apiKeyIdentityFromCtx(ctx)
 	ttft := newTTFTTracker(upResp.Body, isSSEContentType(upResp) || req.Stream)
 	tel.capture = ttft
 	echoModel := g.clientModelID(req.Model, model.ID)
 	if req.Stream {
 		terminalResp, usage, sErr := pipeResponsesSSE(ctx, w, ttft, req, g.keepaliveInterval(), headersCommitted, echoModel)
+		if sc != nil {
+			sc.setUsage(usage, ttft.FirstTokenMs(start))
+		}
 		if shouldStore && terminalResp != nil {
 			if id, _ := terminalResp["id"].(string); id != "" {
 				g.respDir.Save(&StoredResponse{
@@ -33,13 +40,11 @@ func (g *Gateway) finishResponsesFromResponsesUpstream(ctx context.Context, w ht
 				})
 			}
 		}
-		status := http.StatusOK
-		errStr := ""
 		if sErr != nil {
-			errStr = sErr.Error()
-			status = classifyStreamErrorStatus(ctx)
+			g.fail(w, ctx, streamFailure(ctx, sErr), failOptions{Format: failSilent})
+			return
 		}
-		g.respDir.RecordRequest(buildLogEntry(keyID, keyName, "/v1/responses", "responses", model.ID, decision, true, status, start, ttft.FirstTokenMs(start), usage, errStr, tel))
+		g.record(sc, buildLogEntry(keyID, keyName, "/v1/responses", "responses", model.ID, decision, true, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
 		return
 	}
 
@@ -48,15 +53,22 @@ func (g *Gateway) finishResponsesFromResponsesUpstream(ctx context.Context, w ht
 		err     error
 	)
 	if isSSEContentType(upResp) {
+		failOpts := failOptions{Format: responsesCommittedFormat(headersCommitted, req.Stream)}
+		failOpts.ResponsesReq = req
+		failOpts.ModelID = model.ID
 		stopKA := beginNonStreamJSONKeepalive(ctx, w, g.keepaliveInterval(), headersCommitted)
 		respMap, err = AggregateResponsesSSE(ttft, req, model.ID)
 		stopKA()
 		if err != nil {
-			status := classifyStreamErrorStatus(ctx)
-			if ctx.Err() == nil {
-				writeCommittedJSONError(w, "upstream_error", "stream_aggregate_error", publicMsgStreamInterrupted)
-			}
-			g.recordFailure(ctx, "/v1/responses", "responses", model.ID, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, false, status, start, err.Error(), tel)
+			failOpts.Format = failCommittedJSON
+			g.fail(w, ctx, responseFailure(ctx, "stream_aggregate_error", err), failOpts)
+			return
+		}
+		// A failed snapshot can arrive inside a 200 stream; record it as a failure
+		// instead of reporting success with no output.
+		if errObj, has := respMap["error"]; has && errObj != nil {
+			failOpts.Format = failCommittedJSON
+			g.fail(w, ctx, newGatewayError("upstream_error").WithDetail("upstream reported response.failed"), failOpts)
 			return
 		}
 		usage := usageFromResponseMap(respMap)
@@ -82,30 +94,17 @@ func (g *Gateway) finishResponsesFromResponsesUpstream(ctx context.Context, w ht
 		exposeResponseMapModel(respMap, echoModel)
 		_ = json.NewEncoder(w).Encode(respMap)
 		flushWriter(w)
-		g.respDir.RecordRequest(buildLogEntry(keyID, keyName, "/v1/responses", "responses", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
+		g.record(sc, buildLogEntry(keyID, keyName, "/v1/responses", "responses", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
 		return
 	}
 
 	rawResp, rErr := io.ReadAll(io.LimitReader(ttft, 32*1024*1024))
 	if rErr != nil {
-		status := classifyStreamErrorStatus(ctx)
-		if ctx.Err() == nil {
-			if headersCommitted {
-				writeCommittedJSONError(w, "upstream_error", "read_error", publicMsgStreamInterrupted)
-			} else {
-				WriteError(w, http.StatusBadGateway, "upstream_error", "read_error", publicMsgStreamInterrupted)
-			}
-		}
-		g.recordFailure(ctx, "/v1/responses", "responses", model.ID, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, false, status, start, rErr.Error(), tel)
+		g.fail(w, ctx, streamFailure(ctx, rErr), failOptions{Format: committedOrFreshJSON(headersCommitted)})
 		return
 	}
 	if err := json.Unmarshal(rawResp, &respMap); err != nil {
-		if headersCommitted {
-			writeCommittedJSONError(w, "upstream_error", "invalid_upstream_json", publicMsgInvalidUpstreamResp)
-		} else {
-			WriteError(w, http.StatusBadGateway, "upstream_error", "invalid_upstream_json", publicMsgInvalidUpstreamResp)
-		}
-		g.recordFailure(ctx, "/v1/responses", "responses", model.ID, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, false, http.StatusBadGateway, start, err.Error(), tel)
+		g.fail(w, ctx, responseFailure(ctx, "invalid_upstream_json", err), failOptions{Format: committedOrFreshJSON(headersCommitted)})
 		return
 	}
 	patchClientResponseMeta(respMap, req)
@@ -139,10 +138,14 @@ func (g *Gateway) finishResponsesFromResponsesUpstream(ctx context.Context, w ht
 		WriteJSON(w, http.StatusOK, respMap)
 	}
 
-	g.respDir.RecordRequest(buildLogEntry(keyID, keyName, "/v1/responses", "responses", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
+	g.record(sc, buildLogEntry(keyID, keyName, "/v1/responses", "responses", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
 }
 
 func (g *Gateway) finishResponsesFromChatUpstream(ctx context.Context, w http.ResponseWriter, req *ResponsesRequest, model bohrium.SciXModel, decision *RouteDecision, turnItems []map[string]any, effectiveInstr *string, shouldStore bool, upResp *http.Response, start time.Time, tel reqTelemetry, headersCommitted bool) {
+	sc := scopeFrom(ctx)
+	if sc != nil {
+		sc.setTelemetry(tel)
+	}
 	keyID, keyName := apiKeyIdentityFromCtx(ctx)
 	ttft := newTTFTTracker(upResp.Body, isSSEContentType(upResp) || req.Stream)
 	tel.capture = ttft
@@ -152,6 +155,10 @@ func (g *Gateway) finishResponsesFromChatUpstream(ctx context.Context, w http.Re
 	if req.Stream {
 		finalResp, usage, sErr := streamChatToResponsesSSE(ctx, w, ttft, req, echoModel, respID, g.keepaliveInterval(), headersCommitted)
 		tel.OutputText = ttft.OutputText()
+		if sc != nil {
+			sc.setTelemetry(tel)
+			sc.setUsage(usage, ttft.FirstTokenMs(start))
+		}
 		if shouldStore && finalResp != nil && finalResp.Status != "failed" {
 			respMap := structToMap(finalResp)
 			g.respDir.Save(&StoredResponse{
@@ -166,13 +173,11 @@ func (g *Gateway) finishResponsesFromChatUpstream(ctx context.Context, w http.Re
 				Response:           respMap,
 			})
 		}
-		status := http.StatusOK
-		errStr := ""
 		if sErr != nil {
-			errStr = sErr.Error()
-			status = classifyStreamErrorStatus(ctx)
+			g.fail(w, ctx, streamFailure(ctx, sErr), failOptions{Format: failSilent})
+			return
 		}
-		g.respDir.RecordRequest(buildLogEntry(keyID, keyName, "/v1/responses", "chat_completions", model.ID, decision, true, status, start, ttft.FirstTokenMs(start), usage, errStr, tel))
+		g.record(sc, buildLogEntry(keyID, keyName, "/v1/responses", "chat_completions", model.ID, decision, true, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
 		return
 	}
 
@@ -181,15 +186,12 @@ func (g *Gateway) finishResponsesFromChatUpstream(ctx context.Context, w http.Re
 		err      error
 	)
 	if isSSEContentType(upResp) {
+		failOpts := failOptions{Format: failCommittedJSON, ResponsesReq: req, ModelID: model.ID}
 		stopKA := beginNonStreamJSONKeepalive(ctx, w, g.keepaliveInterval(), headersCommitted)
 		chatResp, err = AggregateChatSSE(ttft, model.ID)
 		stopKA()
 		if err != nil {
-			status := classifyStreamErrorStatus(ctx)
-			if ctx.Err() == nil {
-				writeCommittedJSONError(w, "upstream_error", "stream_aggregate_error", publicMsgStreamInterrupted)
-			}
-			g.recordFailure(ctx, "/v1/responses", "chat_completions", model.ID, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, false, status, start, err.Error(), tel)
+			g.fail(w, ctx, responseFailure(ctx, "stream_aggregate_error", err), failOpts)
 			return
 		}
 		if chatResp.ID != "" && !strings.HasPrefix(chatResp.ID, "resp_") {
@@ -215,31 +217,18 @@ func (g *Gateway) finishResponsesFromChatUpstream(ctx context.Context, w http.Re
 		}
 		_ = json.NewEncoder(w).Encode(openAIResp)
 		flushWriter(w)
-		g.respDir.RecordRequest(buildLogEntry(keyID, keyName, "/v1/responses", "chat_completions", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
+		g.record(sc, buildLogEntry(keyID, keyName, "/v1/responses", "chat_completions", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
 		return
 	}
 
 	rawResp, rErr := io.ReadAll(io.LimitReader(ttft, 32*1024*1024))
 	if rErr != nil {
-		status := classifyStreamErrorStatus(ctx)
-		if ctx.Err() == nil {
-			if headersCommitted {
-				writeCommittedJSONError(w, "upstream_error", "read_error", publicMsgStreamInterrupted)
-			} else {
-				WriteError(w, http.StatusBadGateway, "upstream_error", "read_error", publicMsgStreamInterrupted)
-			}
-		}
-		g.recordFailure(ctx, "/v1/responses", "chat_completions", model.ID, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, false, status, start, rErr.Error(), tel)
+		g.fail(w, ctx, streamFailure(ctx, rErr), failOptions{Format: committedOrFreshJSON(headersCommitted)})
 		return
 	}
 	var direct ChatCompletionResponse
 	if err := json.Unmarshal(rawResp, &direct); err != nil {
-		if headersCommitted {
-			writeCommittedJSONError(w, "upstream_error", "invalid_upstream_json", publicMsgInvalidUpstreamResp)
-		} else {
-			WriteError(w, http.StatusBadGateway, "upstream_error", "invalid_upstream_json", publicMsgInvalidUpstreamResp)
-		}
-		g.recordFailure(ctx, "/v1/responses", "chat_completions", model.ID, decision.Account.ID, decision.Account.DisplayName(), decision.Mode, false, http.StatusBadGateway, start, err.Error(), tel)
+		g.fail(w, ctx, responseFailure(ctx, "invalid_upstream_json", err), failOptions{Format: committedOrFreshJSON(headersCommitted)})
 		return
 	}
 	chatResp = &direct
@@ -272,5 +261,5 @@ func (g *Gateway) finishResponsesFromChatUpstream(ctx context.Context, w http.Re
 		WriteJSON(w, http.StatusOK, openAIResp)
 	}
 
-	g.respDir.RecordRequest(buildLogEntry(keyID, keyName, "/v1/responses", "chat_completions", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
+	g.record(sc, buildLogEntry(keyID, keyName, "/v1/responses", "chat_completions", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
 }

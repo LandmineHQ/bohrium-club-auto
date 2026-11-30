@@ -29,7 +29,12 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import type { GatewayUsageLogItem, UsageLogsPageResponse } from "@/types/console"
+import type {
+  AttemptRecord,
+  GatewayErrorEventDetail,
+  GatewayUsageLogItem,
+  UsageLogsPageResponse,
+} from "@/types/console"
 
 interface UsageLogsTableProps {
   active: boolean
@@ -154,6 +159,54 @@ function copyText(text: string, label: string) {
   )
 }
 
+/** 错误来源：调用方 / 网关 / 上游，回答"该找谁修"。 */
+function originMeta(origin?: string): { label: string; variant: "ok" | "warn" | "err" | "info" | "muted" } | null {
+  switch (origin) {
+    case "club-auto":
+      return { label: "网关拦截", variant: "warn" }
+    case "upstream":
+      return { label: "上游错误", variant: "err" }
+    case "client":
+      return { label: "调用方", variant: "muted" }
+    default:
+      return null
+  }
+}
+
+/** 失败环节：在网关与上游内部进一步定位。 */
+function stageMeta(stage?: string): { label: string; variant: "ok" | "warn" | "err" | "info" | "muted" } | null {
+  switch (stage) {
+    case "ingress":
+      return { label: "接入", variant: "muted" }
+    case "decode":
+      return { label: "解码", variant: "muted" }
+    case "admission":
+      return { label: "路由准入", variant: "info" }
+    case "model":
+      return { label: "模型解析", variant: "info" }
+    case "validate":
+      return { label: "本地校验", variant: "warn" }
+    case "translate":
+      return { label: "协议转换", variant: "warn" }
+    case "catalog":
+      return { label: "模型目录", variant: "err" }
+    case "preflight":
+      return { label: "计费预检", variant: "err" }
+    case "transport":
+      return { label: "链路传输", variant: "err" }
+    case "upstream_response":
+      return { label: "上游响应", variant: "err" }
+    case "stream":
+      return { label: "流式读取", variant: "err" }
+    case "storage":
+      return { label: "本地存储", variant: "warn" }
+    case "internal":
+      return { label: "内部缺陷", variant: "err" }
+    default:
+      return null
+  }
+}
+
 export function UsageLogsTable({
   active,
   rangeDays,
@@ -164,6 +217,8 @@ export function UsageLogsTable({
 }: UsageLogsTableProps) {
   const [statusFilter, setStatusFilter] = useState<string>("")
   const [streamFilter, setStreamFilter] = useState<string>("")
+  const [originFilter, setOriginFilter] = useState<string>("")
+  const [stageFilter, setStageFilter] = useState<string>("")
   const [searchInput, setSearchInput] = useState<string>("")
   const [debouncedQuery, setDebouncedQuery] = useState<string>("")
   const [page, setPage] = useState<number>(1)
@@ -174,6 +229,8 @@ export function UsageLogsTable({
   const [totalPages, setTotalPages] = useState<number>(1)
   const [loading, setLoading] = useState<boolean>(false)
   const [selected, setSelected] = useState<GatewayUsageLogItem | null>(null)
+  const [errorDetail, setErrorDetail] = useState<GatewayErrorEventDetail | null>(null)
+  const [errorDetailLoading, setErrorDetailLoading] = useState<boolean>(false)
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -186,7 +243,7 @@ export function UsageLogsTable({
   // Reset to page 1 when upstream filters change.
   useEffect(() => {
     setPage(1)
-  }, [rangeDays, apiKeyId, model, accountId, statusFilter, streamFilter, pageSize])
+  }, [rangeDays, apiKeyId, model, accountId, statusFilter, streamFilter, originFilter, stageFilter, pageSize])
 
   const loadLogs = useCallback(async () => {
     setLoading(true)
@@ -200,6 +257,8 @@ export function UsageLogsTable({
       if (accountId) qs.set("accountId", accountId)
       if (statusFilter) qs.set("status", statusFilter)
       if (streamFilter) qs.set("stream", streamFilter)
+      if (originFilter) qs.set("origin", originFilter)
+      if (stageFilter) qs.set("stage", stageFilter)
       if (debouncedQuery) qs.set("q", debouncedQuery)
 
       const res = await apiRequest<UsageLogsPageResponse>(
@@ -213,13 +272,46 @@ export function UsageLogsTable({
     } finally {
       setLoading(false)
     }
-  }, [rangeDays, apiKeyId, model, accountId, statusFilter, streamFilter, debouncedQuery, page, pageSize])
+  }, [rangeDays, apiKeyId, model, accountId, statusFilter, streamFilter, originFilter, stageFilter, debouncedQuery, page, pageSize])
 
   useEffect(() => {
     if (active) {
       void loadLogs()
     }
   }, [active, loadLogs, refreshTick])
+
+  // Load the retained capture lazily, only for failed rows.
+  useEffect(() => {
+    if (!selected) {
+      setErrorDetail(null)
+      return
+    }
+    const failed = Boolean(selected.error) || selected.status < 200 || selected.status >= 300 || Boolean(selected.errorCode)
+    if (!failed) {
+      setErrorDetail(null)
+      return
+    }
+    let cancelled = false
+    setErrorDetailLoading(true)
+    // Failover attempt rows carry their own ID; their evidence lives under the
+    // request group's root row.
+    const evidenceID = selected.requestGroup || selected.id
+    void apiRequest<GatewayErrorEventDetail>(
+      `/api/gateway/analytics/error/${encodeURIComponent(evidenceID)}`
+    )
+      .then((res) => {
+        if (!cancelled) setErrorDetail(res)
+      })
+      .catch(() => {
+        if (!cancelled) setErrorDetail(null)
+      })
+      .finally(() => {
+        if (!cancelled) setErrorDetailLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [selected])
 
   const selectedOk =
     selected != null &&
@@ -237,7 +329,7 @@ export function UsageLogsTable({
               <Badge variant="mono">共 {formatNum(total)} 条</Badge>
             </div>
             <CardDescription>
-              记录每次 OpenAI 网关调用的密钥、模型与推理强度、端点/桥接类型、路由账号、计费策略与倍率、Token 明细、光子结算（估算/已结算/结算中/未知）、首字/总延迟、IP 与 User-Agent；点击任意行查看完整诊断详情。
+              记录每次 OpenAI 网关调用的密钥、模型与推理强度、端点/桥接类型、路由账号、计费策略与倍率、Token 明细、光子结算（估算/已结算/结算中/未知）、首字/总延迟、IP 与 User-Agent；失败记录额外标注错误来源（网关拦截 / 上游错误 / 调用方）与失败环节，点击任意行可查看留存请求快照与失败链路。
             </CardDescription>
           </div>
 
@@ -274,6 +366,38 @@ export function UsageLogsTable({
             </NativeSelect>
 
             <NativeSelect
+              aria-label="按错误来源筛选"
+              value={originFilter}
+              onChange={(e) => setOriginFilter(e.target.value)}
+            >
+              <option value="">全部来源</option>
+              <option value="club-auto">网关拦截 (club-auto)</option>
+              <option value="upstream">上游错误 (upstream)</option>
+              <option value="client">调用方 (client)</option>
+            </NativeSelect>
+
+            <NativeSelect
+              aria-label="按失败环节筛选"
+              value={stageFilter}
+              onChange={(e) => setStageFilter(e.target.value)}
+            >
+              <option value="">全部环节</option>
+              <option value="ingress">接入 (鉴权/限流/额度)</option>
+              <option value="decode">解码</option>
+              <option value="admission">路由准入</option>
+              <option value="model">模型解析</option>
+              <option value="validate">本地校验</option>
+              <option value="translate">协议转换</option>
+              <option value="catalog">模型目录</option>
+              <option value="preflight">计费预检</option>
+              <option value="transport">链路传输</option>
+              <option value="upstream_response">上游响应</option>
+              <option value="stream">流式读取</option>
+              <option value="storage">本地存储</option>
+              <option value="internal">内部缺陷</option>
+            </NativeSelect>
+
+            <NativeSelect
               aria-label="每页条数"
               value={String(pageSize)}
               onChange={(e) => setPageSize(Number(e.target.value))}
@@ -304,6 +428,7 @@ export function UsageLogsTable({
                   <TableHead>API 密钥</TableHead>
                   <TableHead>模型 / 推理强度</TableHead>
                   <TableHead>端点 / 类型</TableHead>
+                  <TableHead>来源 / 错误码</TableHead>
                   <TableHead>路由账号 / 分组</TableHead>
                   <TableHead>计费策略 / 倍率</TableHead>
                   <TableHead className="text-right">Token 明细</TableHead>
@@ -316,7 +441,7 @@ export function UsageLogsTable({
               <TableBody>
                 {items.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={11} className="py-10 text-center text-xs text-muted-foreground">
+                    <TableCell colSpan={12} className="py-10 text-center text-xs text-muted-foreground">
                       {loading ? "正在加载使用记录..." : "当前筛选条件下暂无使用记录"}
                     </TableCell>
                   </TableRow>
@@ -421,6 +546,42 @@ export function UsageLogsTable({
                               </Badge>
                             )}
                           </div>
+                        </TableCell>
+
+                        {/* 来源 / 错误码 */}
+                        <TableCell className="align-top whitespace-nowrap">
+                          {(() => {
+                            const o = originMeta(item.errorOrigin)
+                            const s = stageMeta(item.errorStage)
+                            if (!o) {
+                              return isOk ? (
+                                <span className="text-[11px] text-muted-foreground">—</span>
+                              ) : (
+                                <Badge variant="muted" className="text-[10px] px-1.5">未分类</Badge>
+                              )
+                            }
+                            return (
+                              <>
+                                <div className="flex items-center gap-1">
+                                  <Badge variant={o.variant} className="text-[10px] px-1.5">
+                                    {o.label}
+                                  </Badge>
+                                  {s && (
+                                    <Badge variant="muted" className="text-[10px] px-1.5">
+                                      {s.label}
+                                    </Badge>
+                                  )}
+                                </div>
+                                <div
+                                  className="mt-0.5 max-w-[170px] truncate font-mono text-[10px] text-muted-foreground"
+                                  title={item.errorCode || ""}
+                                >
+                                  {item.errorCode || "-"}
+                                  {item.upstreamStatus ? ` · 上游 ${item.upstreamStatus}` : ""}
+                                </div>
+                              </>
+                            )
+                          })()}
                         </TableCell>
 
                         {/* 路由账号 / 分组 */}
@@ -625,10 +786,120 @@ export function UsageLogsTable({
               </DialogHeader>
 
               <div className="space-y-4 text-xs">
-                {selected.error && (
+                {(selected.error || selected.errorCode) && (
                   <div className="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-red-700 dark:text-red-300">
-                    <div className="font-semibold mb-1">错误信息</div>
-                    <div className="font-mono whitespace-pre-wrap break-all">{selected.error}</div>
+                    <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold">错误信息</span>
+                      {(() => {
+                        const o = originMeta(selected.errorOrigin)
+                        const s = stageMeta(selected.errorStage)
+                        return (
+                          <>
+                            {o && <Badge variant={o.variant}>{o.label}</Badge>}
+                            {s && <Badge variant="muted">{s.label}</Badge>}
+                            {selected.errorCode && (
+                              <Badge variant="mono" className="font-mono">{selected.errorCode}</Badge>
+                            )}
+                            {selected.upstreamStatus ? (
+                              <Badge variant="err">上游 HTTP {selected.upstreamStatus}</Badge>
+                            ) : null}
+                            {(selected.attemptIndex ?? 0) > 1 && (
+                              <Badge variant="warn">第 {selected.attemptIndex} 次尝试</Badge>
+                            )}
+                          </>
+                        )
+                      })()}
+                    </div>
+                    <div className="font-mono text-[11px] whitespace-pre-wrap break-all">
+                      {selected.error || "（未记录内部详情）"}
+                    </div>
+                    <div className="mt-1.5 text-[10px] opacity-80">
+                      {selected.errorOrigin === "upstream"
+                        ? "上游拒绝了本次请求；对客消息已脱敏，原文见下方“上游响应”。"
+                        : selected.errorOrigin === "club-auto"
+                          ? "club-auto 在本地拦截了本次请求，未发送到上游。"
+                          : selected.errorOrigin === "client"
+                            ? "请求在进入网关前即不符合要求（鉴权、限流、额度或格式）。"
+                            : "来源未记录（历史记录）。"}
+                    </div>
+                  </div>
+                )}
+
+                {/* 失败请求的留存证据 */}
+                {(selected.error || selected.errorCode) && (
+                  <div className="rounded-md border bg-muted/20 p-3">
+                    <div className="mb-2 flex items-center justify-between">
+                      <div className="text-[11px] font-semibold">请求快照与失败链路</div>
+                      {errorDetailLoading && (
+                        <span className="text-[10px] text-muted-foreground">加载中…</span>
+                      )}
+                    </div>
+                    {!errorDetail && !errorDetailLoading && (
+                      <div className="text-[11px] text-muted-foreground">
+                        该请求未留存快照（可能已过保留期、被清理，或捕获策略为 off）。
+                      </div>
+                    )}
+                    {errorDetail?.request && (
+                      <div className="mb-2.5">
+                        <div className="text-[10px] text-muted-foreground">入站请求</div>
+                        <pre className="mt-1 max-h-52 overflow-auto rounded bg-muted/50 p-2 font-mono text-[10px] leading-relaxed">
+                          {JSON.stringify(errorDetail.request, null, 2)}
+                        </pre>
+                      </div>
+                    )}
+                    {errorDetail?.upstreamRequest && (
+                      <div className="mb-2.5">
+                        <div className="text-[10px] text-muted-foreground">发往上游的载荷</div>
+                        <pre className="mt-1 max-h-52 overflow-auto rounded bg-muted/50 p-2 font-mono text-[10px] leading-relaxed">
+                          {JSON.stringify(errorDetail.upstreamRequest, null, 2)}
+                        </pre>
+                      </div>
+                    )}
+                    {errorDetail?.upstreamResponse && (
+                      <div className="mb-2.5">
+                        <div className="text-[10px] text-muted-foreground">上游响应</div>
+                        <pre className="mt-1 max-h-52 overflow-auto rounded bg-muted/50 p-2 font-mono text-[10px] leading-relaxed">
+                          {JSON.stringify(errorDetail.upstreamResponse, null, 2)}
+                        </pre>
+                      </div>
+                    )}
+                    {errorDetail?.attempts && errorDetail.attempts.length > 0 && (
+                      <div>
+                        <div className="text-[10px] text-muted-foreground">失败链路</div>
+                        <ol className="mt-1 space-y-1.5">
+                          {(errorDetail.attempts as AttemptRecord[]).map((a) => {
+                            const o = originMeta(a.origin)
+                            const s = stageMeta(a.stage)
+                            return (
+                              <li key={a.attempt} className="rounded border bg-background/60 p-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <Badge variant="mono">#{a.attempt}</Badge>
+                                  {o && <Badge variant={o.variant}>{o.label}</Badge>}
+                                  {s && <Badge variant="muted">{s.label}</Badge>}
+                                  <Badge variant="mono" className="font-mono">{a.code}</Badge>
+                                  {a.upstream_status ? (
+                                    <Badge variant="err">上游 {a.upstream_status}</Badge>
+                                  ) : null}
+                                  <span className="text-[10px] text-muted-foreground tabular-nums">
+                                    {a.duration_ms} ms
+                                  </span>
+                                  {a.account_label && (
+                                    <span className="text-[10px] text-muted-foreground">
+                                      账号 {a.account_label}
+                                    </span>
+                                  )}
+                                </div>
+                                {a.detail && (
+                                  <div className="mt-1 font-mono text-[10px] break-words text-muted-foreground">
+                                    {a.detail}
+                                  </div>
+                                )}
+                              </li>
+                            )
+                          })}
+                        </ol>
+                      </div>
+                    )}
                   </div>
                 )}
 

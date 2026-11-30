@@ -74,31 +74,33 @@ type ErrorEnvelope struct {
 	Error ErrorDetail `json:"error"`
 }
 
-// ErrorDetail describes a single OpenAI API error.
+// ErrorDetail describes a single OpenAI API error, extended with gateway
+// provenance so a caller can tell a local rejection from an upstream one.
 type ErrorDetail struct {
 	Message string `json:"message"`
 	Type    string `json:"type"`
 	Param   any    `json:"param"`
 	Code    any    `json:"code"`
+	// Origin is "client", "club-auto", or "upstream".
+	Origin string `json:"origin,omitempty"`
+	// Stage is the pipeline step that produced the failure.
+	Stage string `json:"stage,omitempty"`
+	// RequestID matches the gateway_usage_logs row for this call.
+	RequestID string `json:"request_id,omitempty"`
+	// UpstreamStatus is the upstream HTTP status when origin is "upstream".
+	UpstreamStatus int `json:"upstream_status,omitempty"`
+	// Debug carries internal diagnostics for admin-authenticated console calls
+	// and is never populated for external callers.
+	Debug *ErrorDebug `json:"debug,omitempty"`
 }
 
-// WriteError writes an OpenAI-formatted JSON error response.
-func WriteError(w http.ResponseWriter, status int, errType, code, message string) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	var codeVal any
-	if code != "" {
-		codeVal = code
-	}
-	_ = json.NewEncoder(w).Encode(ErrorEnvelope{
-		Error: ErrorDetail{
-			Message: message,
-			Type:    errType,
-			Param:   nil,
-			Code:    codeVal,
-		},
-	})
+// ErrorDebug carries internal-only diagnostics for the Web Console playground.
+type ErrorDebug struct {
+	Detail         string          `json:"detail,omitempty"`
+	UpstreamStatus int             `json:"upstream_status,omitempty"`
+	UpstreamCode   string          `json:"upstream_code,omitempty"`
+	UpstreamType   string          `json:"upstream_type,omitempty"`
+	Attempts       []attemptRecord `json:"attempts,omitempty"`
 }
 
 // WriteJSON writes a JSON object with no-store cache control.

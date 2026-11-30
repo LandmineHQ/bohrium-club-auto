@@ -2,8 +2,11 @@ package openai
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -27,7 +30,14 @@ const (
 	ctxKeyExplicitAccount ctxKey = "bohrium_explicit_account_id"
 	ctxKeyAPIKeyID        ctxKey = "bohrium_api_key_id"
 	ctxKeyAPIKeyName      ctxKey = "bohrium_api_key_name"
+	ctxKeyExposeDebug     ctxKey = "bohrium_expose_error_debug"
 )
+
+// WithExposeDebug lets the admin console receive internal error diagnostics.
+// External callers never get this context value.
+func WithExposeDebug(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ctxKeyExposeDebug, true)
+}
 
 // WithExplicitAccountID attaches an internal-only account override (used by Admin Playground).
 // External /v1/* callers cannot set this context value and always use the weighted OpenAI routing pool.
@@ -122,22 +132,43 @@ func (g *Gateway) preHeaderKeepaliveDelay() time.Duration {
 	return time.Duration(g.preHeaderKeepaliveDelayNanos.Load())
 }
 
-func classifyStreamErrorStatus(ctx context.Context) int {
-	if ctx != nil && ctx.Err() != nil {
-		return statusClientClosedRequest
-	}
-	return http.StatusBadGateway
-}
-
 // Router returns the underlying multi-account PoolRouter.
 func (g *Gateway) Router() *PoolRouter {
 	return g.router
+}
+
+// recoveryMiddleware turns a handler panic into a recorded 500 instead of a
+// dropped connection with no usage row.
+func (g *Gateway) recoveryMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			rec := recover()
+			if rec == nil {
+				return
+			}
+			sc := scopeFrom(r.Context())
+			reqID := ""
+			if sc != nil {
+				reqID = sc.id
+			}
+			slog.Error("gateway handler panic",
+				"req_id", reqID,
+				"endpoint", r.URL.Path,
+				"panic", fmt.Sprint(rec),
+				"stack", string(debug.Stack()),
+			)
+			g.fail(w, r.Context(), newGatewayError("internal_error").WithDetail(fmt.Sprint(rec)).Uncounted(), failOptions{})
+		}()
+		next.ServeHTTP(w, r)
+	})
 }
 
 // V1Router returns a chi.Router mounted at /v1 with CORS, API key authentication, quota, and rate-limit middleware.
 func (g *Gateway) V1Router() chi.Router {
 	r := chi.NewRouter()
 	r.Use(g.corsMiddleware)
+	r.Use(g.requestScopeMiddleware)
+	r.Use(g.recoveryMiddleware)
 
 	r.Group(func(r chi.Router) {
 		r.Use(g.authAndPolicyMiddleware)
@@ -151,6 +182,15 @@ func (g *Gateway) V1Router() chi.Router {
 		routeGet(r, "/responses/{id}/input_items", g.handleGetResponseInputItems)
 		routeGet(r, "/responses/{id}", g.handleGetResponse)
 		r.Delete("/responses/{id}", g.handleDeleteResponse)
+	})
+
+	// Unknown paths and verbs inside /v1 still answer with a provenance-tagged
+	// OpenAI envelope instead of chi's bare text 404/405.
+	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
+		g.fail(w, req.Context(), newGatewayError("unsupported_endpoint").Uncounted(), failOptions{})
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, req *http.Request) {
+		g.fail(w, req.Context(), newGatewayError("method_not_allowed").Uncounted(), failOptions{})
 	})
 	return r
 }
@@ -182,7 +222,7 @@ func (g *Gateway) applyCORS(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", origins)
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, x-api-key, api-key, OpenAI-Beta, x-scix-execution, x-session-id, traceparent, X-Refresh-Models")
-	w.Header().Set("Access-Control-Expose-Headers", "x-request-id, openai-request-id, x-bohrium-routing-mode, x-service-call-id, retry-after")
+	w.Header().Set("Access-Control-Expose-Headers", "x-request-id, openai-request-id, x-upstream-request-id, x-bohrium-routing-mode, x-bohrium-error-origin, x-bohrium-error-stage, x-bohrium-error-code, x-service-call-id, retry-after")
 }
 
 func (g *Gateway) corsMiddleware(next http.Handler) http.Handler {
@@ -198,9 +238,10 @@ func (g *Gateway) corsMiddleware(next http.Handler) http.Handler {
 
 func (g *Gateway) authAndPolicyMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sc := scopeFrom(r.Context())
 		gwCfg := g.cfg.Get().Gateway
 		if !gwCfg.Enabled {
-			WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "gateway_disabled", "OpenAI gateway is disabled in configuration")
+			g.fail(w, r.Context(), newGatewayError("gateway_disabled").Uncounted(), failOptions{})
 			return
 		}
 
@@ -216,7 +257,7 @@ func (g *Gateway) authAndPolicyMiddleware(next http.Handler) http.Handler {
 			candidate := extractAPIKey(r)
 			matched, authErr := authenticateAPIKey(candidate, gwCfg.APIKeys, time.Now().UTC())
 			if authErr != nil {
-				WriteError(w, http.StatusUnauthorized, "authentication_error", authErr.code, authErr.message)
+				g.fail(w, r.Context(), newGatewayError(authErr.code).WithMessage(authErr.message).WithDetail(authErr.message).Uncounted(), failOptions{})
 				return
 			}
 			if matched.ID != "" {
@@ -227,17 +268,20 @@ func (g *Gateway) authAndPolicyMiddleware(next http.Handler) http.Handler {
 					keyName = matched.ID
 				}
 			} else if !gwCfg.AllowNoAuth {
-				WriteError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Invalid or missing API key; provide Authorization: Bearer <sk-brm-...>")
+				g.fail(w, r.Context(), newGatewayError("invalid_api_key").Uncounted(), failOptions{})
 				return
 			} else {
 				keyID, keyName = "public", "无鉴权访问 (Public)"
 			}
 		}
+		if sc != nil {
+			sc.setKeyIdentity(keyID, keyName)
+		}
 
 		ctx := WithCallerKeyIdentity(r.Context(), keyID, keyName)
 		if hasKeyPolicy {
 			ctx = withCallerKeyPolicy(ctx, callerKey)
-			if !g.enforceKeyQuota(w, r, callerKey) {
+			if !g.enforceKeyQuota(w, r.WithContext(ctx), callerKey) {
 				return
 			}
 			decision := g.keyLimiter.acquire(callerKey.ID, callerKey.RateLimit, callerKey.ConcurrencyLimit, time.Now())
@@ -245,7 +289,7 @@ func (g *Gateway) authAndPolicyMiddleware(next http.Handler) http.Handler {
 				if decision.retryAfter > 0 {
 					w.Header().Set("Retry-After", strconv.Itoa(decision.retryAfter))
 				}
-				WriteError(w, http.StatusTooManyRequests, "rate_limit_error", decision.code, decision.message)
+				g.fail(w, ctx, newGatewayError(decision.code).WithMessage(decision.message).WithDetail(decision.message).Uncounted(), failOptions{})
 				return
 			}
 			defer decision.release()

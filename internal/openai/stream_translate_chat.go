@@ -77,18 +77,17 @@ func streamResponsesToChatSSE(ctx context.Context, w http.ResponseWriter, body i
 		switch evType {
 		case "error":
 			c := classifyUpstreamError(http.StatusBadGateway, []byte(payload))
-			_ = sw.writeString("data: " + string(marshalErrorEnvelopeBytes(c.Type, c.Code, c.PublicMessage)) + "\n\ndata: [DONE]\n\n")
-			streamErr = fmt.Errorf("upstream stream error: %s", c.RawDetail)
+			_ = sw.writeString("data: " + string(marshalErrorEnvelopeBytes(c)) + "\n\ndata: [DONE]\n\n")
+			streamErr = fmt.Errorf("upstream stream error: %s", c.DetailText())
 			return
 		case "response.failed":
-			errType, errCode, pubMsg, rawDetail := "upstream_error", "upstream_error", publicMsgStreamInterrupted, "upstream response.failed"
+			c := newGatewayError("upstream_error").WithDetail("upstream response.failed")
 			if r, ok := ev["response"].(map[string]any); ok && r["error"] != nil {
 				rawB, _ := json.Marshal(map[string]any{"error": r["error"]})
-				c := classifyUpstreamError(http.StatusBadGateway, rawB)
-				errType, errCode, pubMsg, rawDetail = c.Type, c.Code, c.PublicMessage, c.RawDetail
+				c = classifyUpstreamError(http.StatusBadGateway, rawB)
 			}
-			_ = sw.writeString("data: " + string(marshalErrorEnvelopeBytes(errType, errCode, pubMsg)) + "\n\ndata: [DONE]\n\n")
-			streamErr = fmt.Errorf("upstream stream error: %s", rawDetail)
+			_ = sw.writeString("data: " + string(marshalErrorEnvelopeBytes(c)) + "\n\ndata: [DONE]\n\n")
+			streamErr = fmt.Errorf("upstream stream error: %s", c.DetailText())
 			return
 		case "response.created":
 			if r, ok := ev["response"].(map[string]any); ok {

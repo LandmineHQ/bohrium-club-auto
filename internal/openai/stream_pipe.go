@@ -52,8 +52,8 @@ func pipeChatSSE(ctx context.Context, w http.ResponseWriter, body io.Reader, kee
 			break
 		}
 		if c, isErr := parseInlineChatError(data); isErr {
-			_ = sw.writeString("data: " + string(marshalErrorEnvelopeBytes(c.Type, c.Code, c.PublicMessage)) + "\n\ndata: [DONE]\n\n")
-			return usage, fmt.Errorf("upstream stream error: %s", c.RawDetail)
+			_ = sw.writeString("data: " + string(marshalErrorEnvelopeBytes(c)) + "\n\ndata: [DONE]\n\n")
+			return usage, fmt.Errorf("upstream stream error: %s", c.DetailText())
 		}
 		// Extract token usage if present on chunk
 		var chunk ChatCompletionChunk
@@ -95,6 +95,9 @@ func pipeResponsesSSE(ctx context.Context, w http.ResponseWriter, body io.Reader
 
 	var curEvent string
 	var dataLines []string
+	// inbandFailure records an upstream failure reported inside a 200 stream, so
+	// the caller can log it instead of treating the request as a success.
+	var inbandFailure string
 
 	emitFrame := func() {
 		if len(dataLines) == 0 {
@@ -111,13 +114,8 @@ func pipeResponsesSSE(ctx context.Context, w http.ResponseWriter, body io.Reader
 			if curEvent == "error" || typ == "error" {
 				c := classifyUpstreamError(http.StatusBadGateway, []byte(payload))
 				if patched, err := json.Marshal(map[string]any{
-					"type": "error",
-					"error": map[string]any{
-						"type":    c.Type,
-						"code":    c.Code,
-						"message": c.PublicMessage,
-						"param":   nil,
-					},
+					"type":  "error",
+					"error": errorDetailMap(c.publicDetail()),
 				}); err == nil {
 					payload = string(patched)
 				}
@@ -125,8 +123,14 @@ func pipeResponsesSSE(ctx context.Context, w http.ResponseWriter, body io.Reader
 				// Patch client-facing previous_response_id & store flags onto response snapshots if present
 				patchClientResponseMeta(respObj, req)
 				if typ == "response.failed" && respObj["error"] != nil {
-					sanitizedErr, _ := sanitizeStreamErrorDetailMap(respObj["error"])
+					sanitizedErr, rawDetail := sanitizeStreamErrorDetailMap(respObj["error"])
 					respObj["error"] = sanitizedErr
+					if inbandFailure == "" {
+						inbandFailure = rawDetail
+					}
+				}
+				if typ == "error" && inbandFailure == "" {
+					inbandFailure = "upstream reported an error event"
 				}
 				if typ == "response.completed" || typ == "response.incomplete" {
 					terminalResp = respObj
@@ -164,6 +168,9 @@ func pipeResponsesSSE(ctx context.Context, w http.ResponseWriter, body io.Reader
 	emitFrame()
 	if err := sc.Err(); err != nil {
 		return terminalResp, usage, err
+	}
+	if inbandFailure != "" {
+		return terminalResp, usage, newInbandUpstreamError(inbandFailure)
 	}
 	return terminalResp, usage, nil
 }

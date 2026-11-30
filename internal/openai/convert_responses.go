@@ -67,7 +67,7 @@ func ParseResponsesInputItems(raw json.RawMessage, rs *ResponseStore) ([]map[str
 // matching brain.mjs (system/developer instruction placed as input[0], store=false, prompt_cache_key, stream=true).
 func NormalizeResponsesRequestForSciX(req *ResponsesRequest, model bohrium.SciXModel, allInputItems []map[string]any, effectiveInstructions *string, opts SciXRequestOptions) (map[string]any, string, error) {
 	if req.Background != nil && *req.Background {
-		return nil, "", fmt.Errorf("background mode is not supported")
+		return nil, "", invalidRequest("unsupported_parameter", "background", "background mode is not supported")
 	}
 
 	instructionRole := "system"
@@ -84,8 +84,9 @@ func NormalizeResponsesRequestForSciX(req *ResponsesRequest, model bohrium.SciXM
 	normalizedInput := make([]map[string]any, 0, len(allInputItems)+1)
 	question := ""
 	hasImage := false
+	imagePartPath := ""
 
-	for _, item := range allInputItems {
+	for idx, item := range allInputItems {
 		typ, _ := item["type"].(string)
 		switch typ {
 		case "message", "":
@@ -103,6 +104,7 @@ func NormalizeResponsesRequestForSciX(req *ResponsesRequest, model bohrium.SciXM
 			parts, textVal, imgFound := normalizeResponsesMessageContent(item["content"], roleLower)
 			if imgFound {
 				hasImage = true
+				imagePartPath = contentImagePartPath("input", idx, item["content"])
 			}
 			if roleLower == "user" && textVal != "" {
 				question = textVal
@@ -120,7 +122,7 @@ func NormalizeResponsesRequestForSciX(req *ResponsesRequest, model bohrium.SciXM
 	}
 
 	if hasImage && len(model.Input) > 0 && !model.SupportsImage() {
-		return nil, "", fmt.Errorf("model %q does not support image inputs; use kimi-k3, kimi-k3.1-pro, advanced, or vision", model.ID)
+		return nil, "", invalidRequest("unsupported_input_modality", imagePartPath, fmt.Sprintf("model %q does not support image inputs; use kimi-k3, kimi-k3.1-pro, advanced, or vision", model.ID))
 	}
 
 	callerSysText := strings.Join(leadingSysParts, "\n\n")
@@ -230,12 +232,13 @@ func NormalizeResponsesRequestForSciX(req *ResponsesRequest, model bohrium.SciXM
 // for chat_completions-native models (dspro-high, dsflash-high, kimi-k3, kimi-k3.1-pro, standard, advanced).
 func ResponsesToChatRequest(req *ResponsesRequest, model bohrium.SciXModel, allInputItems []map[string]any, effectiveInstructions *string, opts SciXRequestOptions) (map[string]any, string, error) {
 	if req.Background != nil && *req.Background {
-		return nil, "", fmt.Errorf("background mode is not supported")
+		return nil, "", invalidRequest("unsupported_parameter", "background", "background mode is not supported")
 	}
 
 	messages := make([]map[string]any, 0, len(allInputItems)+1)
 	question := ""
 	hasImage := false
+	imagePartPath := ""
 
 	if effectiveInstructions != nil && *effectiveInstructions != "" {
 		messages = append(messages, map[string]any{
@@ -254,7 +257,7 @@ func ResponsesToChatRequest(req *ResponsesRequest, model bohrium.SciXModel, allI
 		}
 	}
 
-	for _, item := range allInputItems {
+	for idx, item := range allInputItems {
 		typ, _ := item["type"].(string)
 		if typ == "" {
 			if _, ok := item["role"]; ok {
@@ -284,6 +287,7 @@ func ResponsesToChatRequest(req *ResponsesRequest, model bohrium.SciXModel, allI
 			chatContent, plainText, imgFound := responsesContentToChatContent(item["content"])
 			if imgFound {
 				hasImage = true
+				imagePartPath = contentImagePartPath("input", idx, item["content"])
 			}
 			if role == "assistant" {
 				flushAssistant()
@@ -362,6 +366,7 @@ func ResponsesToChatRequest(req *ResponsesRequest, model bohrium.SciXModel, allI
 			})
 			if len(toolImages) > 0 {
 				hasImage = true
+				imagePartPath = fmt.Sprintf("input[%d].output", idx)
 				parts := make([]map[string]any, 0, len(toolImages)+1)
 				parts = append(parts, map[string]any{
 					"type": "text",
@@ -383,10 +388,10 @@ func ResponsesToChatRequest(req *ResponsesRequest, model bohrium.SciXModel, allI
 	flushAssistant()
 
 	if len(messages) == 0 {
-		return nil, "", fmt.Errorf("input or instructions is required")
+		return nil, "", invalidRequest("missing_required_parameter", "input", "input or instructions is required")
 	}
 	if hasImage && len(model.Input) > 0 && !model.SupportsImage() {
-		return nil, "", fmt.Errorf("model %q does not support image inputs; use kimi-k3, kimi-k3.1-pro, advanced, or vision", model.ID)
+		return nil, "", invalidRequest("unsupported_input_modality", imagePartPath, fmt.Sprintf("model %q does not support image inputs; use kimi-k3, kimi-k3.1-pro, advanced, or vision", model.ID))
 	}
 	if question == "" && effectiveInstructions != nil {
 		question = *effectiveInstructions

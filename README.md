@@ -142,6 +142,7 @@ docs-site/               VitePress 文档工程
 | `BOHRIUM_GATEWAY_SESSION_TITLE` | `true` | 是否在会话首轮自动生成标题（计入同轮光子） |
 | `BOHRIUM_GATEWAY_OTLP_TRACES` | `true` | 是否开启 OTLP 请求与工具轨迹上报 |
 | `BOHRIUM_GATEWAY_RETENTION_DAYS` | `180` | OpenAI 用量看板数据保留天数（1–3650） |
+| `BOHRIUM_LOG_LEVEL` | `info` | 进程日志级别（`debug`/`info`/`warn`/`error`），JSON 结构化输出 |
 
 ---
 
@@ -174,7 +175,8 @@ docs-site/               VitePress 文档工程
 | `GET` | `/api/logs` | 查询 SQLite 执行日志（支持 `accountId`、`limit`） |
 | `GET` / `POST` | `/api/recon/{status,pull,diff}` | 前端快照状态、拉取基线与漂移检测 |
 | `GET` / `PUT` | `/api/gateway/{status,settings,pool}` | 网关状态、配置（含数据保留天数）与路由池成员调整 |
-| `GET` / `POST` | `/api/gateway/analytics`、`analytics/logs`、`analytics/purge` | 按时间/Key/模型/账号聚合 Token 看板、详细调用记录分页检索（含推理强度/端点/桥接/计费策略/首字 TTFT/IP/UA）与手动清理 |
+| `GET` / `POST` | `/api/gateway/analytics`、`analytics/logs`、`analytics/purge` | 按时间/Key/模型/账号聚合 Token 看板、详细调用记录分页检索（含推理强度/端点/桥接/计费策略/首字 TTFT/IP/UA/错误来源与环节）与手动清理 |
+| `GET` | `/api/gateway/analytics/error/{requestId}` | 读取单次失败请求留存的入站快照、上游载荷/响应与故障转移链路 |
 | `GET` / `DELETE` | `/api/gateway/bindings` & `bindings/{hash}` | 查询、解绑或清空 7 天会话绑定 |
 | `GET` / `POST` / `PATCH` / `DELETE` | `/api/gateway/keys` & `keys/{id}` | 管理 `/v1/*` API Key、模型/速率/并发/有效期与 Token 或光子积分限额策略及用量（两类额度互斥）；`POST keys/{id}/regenerate` 轮换密钥 |
 | `POST` | `/api/gateway/{models/refresh,preflight,playground}` | 刷新模型目录、额度预检与在线调试 |

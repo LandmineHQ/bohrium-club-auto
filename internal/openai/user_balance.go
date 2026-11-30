@@ -57,11 +57,11 @@ type UserBalanceResponse struct {
 func (g *Gateway) handleGetUserBalance(w http.ResponseWriter, r *http.Request) {
 	key, ok := callerKeyPolicy(r.Context())
 	if !ok || key.ID == "" {
-		WriteError(w, http.StatusBadRequest, "invalid_request_error", "api_key_required", "The user balance endpoint requires a concrete API key; anonymous access has no key-level quota")
+		g.fail(w, r.Context(), newGatewayError("api_key_required"), failOptions{})
 		return
 	}
 	if g.mgr == nil || g.mgr.Store() == nil {
-		WriteError(w, http.StatusInternalServerError, "server_error", "store_error", publicMsgStoreError)
+		g.fail(w, r.Context(), newGatewayError("store_error"), failOptions{})
 		return
 	}
 	now := time.Now().UTC()
@@ -71,12 +71,12 @@ func (g *Gateway) handleGetUserBalance(w http.ResponseWriter, r *http.Request) {
 		g.cfg.Get().Schedule.Timezone,
 	)
 	if err != nil {
-		WriteError(w, http.StatusInternalServerError, "server_error", "store_error", publicMsgStoreError)
+		g.fail(w, r.Context(), newGatewayError("store_error").WithDetail(err.Error()), failOptions{})
 		return
 	}
 	photonUsed, err := g.mgr.Store().GatewayKeyPhotonUsageForAdmission(key.ID)
 	if err != nil {
-		WriteError(w, http.StatusInternalServerError, "server_error", "store_error", publicMsgStoreError)
+		g.fail(w, r.Context(), newGatewayError("store_error").WithDetail(err.Error()), failOptions{})
 		return
 	}
 	resp := buildUserBalanceResponse(key, totalUsed, dailyUsed, photonUsed, g.poolTotalPhotons(), now)

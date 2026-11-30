@@ -43,6 +43,41 @@ type GatewayUsageRecord struct {
 	PhotonState      string    `json:"photonState,omitempty"`
 	PhotonCurrency   string    `json:"photonCurrency,omitempty"`
 	Error            string    `json:"error,omitempty"`
+	// ErrorOrigin/Stage/Code identify who failed, at which pipeline step, and
+	// with which stable code.
+	ErrorOrigin    string `json:"errorOrigin,omitempty"`
+	ErrorStage     string `json:"errorStage,omitempty"`
+	ErrorCode      string `json:"errorCode,omitempty"`
+	UpstreamStatus int    `json:"upstreamStatus,omitempty"`
+	UpstreamCode   string `json:"upstreamCode,omitempty"`
+	// RequestGroup links the failover attempts of a single caller request.
+	RequestGroup string `json:"requestGroup,omitempty"`
+	AttemptIndex int    `json:"attemptIndex,omitempty"`
+	// Uncounted marks rejections decided before routing, which must not inflate
+	// per-key request totals. The zero value counts the row.
+	Uncounted bool `json:"uncounted,omitempty"`
+}
+
+// Failure origin values persisted in gateway_usage_logs.error_origin.
+const (
+	ErrorOriginClient   = "client"
+	ErrorOriginGateway  = "club-auto"
+	ErrorOriginUpstream = "upstream"
+)
+
+// GatewayErrorEvent stores the heavy diagnostic artifacts of a failed request.
+// It is written once per failed caller request and purged on a shorter schedule
+// than usage analytics.
+type GatewayErrorEvent struct {
+	RequestID            string    `json:"requestId"`
+	CreatedAt            time.Time `json:"createdAt"`
+	Origin               string    `json:"origin"`
+	Stage                string    `json:"stage"`
+	Code                 string    `json:"code"`
+	RequestJSON          string    `json:"requestJson,omitempty"`
+	UpstreamRequestJSON  string    `json:"upstreamRequestJson,omitempty"`
+	UpstreamResponseText string    `json:"upstreamResponseText,omitempty"`
+	AttemptChainJSON     string    `json:"attemptChainJson,omitempty"`
 }
 
 // photonCostArg stores NULL until a photon amount is known, so "unknown" never
@@ -101,6 +136,9 @@ type UsageLogsQueryOptions struct {
 	AccountID string
 	Status    string // "" | "all" | "success" | "error"
 	Stream    string // "" | "all" | "true" | "false"
+	Origin    string // "" | "client" | "club-auto" | "upstream"
+	Stage     string // "" | ingress | decode | ...
+	Code      string // exact error_code match
 	Query     string // substring search across IP, UA, model, key, account, requestId, sessionHash, error
 	Timezone  string
 	Now       time.Time
