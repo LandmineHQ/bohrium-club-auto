@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import { toast } from "sonner"
 import { ExternalLink, QrCode } from "lucide-react"
 import { ApiError, apiRequest } from "@/lib/api"
@@ -39,7 +39,47 @@ interface AccountLoginDialogProps {
   onSuccess: (accountId?: string) => Promise<void>
 }
 
-const OFFICIAL_LOGIN_URL = "https://platform.bohrium.com/login?business=Bohrium&channel=scix-desktop&lang=zh-cn"
+// Official login entry. The upstream login card only enables its desktop-channel
+// capabilities when it receives `channel=scix-desktop` together with the matching
+// `client_capabilities` list; `lang` is matched against the platform enum `zh-cn` /
+// `en-us`, and the entry pins `en-us` so the card opens in its English variant.
+// Desktop-webview-only parameters (`parent_origin`, `redirect`, `insLogoUrl` and the
+// `hide*`/`hls`/`hol`/`hel` UI flags) are deliberately absent: they target the embedded
+// desktop webview host and a third-party CDN asset, and are inert in a top-level browser tab.
+// Keep this list aligned with the contract note in AGENTS.md §4.
+const OFFICIAL_LOGIN_URL =
+  "https://platform.bohrium.com/login" +
+  "?business=Bohrium" +
+  "&channel=scix-desktop" +
+  "&lang=en-us" +
+  "&client_capabilities=edu_org_login%2Ccarsi_login"
+
+function OfficialLoginLink({
+  href,
+  title,
+  onNavigate,
+  children,
+}: {
+  href: string
+  title?: string
+  onNavigate?: () => void
+  children: ReactNode
+}) {
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={title}
+      onClick={() => onNavigate?.()}
+      className="inline-flex items-center gap-1 rounded-sm py-1 text-xs font-medium text-blue-600 underline underline-offset-2 hover:text-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-blue-400 dark:hover:text-blue-300"
+    >
+      <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+      {children}
+      <span className="sr-only">（在新标签页打开）</span>
+    </a>
+  )
+}
 
 const OAUTH_PROVIDERS = [
   { id: "google", label: "Google 登录" },
@@ -218,16 +258,6 @@ export function AccountLoginDialog({
     if (captchaOpen) return
     if (activeTab === "wechat" && next !== "wechat") resetWeChat()
     setActiveTab(next)
-  }
-
-  function openOfficialLoginWindow() {
-    window.open(
-      OFFICIAL_LOGIN_URL,
-      "bohrium_official_login",
-      "noopener,noreferrer,width=520,height=720"
-    )
-    changeLoginTab("token")
-    toast.info("已打开玻尔官方登录窗口，登录完成后请复制浏览器 Cookie 中的 brmToken 粘贴到下方")
   }
 
   async function finishLogin(res: AccountLoginResult, methodLabel: string) {
@@ -868,16 +898,13 @@ export function AccountLoginDialog({
               />
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={openOfficialLoginWindow}
-                title="若后端发码触发上游阿里云 WAF，可直接在新窗口登录官网后导入 brmToken"
+              <OfficialLoginLink
+                href={OFFICIAL_LOGIN_URL}
+                title="若后端发码触发上游阿里云 WAF，可在新标签页打开官方登录页后导入 brmToken"
+                onNavigate={() => changeLoginTab("token")}
               >
-                <ExternalLink className="h-3.5 w-3.5" />
-                打开官方登录窗口
-              </Button>
+                打开官方登录页
+              </OfficialLoginLink>
               <Button onClick={submitOTP} disabled={otpSubmitting}>
                 验证码登录
               </Button>
@@ -908,16 +935,13 @@ export function AccountLoginDialog({
               />
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={openOfficialLoginWindow}
-                title="若后端登录触发上游阿里云 WAF，可直接在新窗口登录官网后导入 brmToken"
+              <OfficialLoginLink
+                href={OFFICIAL_LOGIN_URL}
+                title="若后端登录触发上游阿里云 WAF，可在新标签页打开官方登录页后导入 brmToken"
+                onNavigate={() => changeLoginTab("token")}
               >
-                <ExternalLink className="h-3.5 w-3.5" />
-                打开官方登录窗口
-              </Button>
+                打开官方登录页
+              </OfficialLoginLink>
               <Button onClick={submitPassword} disabled={pwBusy}>
                 {pwBusy ? "验证登录中..." : "密码登录"}
               </Button>
@@ -927,14 +951,13 @@ export function AccountLoginDialog({
           <TabsContent value="token" className="space-y-3">
             <div className="rounded-md border bg-muted/40 p-3 text-xs space-y-2">
               <div className="text-muted-foreground leading-relaxed">
-                推荐用于邮箱/密码账号：点击下方按钮在官方独立窗口完成登录（自然通过阿里云 WAF 与腾讯验证），随后在浏览器开发者工具（<kbd className="rounded border bg-background px-1">F12</kbd> → Application → Cookies）复制{" "}
+                推荐用于邮箱/密码账号：点击下方链接在新标签页打开官方登录页完成登录（自然通过阿里云 WAF 与腾讯验证），随后在浏览器开发者工具（<kbd className="rounded border bg-background px-1">F12</kbd> → Application → Cookies）复制{" "}
                 <code>brmToken</code> 粘贴到下方即可，导入后后台会自动续期。
               </div>
               <div>
-                <Button type="button" variant="outline" size="xs" onClick={openOfficialLoginWindow}>
-                  <ExternalLink className="h-3 w-3" />
-                  打开玻尔官方登录窗口 (platform.bohrium.com)
-                </Button>
+                <OfficialLoginLink href={OFFICIAL_LOGIN_URL}>
+                  打开玻尔官方登录页 (platform.bohrium.com)
+                </OfficialLoginLink>
               </div>
             </div>
             <div className="space-y-1.5">

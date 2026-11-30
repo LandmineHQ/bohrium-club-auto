@@ -36,12 +36,12 @@
 支持手机号、邮箱或学术码（Account ID）+ 密码登录，复现了 `platform.bohrium.com` 的 AES-128-CBC（PKCS7 + 双重 Base64）加密逻辑；提交前先通过 `/api/captcha/check_user` 判断是否免验，如需人机验证则自动在页面弹出官方腾讯云图形验证组件供您手动完成验证，再携带验证票据提交 `/api/account/v3/login`。
 
 ::: warning 上游阿里云 WAF 说明
-`platform.bohrium.com` 对部分后端直连发码/密码登录请求可能返回阿里云 WAF 浏览器环境质询（本程序不会绕过 WAF）。若遇到拦截提示，请直接点击弹窗内的 **「打开官方登录窗口」** 在浏览器完成官网登录，再将 Cookie 中的 `brmToken` 粘贴到 **「导入 Token」** 页签（导入一次后后台自动续期），或使用 **微信扫码 / 第三方 OAuth**。
+`platform.bohrium.com` 对部分后端直连发码/密码登录请求可能返回阿里云 WAF 浏览器环境质询（本程序不会绕过 WAF）。若遇到拦截提示，请直接点击弹窗内的 **「打开官方登录页」** 链接（点击后自动切到「导入 Token」页签）在新标签页完成官网登录，再将 Cookie 中的 `brmToken` 粘贴到 **「导入 Token」** 页签（导入一次后后台自动续期），或使用 **微信扫码 / 第三方 OAuth**。
 :::
 
 ## 方式五：导入 `brmToken`
 
-点击 **「打开玻尔官方登录窗口」** 在独立窗口完成登录，或从已登录 `club.bohrium.com` / `www.bohrium.com` 的浏览器 DevTools → Application → Cookies 中复制 `brmToken`（支持直接粘贴整段 Cookie 字符串），在 **「导入 Token」** 标签页提交即可。
+点击 **「打开玻尔官方登录页」** 链接（可直接复制该链接分享给自己）在新标签页完成登录，链接会携带桌面通道所需的 `business` / `channel` / `client_capabilities` 参数；完成后回到本页在 **「导入 Token」** 标签页提交，或从已登录 `club.bohrium.com` / `www.bohrium.com` 的浏览器 DevTools → Application → Cookies 中复制 `brmToken`（支持直接粘贴整段 Cookie 字符串）后提交即可。
 
 ## 自动续期机制
 

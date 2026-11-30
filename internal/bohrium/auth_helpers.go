@@ -221,7 +221,7 @@ func isAliyunWAFResponse(body []byte) bool {
 }
 
 func wafBlockedErr(action string) error {
-	return fmt.Errorf("%s被上游阿里云 WAF 拦截，后端直连无法通过官网浏览器环境校验；请点击「打开官方登录窗口」在浏览器完成登录后，复制 Cookie 中的 brmToken 粘贴到「导入 Token」页签，或改用微信扫码 / 第三方 OAuth 登录", action)
+	return fmt.Errorf("%s被上游阿里云 WAF 拦截，后端直连无法通过官网浏览器环境校验；请点击「打开官方登录页」在浏览器完成登录后，复制 Cookie 中的 brmToken 粘贴到「导入 Token」页签，或改用微信扫码 / 第三方 OAuth 登录", action)
 }
 
 func extractPlatformErrMsg(parsed map[string]any, raw []byte) string {
