@@ -67,6 +67,17 @@ func (s *Store) ensureUsageColumns() error {
 			return err
 		}
 	}
+	// These indexes reference migrated columns, so they must be created after the ALTERs
+	// above: an older database has the table but not the columns, and CREATE INDEX inside
+	// the main DDL block would fail there with "no such column" before this runs.
+	for _, idx := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_usage_origin_created ON gateway_usage_logs(error_origin, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_code_created ON gateway_usage_logs(error_code, created_at DESC)`,
+	} {
+		if _, err := s.db.Exec(idx); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

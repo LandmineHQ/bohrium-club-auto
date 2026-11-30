@@ -146,8 +146,6 @@ CREATE INDEX IF NOT EXISTS idx_usage_created ON gateway_usage_logs(created_at DE
 CREATE INDEX IF NOT EXISTS idx_usage_key_created ON gateway_usage_logs(api_key_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_model_created ON gateway_usage_logs(model, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_account_created ON gateway_usage_logs(account_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_usage_origin_created ON gateway_usage_logs(error_origin, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_usage_code_created ON gateway_usage_logs(error_code, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS gateway_error_events (
     request_id             TEXT PRIMARY KEY,
