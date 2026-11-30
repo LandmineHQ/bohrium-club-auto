@@ -71,6 +71,7 @@ type requestScope struct {
 	// Evidence inputs are retained cheaply and only turned into a snapshot when
 	// a failure actually occurs; see buildEvidence.
 	inMeta     inboundMeta
+	inMetaSet  bool
 	rawInbound []byte
 	upPath     string
 	upExec     string
@@ -178,7 +179,20 @@ func (sc *requestScope) rememberInbound(r *http.Request, body []byte) {
 		return
 	}
 	sc.inMeta = inboundMetaFromRequest(r)
+	sc.inMetaSet = true
 	sc.rawInbound = body
+}
+
+// rememberInboundMeta records the caller metadata without retaining the body.
+// It is used for bodies that are streamed (multipart uploads) or too large to
+// keep in memory, so failed-request evidence still names method, path, query,
+// content type, and declared length.
+func (sc *requestScope) rememberInboundMeta(r *http.Request) {
+	if sc == nil {
+		return
+	}
+	sc.inMeta = inboundMetaFromRequest(r)
+	sc.inMetaSet = true
 }
 
 // rememberUpstreamRequest retains the exact payload sent upstream for the same
@@ -233,7 +247,7 @@ func (sc *requestScope) buildEvidence() {
 	if mode == captureOff {
 		return
 	}
-	if sc.inbound == nil && sc.rawInbound != nil {
+	if sc.inbound == nil && sc.inMetaSet {
 		sc.inbound = newInboundCapture(sc.inMeta, sc.rawInbound, mode, maxBytes)
 	}
 	if sc.upReq == nil && sc.rawPayload != nil {

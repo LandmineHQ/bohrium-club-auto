@@ -30,7 +30,7 @@ type nativeServiceCall struct {
 }
 
 func isNativeServiceEndpoint(path string) bool {
-	return path == "/v1/images/generations" || path == "/v1/search"
+	return path == "/v1/images/generations" || path == "/v1/images/edits" || path == "/v1/search"
 }
 
 // serveNativeService shares pool selection, key/model policy, safe failover and
@@ -278,13 +278,15 @@ func copyNativeResponseHeaders(w http.ResponseWriter, h http.Header) {
 	if v := strings.TrimSpace(h.Get("Retry-After")); v != "" && len(v) <= 512 && !strings.ContainsAny(v, "\r\n") {
 		w.Header().Set("Retry-After", v)
 	}
+	// Upstream request and service-call IDs are opaque tokens; anything that is
+	// not a bare identifier could carry a URL, host, or supplier name.
 	for _, name := range []string{"Openai-Request-Id", "X-Request-Id"} {
-		if v := strings.TrimSpace(h.Get(name)); v != "" && len(v) <= 512 && !strings.ContainsAny(v, "\r\n") {
+		if v := safeUpstreamRequestID(h.Get(name)); v != "" {
 			w.Header().Set("X-Upstream-Request-Id", v)
 			break
 		}
 	}
-	if v := strings.TrimSpace(h.Get("X-Service-Call-Id")); v != "" && len(v) <= 512 && !strings.ContainsAny(v, "\r\n") {
+	if v := safeUpstreamRequestID(h.Get("X-Service-Call-Id")); v != "" {
 		w.Header().Set("X-Service-Call-Id", v)
 	}
 }

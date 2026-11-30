@@ -366,7 +366,7 @@ func (c *Client) DoSciXLLM(ctx context.Context, subPath string, payload []byte, 
 		req.Header.Set("traceparent", traceparent)
 		req.Header.Set(SciXExecutionHeader, execHeader)
 		req.Header.Set(SciXRuntimeHeader, SciXRuntimeValue)
-		if cleanPath == "images/generations" {
+		if cleanPath == "images/generations" || cleanPath == "images/edits" {
 			return c.http.DoNativeStreamNoRedirect(req)
 		}
 		return c.http.DoNativeStream(req)

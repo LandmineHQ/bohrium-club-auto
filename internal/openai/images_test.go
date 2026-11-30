@@ -44,6 +44,7 @@ func TestImageGenerationsNativeContract(t *testing.T) {
 		{name: "fine native model", body: `{"prompt":"Draw a blue molecule","model":"gpt-image-2.5-sunburst","n":1,"size":"auto","quality":"high","background":"auto","output_format":"jpeg","response_format":"b64_json"}`, model: "gpt-image-2.5-sunburst", quality: "high", outputFormat: "jpeg"},
 		{name: "standard alias", body: `{"prompt":"Draw a blue molecule","model":"standard"}`, model: "gpt-image-2.5-flare", quality: "medium", outputFormat: "png"},
 		{name: "fine alias", body: `{"prompt":"Draw a blue molecule","model":"fine"}`, model: "gpt-image-2.5-sunburst", quality: "medium", outputFormat: "png"},
+		{name: "compat no-op fields", body: `{"prompt":"Draw a blue molecule","quality":"hd","stream":false,"user":"u-1","safety_identifier":"s-1"}`, model: "gpt-image-2.5-flare", quality: "high", outputFormat: "png"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -162,10 +163,9 @@ func TestImageGenerationsRejectUnsupportedRequests(t *testing.T) {
 		{"wrong count type", `{"prompt":"draw","n":"1"}`},
 		{"explicit dimensions", `{"prompt":"draw","size":"1024x1024"}`},
 		{"transparent background", `{"prompt":"draw","background":"transparent"}`},
-		{"invalid quality", `{"prompt":"draw","quality":"hd"}`},
 		{"unsupported format", `{"prompt":"draw","output_format":"webp"}`},
 		{"URL output", `{"prompt":"draw","response_format":"url"}`},
-		{"stream option", `{"prompt":"draw","stream":false}`},
+		{"stream option", `{"prompt":"draw","stream":true}`},
 		{"detail option", `{"prompt":"draw","detail":"fine"}`},
 		{"reference images", `{"prompt":"draw","images":[]}`},
 		{"unknown option", `{"prompt":"draw","seed":123}`},
@@ -334,5 +334,43 @@ func TestImageGenerationsHonorsModelPolicy(t *testing.T) {
 				t.Fatalf("image request bypassed model policy: status=%d calls=%d body=%+v", resp.StatusCode, calls.Load(), envelope)
 			}
 		})
+	}
+}
+
+func TestImageGenerationsDropUnknownUpstreamFields(t *testing.T) {
+	_, gwSrv, _, _, apiKey, _ := setupTestGatewayEnv(t, true, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"created":null,`+
+			`"data":[{"b64_json":"`+testGeneratedPNG+`","url":"https://internal.example.invalid/x.png","request_id":"secret"}],`+
+			`"upstream_secret":"hidden","size":"1024x1024","output_format":"png"}`)
+	})
+	resp := postImageGeneration(t, gwSrv.URL, apiKey, `{"prompt":"draw"}`)
+	raw := readAll(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, raw)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if created, ok := out["created"].(float64); !ok || created <= 0 {
+		t.Fatalf("null created was not replaced: %s", raw)
+	}
+	if _, leaked := out["upstream_secret"]; leaked {
+		t.Fatalf("unknown upstream field was forwarded: %s", raw)
+	}
+	data, ok := out["data"].([]any)
+	if !ok || len(data) != 1 {
+		t.Fatalf("unexpected image data: %s", raw)
+	}
+	entry, ok := data[0].(map[string]any)
+	if !ok || len(entry) != 1 || entry["b64_json"] != testGeneratedPNG {
+		t.Fatalf("unknown image fields were forwarded: %s", raw)
+	}
+	if out["size"] != "1024x1024" || out["output_format"] != "png" {
+		t.Fatalf("documented metadata was dropped: %s", raw)
+	}
+	if strings.Contains(string(raw), "internal.example.invalid") {
+		t.Fatalf("upstream URL leaked: %s", raw)
 	}
 }

@@ -1,6 +1,6 @@
 # OpenAI 兼容网关（多账号混合池 · Chat Completions & Responses API）
 
-`bohrium-club-auto` 内置了一套严格遵循 **Bohrium 桌面客户端（SciX）原生协议** 的多账号混合路由 OpenAI 兼容网关，向外暴露标准的 `/v1/models`、CC Switch 兼容的 `/v1/user/balance`、`/v1/chat/completions`、`/v1/responses`、`/v1/images/generations` 以及扩展 `/v1/search` 接口。
+`bohrium-club-auto` 内置了一套严格遵循 **Bohrium 桌面客户端（SciX）原生协议** 的多账号混合路由 OpenAI 兼容网关，向外暴露标准的 `/v1/models`、CC Switch 兼容的 `/v1/user/balance`、`/v1/chat/completions`、`/v1/responses`、`/v1/images/generations`、`/v1/images/edits` 以及扩展 `/v1/search` 接口。
 
 ## 多账号路由池与余额加权粘性绑定（SQLite）
 
@@ -47,7 +47,7 @@
 - **与旧版的错误码差异**：除下文列出的补充外，原有 `code` 取值保持不变；仅两处因需要区分来源而拆分为新码——上游 `429` 记为 `upstream_rate_limited`（原为 `rate_limit_exceeded`，该码现在专指调用方限流），上游 `413` 记为 `upstream_payload_too_large`。上游 `422` 仍返回 `422`。
 - **脱敏边界不变**：上游 URL、主机、IP、端口、服务品牌词与原始报文仍不会出现在对客响应中；上游 4xx 也一律使用固定文案，原始原因只写入服务端用量记录。
 - **失败取证**：失败请求按 `gateway.errorCapture` 策略留存证据（默认 `full`），包含入站请求结构摘要与脱敏后的请求体、发往上游的载荷摘要、上游响应原文（截断 16 KiB）、以及多次故障转移的完整失败链路；单次失败的证据总量受 `gateway.errorCaptureMaxBytes`（默认 256 KiB）约束，图片与内联二进制（data URI、`b64_json`、`file_data`、`source.data` 等）会被替换为 `[image: <mime> <bytes>]` / `[binary: <bytes>]` 摘要，查询串中的凭据参数同样被替换，`Authorization` 永不落库。记录保存在 SQLite `gateway_error_events` 表（最多 20000 行），按 `gateway.errorCaptureRetentionDays`（默认 14 天）清理，可通过控制台「详细使用记录」详情面板或 `GET /api/gateway/analytics/error/{requestId}` 查看。
-- **失败计次口径**：一次调用只产生一条"根"记录（`X-Request-Id` 指向它）；`/v1/images/generations` 与 `/v1/search` 的故障转移会为被放弃的账号另记一行（`request_group` 相同、`attempt_index` 为各自序号），这些行标记为不计入密钥累计用量，只用于该轮次的结算与排障。上游在 `200` 流中返回的错误事件（SSE `error` 块、`response.failed`）同样记为失败，不会显示为成功。
+- **失败计次口径**：一次调用只产生一条"根"记录（`X-Request-Id` 指向它）；图像与搜索端点的故障转移会为被放弃的账号另记一行（`request_group` 相同、`attempt_index` 为各自序号），这些行标记为不计入密钥累计用量，只用于该轮次的结算与排障。上游在 `200` 流中返回的错误事件（SSE `error` 块、`response.failed`）同样记为失败，不会显示为成功。
 - **控制台视图**：用量记录表新增「来源 / 错误码」列与来源、环节筛选；详情面板给出错误来源、环节、错误码、上游状态、对客消息、内部详情、请求快照与失败链路时间线。管理端「控制台调试」请求额外附带 `error.debug`（含内部详情与整条尝试链），外部调用方永远拿不到该字段。
 ## 模型 ID 映射（对外重命名）
 
@@ -59,7 +59,7 @@
 - 原模型 ID 保持可用，便于未迁移的客户端继续工作；`gateway.defaultModel` 与 Key 级默认模型既可填原 ID 也可填映射名。映射名不得与原 ID、其它模型 ID、任一模型的名称（`name` / `presentation.name`）或已有映射名重复，也不能包含空白字符与 `/ \ ? # %`，违者返回 `400`；同一映射名被并发写入时后到者返回 `409`。
 - 模型 ID 与映射名冲突时的解析顺序固定为：原模型 ID > 映射名 > 模型名称回退，因此映射名永远不会被另一个模型的名称抢走；若上游后续新增了与现存映射名同名的模型，该 ID 归真实模型所有，建议在模型目录更新后复查映射。
 - API Key 的模型白名单同时匹配原 ID 与映射名，因此按原 ID 配置的白名单不会因为客户端改用映射名而失效；映射名只有在不与其他模型 ID 重名时才扩展白名单，避免越权访问别的模型。用量日志的「模型 / 推理强度」列仍记录原 ID，客户端实际发送的映射名以「别名」标签显示。
-- 配置持久化在 `data/config.json` 的 `gateway.modelAliases`（`{"<原模型 ID>": "<对外模型 ID>"}`），也可直接编辑；手工编辑时若出现同一映射名被多个模型占用，网关按键名排序保留确定的一条并丢弃其余条目（API 写入则返回 `409`），因此控制台写入与直接改文件的结果始终可预测。`/v1/images/generations` 与 `/v1/search` 使用固定服务模型，不参与该映射。
+- 配置持久化在 `data/config.json` 的 `gateway.modelAliases`（`{"<原模型 ID>": "<对外模型 ID>"}`），也可直接编辑；手工编辑时若出现同一映射名被多个模型占用，网关按键名排序保留确定的一条并丢弃其余条目（API 写入则返回 `409`），因此控制台写入与直接改文件的结果始终可预测。`/v1/images/generations`、`/v1/images/edits` 与 `/v1/search` 使用固定服务模型，不参与该映射。
 
 ## 双向跨协议桥接
 
@@ -94,15 +94,16 @@ Bohrium 上游对不同模型限定了原生端点：
 | `GET` | `/v1/user/balance` | CC Switch 通用余额接口；Token 限额下以 `TOKEN` 为单位返回累计与当日额度取小后的有效剩余，光子限额下以 `PHOTON` 为单位返回剩余光子及 `photon_limit`/`photon_used`/`photon_remaining`，未设限额时以 `PHOTON` 为单位返回路由池可用总光子数 |
 | `POST` | `/v1/chat/completions` | 完整 Chat Completions（SSE/非流式、工具调用、`reasoning_effort`、多模态图像、`response_format`） |
 | `POST` | `/v1/responses` | 完整 Responses API（SSE/非流式、`instructions`、`input` 项数组、工具调用、推理、视觉、`previous_response_id`） |
-| `POST` | `/v1/images/generations` | 同步 Base64 生图（`gpt-image-2.5-flare` / `gpt-image-2.5-sunburst`，`n=1`、`size=auto`，不含编辑与 URL 托管） |
+| `POST` | `/v1/images/generations` | 同步 Base64 生图（`gpt-image-2.5-flare` / `gpt-image-2.5-sunburst`，`n=1`、`size=auto`，不含 URL 托管） |
+| `POST` | `/v1/images/edits` | 同步 Base64 图像编辑（OpenAI `multipart/form-data` 或桌面客户端 JSON `images[].image_url`，1–5 张参考图） |
 | `POST` | `/v1/search` | 扩展网页/论文搜索接口（独立调用，非 OpenAI 内置 `web_search` 托管工具） |
 | `GET` | `/v1/responses/{id}` | 获取已存储的响应对象 |
 | `GET` | `/v1/responses/{id}/input_items` | 获取已存储响应的输入项列表 |
 | `DELETE` | `/v1/responses/{id}` | 删除本地存储的响应记录 |
 
-## 图像生成与搜索
+## 图像生成、编辑与搜索
 
-两者沿用 API Key、显式入池账号、速率/并发限制及轮次光子追踪，但不走 Chat/Responses 的工具循环。调用者必须使用**光子额度 Key 或未设消费额度的 Key**；仅 Token 限额的 Key 返回 `403 quota_unit_not_supported`，避免不可按 Token 度量的服务绕过额度控制。光子额度耗尽返回 `429 photon_quota_exceeded`。
+图像与搜索接口沿用 API Key、显式入池账号、速率/并发限制及轮次光子追踪，但不走 Chat/Responses 的工具循环。调用者必须使用**光子额度 Key 或未设消费额度的 Key**；仅 Token 限额的 Key 返回 `403 quota_unit_not_supported`，避免不可按 Token 度量的服务绕过额度控制。光子额度耗尽返回 `429 photon_quota_exceeded`。
 
 ### 同步图像生成（`POST /v1/images/generations`）
 
@@ -119,12 +120,47 @@ curl http://127.0.0.1:8788/v1/images/generations \
 | --- | --- |
 | `prompt` | 必填非空字符串，画幅比例可在提示词中描述 |
 | `model` | 默认 `gpt-image-2.5-flare`；精细档 `gpt-image-2.5-sunburst`；兼容别名 `standard` / `fine` |
-| `n` / `size` / `background` | 仅支持 `1` / `auto` / `auto` |
-| `quality` | `low` / `medium`（默认）/ `high` / `auto` |
+| `n` / `size` / `background` | 仅支持 `1` / `auto` / `auto`，其它取值返回 `400` |
+| `quality` | `low` / `medium`（默认）/ `high` / `auto`；兼容旧值 `standard`→`medium`、`hd`→`high` |
 | `output_format` | `png`（默认）/ `jpeg` |
-| `response_format` | 仅支持 `b64_json`（默认） |
+| `response_format` | 仅支持 `b64_json`（默认）；`url` 返回 `400` |
 
-未知字段、显式 `null`、`stream`、多图、自定义像素尺寸与 URL 输出均返回 `400`；不支持参考图编辑或 `multipart/form-data`。该接口遵循独立 JSON Images 协议，不从文本模型目录校验，也不调用文本模型的 `preflight`。整体超时 300 秒，不跟随重定向。
+未知字段与显式 `null` 返回 `400`；`n` 在 1–10 之外返回 `invalid_image_request`，`n=2–10`、自定义像素尺寸、`background` 非 `auto`、`output_format` 为 `webp`/`gif`、`response_format=url`、`stream=true` 与 `mask`/`markup` 等当前无法兑现的取值返回 `400`（`unsupported_parameter`），不做静默降级。`stream=false`、`user`、`safety_identifier` 可被接受但不产生副作用。该接口遵循独立 JSON Images 协议，不从文本模型目录校验，也不调用文本模型的 `preflight`。整体超时 300 秒，不跟随重定向。
+
+### 同步图像编辑（`POST /v1/images/edits`）
+
+支持两种请求体，网关都会归一化为桌面客户端的原生 JSON（`images: [{image_url: "data:image/…;base64,…"}]`）后上行。
+
+**OpenAI `multipart/form-data`**（官方 SDK `images.edit()` 的默认形态）：
+
+```bash
+curl http://127.0.0.1:8788/v1/images/edits \
+  -H "Authorization: Bearer sk-brm-YOUR_KEY" \
+  -F image=@reference.png \
+  -F image=@second-reference.png \
+  -F prompt="把两张图的配色统一成冷色调，保留原有细节" \
+  -F quality=high
+```
+
+**桌面客户端 JSON**（`images[].image_url` 为 Base64 data URL）：
+
+```bash
+curl http://127.0.0.1:8788/v1/images/edits \
+  -H "Authorization: Bearer sk-brm-YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt-image-2.5-flare","prompt":"把背景换成深色","images":[{"image_url":"data:image/png;base64,iVBORw0KGgo…"}]}'
+```
+
+| 参数 | 范围 / 默认值 |
+| --- | --- |
+| `image` / `images` | 必填，1–5 张。multipart 用 `image` 文件部件（也接受 `image[]` 与文本 data URL），JSON 用 `images[].image_url` |
+| 图片格式 | PNG / JPEG / WebP / GIF，按字节魔数识别；声明类型与字节不符时以字节为准 |
+| 单图 / 整包大小 | 单图 ≤ 20 MiB，整个请求 ≤ 32 MiB |
+| `prompt` | 必填非空，≤ 32000 字符 |
+| `model` / `quality` / `output_format` / `response_format` | 与生图一致 |
+| `mask` / `markup` | 不支持，返回 `400`；远端图片 URL 也不会代取 |
+
+编辑与生成共用账号池、Key 策略、光子结算与失败计次口径；`n` 固定为 `1`，需要多张结果时请并发发起多次请求。
 
 ### 网页与论文搜索（`POST /v1/search`）
 
@@ -148,9 +184,9 @@ curl http://127.0.0.1:8788/v1/search \
 
 ### 权限、限额与结算说明
 
-Key 的 `allowedModels` 与全局 `gateway.modelEnabled` 开关统一使用规范 ID：生图使用 `gpt-image-2.5-flare` / `gpt-image-2.5-sunburst`（`standard` / `fine` 先规范化后校验），搜索使用服务策略 ID `web-search` / `paper-search`。文本 `/v1/models` 目录不保证列出上述独立服务 ID，限制白名单的 Key 可通过管理接口显式添加。
+Key 的 `allowedModels` 与全局 `gateway.modelEnabled` 开关统一使用规范 ID：生图与编辑使用 `gpt-image-2.5-flare` / `gpt-image-2.5-sunburst`（`standard` / `fine` 先规范化后校验），搜索使用服务策略 ID `web-search` / `paper-search`。文本 `/v1/models` 目录不保证列出上述独立服务 ID，限制白名单的 Key 可通过管理接口显式添加。
 
-每次独立生图或搜索请求均新建独立 `rootRunId`，并忽略外部传入的执行头，以免干扰既有 Chat 工具续跑轮次；`x-session-id` 仅在同一 Key 与同类服务内提供账号粘性。终态复用 `rounds/finish` 与异步账单查询（不生成额外标题，已知零与 `unknown` 严格区分）。由于同步 JSON 接口在完成前不发送 SSE 保活帧，反代与客户端读取超时应至少覆盖对应的 180 秒 / 300 秒。
+每次独立的生图、编辑或搜索请求均新建独立 `rootRunId`，并忽略外部传入的执行头，以免干扰既有 Chat 工具续跑轮次；`x-session-id` 仅在同一 Key 与同类服务内提供账号粘性。终态复用 `rounds/finish` 与异步账单查询（不生成额外标题，已知零与 `unknown` 严格区分）。由于同步 JSON 接口在完成前不发送 SSE 保活帧，反代与客户端读取超时应至少覆盖对应的 180 秒 / 300 秒。
 
 ### `/v1/models` 扩展字段（OpenRouter 与多客户端兼容超集）
 

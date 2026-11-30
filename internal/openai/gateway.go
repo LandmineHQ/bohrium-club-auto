@@ -178,6 +178,7 @@ func (g *Gateway) V1Router() chi.Router {
 		r.Post("/chat/completions", g.handleChatCompletions)
 		r.Post("/responses", g.handleCreateResponse)
 		r.Post("/images/generations", g.handleImageGenerations)
+		r.Post("/images/edits", g.handleImageEdits)
 		r.Post("/search", g.handleSearch)
 		routeGet(r, "/responses/{id}/input_items", g.handleGetResponseInputItems)
 		routeGet(r, "/responses/{id}", g.handleGetResponse)
