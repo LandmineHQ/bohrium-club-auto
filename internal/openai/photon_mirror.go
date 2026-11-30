@@ -13,6 +13,22 @@ import (
 	"bohrium-club-auto/internal/store"
 )
 
+// mirrorEligibleRun reports whether a finished run may open a session mirror.
+// Chat and Responses runs belong to a conversation, so they are mirrored like the
+// desktop client mirrors its own sessions. Image and search service calls carry no
+// conversation, and the client's mirror store keys every session, outbox row and
+// image resource on one, so these runs are settled only.
+func mirrorEligibleRun(entry RequestLogEntry) bool {
+	if isNativeServiceEndpoint(strings.TrimSpace(entry.Endpoint)) {
+		return false
+	}
+	switch api := strings.TrimSpace(entry.UpstreamAPI); {
+	case strings.HasPrefix(api, "images/"), api == "search", strings.HasPrefix(api, "search/"):
+		return false
+	}
+	return true
+}
+
 // finishRound calls rounds/finish so the server can settle the order. Failures are
 // non-fatal: the poller still reports whatever pricing it can see.
 func (p *photonTracker) finishRound(item *photonPending) {
@@ -35,7 +51,7 @@ func (p *photonTracker) finishRound(item *photonPending) {
 			log.Printf("[title] run=%s persist failed: %v", item.RunID, err)
 		}
 	}
-	if p.mirrorEnabled() {
+	if p.mirrorEnabled() && !item.SkipMirror {
 		if item.NewRun {
 			p.mirrorSessionStart(client, item, title)
 		}
@@ -51,7 +67,7 @@ func (p *photonTracker) finishRound(item *photonPending) {
 			log.Printf("[billing] run=%s clear finished round failed: %v", item.RunID, err)
 		}
 	}
-	if p.mirrorEnabled() {
+	if p.mirrorEnabled() && !item.SkipMirror {
 		p.mirrorSessionEnd(client, item)
 	}
 	p.mu.Lock()

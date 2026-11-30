@@ -63,6 +63,10 @@ type photonPending struct {
 	LastState     string
 	HoldsOpenRun  bool
 	NewRun        bool
+	// SkipMirror marks runs that have no session to mirror. The client's mirror
+	// outbox, sessions and image resources are all keyed by a chat session, so a
+	// standalone image/search service call is settled but never mirrored.
+	SkipMirror bool
 }
 
 // photonTracker resolves the per-request photon cost from Bohrium's native
@@ -195,6 +199,7 @@ func (p *photonTracker) Track(entry RequestLogEntry) {
 		FinishReason:  entry.FinishReason,
 		ToolCalls:     entry.ToolCalls,
 		ToolResults:   entry.ToolResults,
+		SkipMirror:    !mirrorEligibleRun(entry),
 		EnqueuedAt:    now,
 		NextAt:        now,
 		Deadline:      now.Add(photonDeadline),
