@@ -48,6 +48,7 @@
 | --- | --- | --- |
 | `gateway.modelEnabled` | `{}` | 逐模型启用开关（键为规范模型 ID） |
 | `gateway.modelAliases` | `{}` | 模型 ID 映射：`{"<规范模型 ID>": "<对外模型 ID>"}`。映射名会成为 `/v1/models` 暴露的 model id 并可直接调用，响应体也回传映射名，向 upstream 始终请求规范 ID；原 ID 保持可用。留空即不启用 |
+| `gateway.photonPerCny` | `100` | `/v1/user/balance` 的光子折算汇率：多少光子等于 1 元人民币（默认 100，即 1 光子 = 1 分）。非正数或非法值回退 `100`；只影响余额展示，额度校验、路由池加权与用量账本仍以光子计量 |
 
 ## `data/config.json` 示例
 

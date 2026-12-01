@@ -1424,13 +1424,13 @@ func TestUserBalanceUnlimitedKey(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !bal.Unlimited || !bal.IsAvailable {
 		t.Fatalf("expected unlimited key to be reported as unlimited, got status=%d bal=%+v", resp.StatusCode, bal)
 	}
-	// The user-facing requirement changed: an unlimited key now reports the
-	// routing pool's total spendable photons instead of a -1 sentinel, so clients
-	// always show a meaningful amount.
-	if bal.Balance != 10000 || bal.PoolTotal != 10000 || bal.Unit != config.QuotaUnitPhoton {
-		t.Fatalf("unlimited key must report pool total photons, got bal=%+v", bal)
+	// The user-facing requirement: an unlimited key reports the routing pool's
+	// total spendable amount instead of a -1 sentinel, converted to CNY at the
+	// default rate of 100 photons per CNY.
+	if bal.Balance != 100 || bal.PoolTotal != 100 || bal.Unit != config.QuotaUnitCNY {
+		t.Fatalf("unlimited key must report the pool balance in CNY, got bal=%+v", bal)
 	}
-	if len(bal.BalanceInfos) != 1 || bal.BalanceInfos[0].TotalBalance != "10000" || bal.BalanceInfos[0].Currency != config.QuotaUnitPhoton {
+	if len(bal.BalanceInfos) != 1 || bal.BalanceInfos[0].TotalBalance != "100.00" || bal.BalanceInfos[0].Currency != config.QuotaUnitCNY {
 		t.Fatalf("unexpected unlimited balance_infos: %+v", bal.BalanceInfos)
 	}
 }

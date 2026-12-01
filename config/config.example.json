@@ -50,6 +50,7 @@
     "sessionTitle": true,
     "otlpTraces": true,
     "analyticsRetentionDays": 180,
+    "photonPerCny": 100,
     "errorCapture": "full",
     "errorCaptureMaxBytes": 262144,
     "errorCaptureRetentionDays": 14,

@@ -234,6 +234,7 @@ func defaultConfig(dataDir string) Config {
 			PreflightMode:          true,
 			SciMasterPrompt:        true,
 			AnalyticsRetentionDays: DefaultAnalyticsRetentionDays,
+			PhotonPerCNY:           DefaultPhotonPerCNY,
 		},
 	}
 }
@@ -288,6 +289,7 @@ func fillMissingDefaults(cfg *Config, dataDir string) {
 	if cfg.Gateway.AnalyticsRetentionDays <= 0 {
 		cfg.Gateway.AnalyticsRetentionDays = DefaultAnalyticsRetentionDays
 	}
+	cfg.Gateway.PhotonPerCNY = cfg.Gateway.EffectivePhotonPerCNY()
 	switch strings.ToLower(strings.TrimSpace(cfg.Gateway.ErrorCapture)) {
 	case "off", "summary", "full":
 		cfg.Gateway.ErrorCapture = strings.ToLower(strings.TrimSpace(cfg.Gateway.ErrorCapture))

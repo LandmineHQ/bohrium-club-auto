@@ -4,7 +4,7 @@
 
 ## 多账号路由池与余额加权粘性绑定（SQLite）
 
-- **严格手动入池（默认不入池）**：所有新登录的账号（包括从旧版 `data/state.json` 自动迁移的历史账号）均默认 `poolEnabled = false`，**不会**自动参与 OpenAI 路由。必须在 Web 控制台「OpenAI 路由池」的双列面板中手动将账号拖入右侧「已入池」，该账号才会承载模型调用流量。若路由池为空，模型列表与生成端点将返回 HTTP `503`（`error.code = "empty_pool"`）；`/v1/user/balance` 按当前 Key 的限额类型回报余额，不读取池内账号明细，仅在 Key 完全未设限额时以路由池当前可用总光子数作为余额。
+- **严格手动入池（默认不入池）**：所有新登录的账号（包括从旧版 `data/state.json` 自动迁移的历史账号）均默认 `poolEnabled = false`，**不会**自动参与 OpenAI 路由。必须在 Web 控制台「OpenAI 路由池」的双列面板中手动将账号拖入右侧「已入池」，该账号才会承载模型调用流量。若路由池为空，模型列表与生成端点将返回 HTTP `503`（`error.code = "empty_pool"`）；`/v1/user/balance` 按当前 Key 的限额类型回报余额，不读取池内账号明细：Token 限额以 `TOKEN` 计，其余 Key 均以 `CNY` 计（默认 100 光子 = 1 元），完全未设限额时以路由池当前可用余额折算。
 - **余额加权概率选路**：新会话到来时，路由器仅从已入池且健康（未过期、未处于 402/401 冷却期）的账号中按有效余额 $B_i = \max(0, \text{photon\_balance}_i + \text{org\_balance}_i)$ 进行线性加权随机采样（$P_i = B_i / \sum_j B_j$）——余额越高的账号被绑定到新会话的概率越大。
 - **SQLite 7 天硬上限粘性绑定**：选中账号后，网关将 `session_hash → (account_id, scix_session_id, expires_at)` 写入 `data/bohrium.db` 的 `session_bindings` 表，同一对话后续轮次复用同一账号与独立 `storeId`/`sessionId`。每条绑定最长缓存 **7 天**（硬上限 `created_at + 7d`，不滑动续期），到期自动失效并由后台每小时物理清理；亦可在控制台实时查看与手动解绑。
 - **首字节前无感故障转移与重绑**：若某会话已绑定的账号被移出池、发生 401 Token 失效或 402 光子不足，只要尚未向客户端写出首个响应字节，网关会自动将异常账号标记为过期/余额不足（30 分钟冷却），按剩余健康池账号余额权重重新采样、更新 SQLite 绑定关系并透明重试，响应头 `X-Bohrium-Routing-Mode` 会体现 `new_bind` / `bound` / `rebound`。
@@ -91,7 +91,7 @@ Bohrium 上游对不同模型限定了原生端点：
 | --- | --- | --- |
 | `GET` | `/v1/models` | 按 OpenAI 标准列表格式（`object` + `data`）返回当前已启用的模型，并附带 OpenRouter 与多客户端兼容扩展字段 |
 | `GET` | `/v1/models/{id}` | 按模型 ID、`scix/<id>` 或显示名别名（如 `DeepSeek-V4-Pro`）查询单个模型的完整元数据 |
-| `GET` | `/v1/user/balance` | CC Switch 通用余额接口；Token 限额下以 `TOKEN` 为单位返回累计与当日额度取小后的有效剩余，光子限额下以 `PHOTON` 为单位返回剩余光子及 `photon_limit`/`photon_used`/`photon_remaining`，未设限额时以 `PHOTON` 为单位返回路由池可用总光子数 |
+| `GET` | `/v1/user/balance` | CC Switch 通用余额接口；Token 限额下以 `TOKEN` 为单位返回累计与当日额度取小后的有效剩余，光子限额与未设限额的 Key 以 `CNY` 为单位返回折算余额（默认 100 光子 = 1 元），光子明细仍由 `photon_limit`/`photon_used`/`photon_remaining` 给出 |
 | `POST` | `/v1/chat/completions` | 完整 Chat Completions（SSE/非流式、工具调用、`reasoning_effort`、多模态图像、`response_format`） |
 | `POST` | `/v1/responses` | 完整 Responses API（SSE/非流式、`instructions`、`input` 项数组、工具调用、推理、视觉、`previous_response_id`） |
 | `POST` | `/v1/images/generations` | 同步 Base64 生图（`gpt-image-2.5-flare` / `gpt-image-2.5-sunburst`，`n=1`、`size=auto`，不含 URL 托管） |
@@ -206,8 +206,8 @@ Key 的 `allowedModels` 与全局 `gateway.modelEnabled` 开关统一使用规�
 | 限额类型 | `unit` / `currency` | `balance` 含义 | `quota` 主要字段 |
 | --- | --- | --- | --- |
 | Token（累计 / 每日额度） | `TOKEN` | 累计剩余与每日剩余中的较小值；未设置的维度不参与比较 | `limit`/`used`/`remaining`、`daily_limit`/`daily_used`/`daily_remaining`、`effective_remaining` |
-| 光子积分 | `PHOTON` | 剩余光子，向上取整为整数 | `photon_limit`/`photon_used`/`photon_remaining` |
-| 不限（两类额度均为 `0`） | `PHOTON` | 路由池当前可用总光子数（向下取整），与 `pool_total` 相同 | `unlimited`（其余数值字段为 `0`） |
+| 光子积分 | `CNY` | 剩余光子按 `gateway.photonPerCny` 折算为人民币，向上取整到分（默认 100 光子 = 1 元） | `photon_limit`/`photon_used`/`photon_remaining`（仍以光子计） |
+| 不限（两类额度均为 `0`） | `CNY` | 路由池当前可用总光子折算后的人民币金额，与 `pool_total` 相同 | `unlimited`（其余数值字段为 `0`） |
 
 ```bash
 curl http://127.0.0.1:8788/v1/user/balance \
@@ -242,18 +242,18 @@ Token 限额示例响应：
 }
 ```
 
-光子积分限额示例响应（`photonQuota: 100`，已累计消耗 12.5 光子）：
+光子积分限额示例响应（`photonQuota: 100`，已累计消耗 12.5 光子，剩余 87.5 光子折算 0.88 元）：
 
 ```json
 {
   "object": "balance",
   "is_active": true,
   "is_available": true,
-  "balance": 88,
-  "currency": "PHOTON",
-  "unit": "PHOTON",
+  "balance": 0.88,
+  "currency": "CNY",
+  "unit": "CNY",
   "unlimited": false,
-  "pool_total": 52310,
+  "pool_total": 523.1,
   "api_key_id": "key_...",
   "api_key_name": "Photon Key",
   "quota": {
@@ -265,10 +265,10 @@ Token 限额示例响应：
   },
   "balance_infos": [
     {
-      "currency": "PHOTON",
-      "total_balance": "88",
-      "granted_balance": "100",
-      "topped_up_balance": "0"
+      "currency": "CNY",
+      "total_balance": "0.88",
+      "granted_balance": "1.00",
+      "topped_up_balance": "0.00"
     }
   ],
   "fetched_at": "2026-01-01T00:00:00Z"
@@ -282,11 +282,11 @@ Token 限额示例响应：
   "object": "balance",
   "is_active": true,
   "is_available": true,
-  "balance": 52310,
-  "currency": "PHOTON",
-  "unit": "PHOTON",
+  "balance": 523.1,
+  "currency": "CNY",
+  "unit": "CNY",
   "unlimited": true,
-  "pool_total": 52310,
+  "pool_total": 523.1,
   "api_key_id": "key_...",
   "api_key_name": "Unlimited Key",
   "quota": {
@@ -295,10 +295,10 @@ Token 限额示例响应：
   },
   "balance_infos": [
     {
-      "currency": "PHOTON",
-      "total_balance": "52310",
-      "granted_balance": "0",
-      "topped_up_balance": "0"
+      "currency": "CNY",
+      "total_balance": "523.10",
+      "granted_balance": "0.00",
+      "topped_up_balance": "0.00"
     }
   ],
   "fetched_at": "2026-01-01T00:00:00Z"
@@ -307,7 +307,9 @@ Token 限额示例响应：
 
 补充说明：
 
-- 光子模式下 `balance` 为向上取整后的整数，仅为便于客户端展示；判断是否仍有剩余额度以 `quota.photon_remaining` 为准。
+- 非 Token 限额的 Key 一律以 `CNY` 回报余额，汇率取 `data/config.json` 的 `gateway.photonPerCny`（默认 `100`，即 1 光子 = 1 分；非正数或非法值回退 `100`）。该折算只影响余额展示，额度校验、路由池加权与用量账本仍以光子计量。
+- 光子折算金额向上取整到分，仅为便于客户端展示；判断是否仍有剩余额度以 `quota.photon_remaining` 为准，`is_available` 也按原始光子余额判定，因此不足一分的剩余仍可用。
+- `quota` 块保持光子语义（`unit` 为 `PHOTON`），便于运维对照上游账单；`balance` 与 `pool_total` 同为 `CNY`，Token 限额下 `pool_total` 仍是路由池的折算金额，与当前 Key 的 `TOKEN` 额度无关。
 - 网关按根轮次（`run`）结算并追踪原生光子账单：被登记的工具续跑复用其轮次并在完成后结算；同一会话的待续接槽位已占用时，其它工具轮次单独结算，相关工具结果会以新轮次继续转发。同一 Key 的同轮费用只累计一次（其余请求标记 `shared`），已知零额计为 `priced` / `settled`，与未取到定价的 `unknown` 严格区分。
 - 清理分析日志不会重置 Key 累计光子总额；服务重启可从保留日志恢复待查询账单，未持久化完成的后台结算或同步任务不跨重启重放。
 - 未设限额时余额随路由池可用总光子变动（路由池为空时返回 `0`）；该端点要求携带具体 API Key，匿名调用返回 HTTP `400`（`api_key_required`）。

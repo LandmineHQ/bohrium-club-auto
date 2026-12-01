@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -28,9 +29,13 @@ type APIKey struct {
 }
 
 // Quota units reported by the balance endpoint and the key management console.
+// QuotaUnitCNY is only reported by the balance endpoint for keys without a token
+// limit: photon amounts are converted to CNY, while the console and the usage
+// ledger keep accounting in PHOTON.
 const (
 	QuotaUnitToken  = "TOKEN"
 	QuotaUnitPhoton = "PHOTON"
+	QuotaUnitCNY    = "CNY"
 )
 
 // QuotaUnit reports which unit governs this key's quota. Photon quota and token
@@ -129,7 +134,13 @@ type GatewayConfig struct {
 	ErrorCaptureMaxBytes int `json:"errorCaptureMaxBytes,omitempty"`
 	// ErrorCaptureRetentionDays purges retained captures. Absent means 14 days.
 	ErrorCaptureRetentionDays int `json:"errorCaptureRetentionDays,omitempty"`
+	// PhotonPerCNY is how many photons make 1 CNY on /v1/user/balance. Zero or an
+	// invalid value falls back to DefaultPhotonPerCNY.
+	PhotonPerCNY float64 `json:"photonPerCny"`
 }
+
+// DefaultPhotonPerCNY is the default conversion rate of the balance endpoint.
+const DefaultPhotonPerCNY = 100
 
 // DefaultErrorCaptureMaxBytes bounds one stored failed-request capture.
 const DefaultErrorCaptureMaxBytes = 256 * 1024
@@ -164,6 +175,17 @@ func (g GatewayConfig) ErrorCaptureTTLDays() int {
 		return g.ErrorCaptureRetentionDays
 	}
 	return DefaultErrorCaptureRetentionDays
+}
+
+// EffectivePhotonPerCNY returns the rate used to convert photon balances to CNY,
+// falling back to DefaultPhotonPerCNY when the configured value is absent,
+// non-positive, or not a finite number.
+func (g GatewayConfig) EffectivePhotonPerCNY() float64 {
+	rate := g.PhotonPerCNY
+	if rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+		return DefaultPhotonPerCNY
+	}
+	return rate
 }
 
 // TracesEnabled reports whether OTLP trace uploads are enabled.
