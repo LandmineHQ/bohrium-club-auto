@@ -638,6 +638,52 @@ func TestPhotonTrackerGeneratesTitleOnFirstTurn(t *testing.T) {
 	}
 }
 
+// TestRoundTerminalDetectsSettledRound guards the fallback that releases a marker
+// even when every finish attempt fails: once upstream reports the round settled,
+// further finishes are pointless and the marker must go.
+func TestRoundTerminalDetectsSettledRound(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("BOHRIUM_DATA_DIR", tmp)
+	t.Setenv("BOHRIUM_GATEWAY_SESSION_TITLE", "false")
+	cfgMgr, _ := config.Load()
+	st, err := store.Open(tmp)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	account, _, err := st.UpsertAccountFromAuth(store.AuthState{
+		Token: "terminal-token", UserID: 910006, Nickname: "Terminal", ExpiresAt: time.Now().Add(48 * time.Hour),
+	}, "terminal")
+	if err != nil {
+		t.Fatalf("UpsertAccountFromAuth: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/billing/sessions") && strings.Contains(r.URL.RawQuery, "run-settled"):
+			_, _ = io.WriteString(w, `{"rounds":[{"rootRunId":"run-settled","actualAmount":3,"amount":{"status":2,"totalAmount":3}}]}`)
+		case strings.HasSuffix(r.URL.Path, "/billing/sessions"):
+			_, _ = io.WriteString(w, `{"rounds":[{"rootRunId":"run-open","orderState":"creating","calls":[{"exactAmount":"0.5"}]}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	httpCli, _ := chromehttp.New(chromehttp.Options{})
+	mgr := bohrium.NewManager(httpCli, cfgMgr, st)
+	mgr.SetEndpoints(bohrium.Endpoints{AgentBase: srv.URL, WWWBase: srv.URL, SigmaLLMBase: srv.URL})
+	gw := NewGateway(cfgMgr, mgr)
+	t.Cleanup(gw.photon.Stop)
+	client := mgr.ForAccount(account.ID)
+
+	if !gw.photon.roundTerminal(client, "run-settled") {
+		t.Fatal("settled round was not reported terminal")
+	}
+	if gw.photon.roundTerminal(client, "run-open") {
+		t.Fatal("open round was reported terminal")
+	}
+}
+
 // TestPhotonTrackerReportsCancelledOnClientDisconnect verifies a caller abort is
 // reported as cancelled while real model errors stay failed.
 func TestPhotonTrackerReportsCancelledOnClientDisconnect(t *testing.T) {

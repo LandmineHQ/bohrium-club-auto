@@ -61,7 +61,13 @@ func (p *photonTracker) finishRound(item *photonPending) {
 		p.emitTrace(client, item)
 		return
 	}
-	if p.closeRound(client, item.RunID, item.SessionID, item.CallID, item.FinishStatus, item.APIKeyID, item.AccountID) && p.store != nil {
+	// A finish that keeps failing on an already-settled round must not keep the
+	// marker: the session would stay blocked and settle every later request alone.
+	closed := p.closeRound(client, item.RunID, item.SessionID, item.CallID, item.FinishStatus, item.APIKeyID, item.AccountID)
+	if !closed && p.roundTerminal(client, item.RunID) {
+		closed = true
+	}
+	if closed && p.store != nil {
 		sessionKey := store.ScopedSciXSessionID(item.APIKeyID, item.AccountID, item.SessionID)
 		if err := p.store.ClearOpenRun(sessionKey, item.RunID); err != nil {
 			log.Printf("[billing] run=%s clear finished round failed: %v", item.RunID, err)

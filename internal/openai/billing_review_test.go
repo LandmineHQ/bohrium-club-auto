@@ -245,8 +245,14 @@ func TestGatewayFailureRetainsSettlementContext(t *testing.T) {
 				if status == statusClientClosedRequest {
 					want = "cancelled"
 				}
-				if finish["status"] != want || finish["failedCallId"] != tel.CallID {
-					t.Fatalf("finish = %v, want status %s", finish, want)
+				// Upstream accepts failedCallId only for status "failed"; a cancelled
+				// round carrying one is rejected as an invalid billing finish.
+				wantFailedCall := any(tel.CallID)
+				if want == "cancelled" {
+					wantFailedCall = nil
+				}
+				if finish["status"] != want || finish["failedCallId"] != wantFailedCall {
+					t.Fatalf("finish = %v, want status %s failedCallId %v", finish, want, wantFailedCall)
 				}
 			case <-time.After(asyncSettleBudget):
 				t.Fatal("failed request never finished its round")

@@ -193,6 +193,31 @@ func TestSweepSettlesAbandonedRound(t *testing.T) {
 	waitForOpenRun(t, gw.mgr.Store(), sessionKey, "")
 }
 
+// TestSweepReleasesMarkerForRoundUpstreamAlreadySettled proves a round that upstream
+// already terminalized cannot keep blocking its session: another finish can only
+// conflict, so the sweep must treat that conflict as settled and clear the marker.
+func TestSweepReleasesMarkerForRoundUpstreamAlreadySettled(t *testing.T) {
+	var calls atomic.Int32
+	gw, accountID, entries, _ := newBillingReviewGatewayWithFinish(t, toolRoundUpstream(&calls, "call_closed"), func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"error":{"code":"finish_conflict","message":"billing finish conflicts with saved terminal"}}`)
+	})
+
+	reviewRequest(t, gw, accountID, "/v1/responses", map[string]any{"model": "responses-model", "input": "Find a record"})
+	first := nextReviewEntry(t, entries)
+	sessionKey := store.ScopedSciXSessionID("review-key", accountID, first.SessionID)
+	if _, err := gw.mgr.Store().SetOpenRun(sessionKey, store.OpenRun{
+		RunID: first.RunID, CallID: first.CallID, ToolCallIDs: []string{"call_closed"},
+		APIKeyID: "review-key", AccountID: accountID, SessionID: first.SessionID,
+		StartedAt: time.Now().Add(-openRunStaleAfter - time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	gw.photon.sweepStaleOpenRuns(time.Now())
+	waitForOpenRun(t, gw.mgr.Store(), sessionKey, "")
+}
+
 // TestFinalContinuationSettlesEvenWithUnansweredSiblingToolCall proves that once
 // the model returns a terminal text reply without new tool calls, the round settles
 // immediately even if an earlier batch had a sibling call ID that was not echoed.

@@ -196,6 +196,54 @@ func TestFinishSciXRoundContractAndAcknowledgement(t *testing.T) {
 	}
 }
 
+// TestFinishSciXRoundCancelledOmitsFailedCallID pins the field rule upstream
+// enforces: a cancelled round that carries failedCallId is rejected with HTTP 400
+// "invalid billing finish", so only status "failed" may send it.
+func TestFinishSciXRoundCancelledOmitsFailedCallID(t *testing.T) {
+	var payload map[string]any
+	client := protocolClient(t, func(w http.ResponseWriter, r *http.Request) {
+		assertProtocolNativeHeaders(t, r)
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		_, _ = io.WriteString(w, `{"accepted":true,"refund":{"status":"none"}}`)
+	})
+	accepted, err := client.FinishSciXRound(context.Background(), protocolRunID, protocolSessionID, "call-abandoned", "cancelled")
+	if err != nil || !accepted {
+		t.Fatalf("accepted=%v error=%v", accepted, err)
+	}
+	if payload["status"] != "cancelled" {
+		t.Fatalf("status = %v", payload["status"])
+	}
+	if value, present := payload["failedCallId"]; present && value != nil {
+		t.Fatalf("cancelled round carried failedCallId = %v", value)
+	}
+}
+
+// TestFinishSciXRoundTreatsFinishConflictAsSettled covers the second half of the
+// leak: once a round carries a terminal state upstream, another finish can only
+// conflict, and the caller must still release its own marker.
+func TestFinishSciXRoundTreatsFinishConflictAsSettled(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		accepted   bool
+		wantErr    bool
+	}{
+		{"terminal conflict", `{"error":{"code":"finish_conflict","message":"billing finish conflicts with saved terminal"}}`, true, false},
+		{"unrelated conflict", `{"error":{"code":"concurrent_update","message":"conflict"}}`, false, true},
+		{"non JSON conflict", `conflict`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := protocolClient(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			accepted, err := client.FinishSciXRound(context.Background(), protocolRunID, protocolSessionID, "", "completed")
+			if accepted != tc.accepted || (err != nil) != tc.wantErr {
+				t.Fatalf("accepted=%v error=%v", accepted, err)
+			}
+		})
+	}
+}
+
 func TestSciXMirrorPreservesValidationDetails(t *testing.T) {
 	client := protocolClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)

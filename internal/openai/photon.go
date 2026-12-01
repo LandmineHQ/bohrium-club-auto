@@ -378,6 +378,28 @@ func (p *photonTracker) sweepStaleOpenRuns(now time.Time) {
 	}
 }
 
+// roundTerminal reports whether upstream already holds a settled billing state for
+// the run. Such a round accepts no further finish, so its marker must be released
+// instead of retried: a marker that never clears blocks every later round in its
+// session, which turns one abandoned turn into per-request settlement.
+func (p *photonTracker) roundTerminal(client *bohrium.Client, runID string) bool {
+	if client == nil || strings.TrimSpace(runID) == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(p.ctx, 15*time.Second)
+	defer cancel()
+	rounds, err := client.GetSciXBillingRounds(ctx, []string{runID})
+	if err != nil {
+		return false
+	}
+	for _, round := range rounds {
+		if round.RootRunID == runID && round.Settled() {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *photonTracker) settleStaleOpenRun(item store.OpenRun) {
 	p.mu.Lock()
 	select {
@@ -395,7 +417,10 @@ func (p *photonTracker) settleStaleOpenRun(item store.OpenRun) {
 			return
 		}
 		client := p.mgr.ForAccount(item.AccountID)
-		if !p.closeRound(client, item.RunID, item.SessionID, item.CallID, "cancelled", item.APIKeyID, item.AccountID) {
+		// A round upstream already settled accepts no finish; releasing its marker is
+		// still mandatory, otherwise the session stays blocked for every later round.
+		closed := p.closeRound(client, item.RunID, item.SessionID, item.CallID, "cancelled", item.APIKeyID, item.AccountID)
+		if !closed && !p.roundTerminal(client, item.RunID) {
 			return
 		}
 		if err := p.store.ClearOpenRun(item.SessionKey, item.RunID); err != nil {

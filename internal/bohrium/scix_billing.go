@@ -146,6 +146,20 @@ func sciXBillingInteger(number json.Number) (int64, error) {
 	return number.Int64()
 }
 
+// sciXBillingErrorCode extracts the machine-readable code of a desktop API error
+// envelope so a caller can tell a terminal-state conflict from a transport failure.
+func sciXBillingErrorCode(body []byte) string {
+	var envelope struct {
+		Error *struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil || envelope.Error == nil {
+		return ""
+	}
+	return strings.TrimSpace(envelope.Error.Code)
+}
+
 // SciXBillingResponse wraps the billing/sessions envelope. The live endpoint
 // returns a bare {"rounds":[...]} object, while some environments wrap it in
 // {"code":..,"data":{"rounds":[...]}}; both shapes are accepted.
@@ -283,8 +297,11 @@ func (c *Client) FinishSciXRound(ctx context.Context, rootRunID, sessionID, call
 	if strings.TrimSpace(auth.Token) == "" {
 		return false, ErrBohriumNotLoggedIn
 	}
+	// failedCallId names the model call to charge as incomplete, so it belongs to
+	// status "failed" only. Upstream rejects a cancelled round that carries one
+	// with HTTP 400 "invalid billing finish"; a cancelled round must send null.
 	var failedCallID any
-	if status != "completed" && strings.TrimSpace(callID) != "" {
+	if status == "failed" && strings.TrimSpace(callID) != "" {
 		failedCallID = strings.TrimSpace(callID)
 	}
 	payload, err := json.Marshal(map[string]any{
@@ -317,6 +334,12 @@ func (c *Client) FinishSciXRound(ctx context.Context, rootRunID, sessionID, call
 		return false, fmt.Errorf("read rounds/finish: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// A round upstream already holds a terminal state for cannot be finished
+		// again; the conflict means the settlement happened, so the caller must
+		// release its marker instead of retrying the same call forever.
+		if resp.StatusCode == http.StatusConflict && sciXBillingErrorCode(body) == "finish_conflict" {
+			return true, nil
+		}
 		return false, fmt.Errorf("rounds/finish returned HTTP %d: %s", resp.StatusCode, truncateText(string(body), 240))
 	}
 	body, err = sciXResponseData(body, "rounds/finish")
