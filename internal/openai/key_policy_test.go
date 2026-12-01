@@ -238,7 +238,7 @@ func TestPerKeyTokenQuotas(t *testing.T) {
 			var balance openai.UserBalanceResponse
 			_ = json.NewDecoder(balanceResp.Body).Decode(&balance)
 			balanceResp.Body.Close()
-			if balanceResp.StatusCode != http.StatusOK || balance.Balance != 0 || balance.IsAvailable {
+			if balanceResp.StatusCode != http.StatusOK || balance.Balance != "0" || balance.IsAvailable {
 				t.Fatalf("expected readable exhausted balance, got status=%d balance=%+v", balanceResp.StatusCode, balance)
 			}
 		})

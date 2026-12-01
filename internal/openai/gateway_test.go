@@ -700,7 +700,7 @@ func TestUserBalanceUsesAuthenticatedKeyQuota(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 from user balance, got %d", resp.StatusCode)
 	}
-	if bal.Balance != 700 || bal.Unit != "TOKEN" || bal.Unlimited || !bal.IsAvailable || bal.APIKeyID != "env-1" {
+	if bal.Balance != "700" || bal.Unit != "TOKEN" || bal.Unlimited || !bal.IsAvailable || bal.APIKeyID != "env-1" {
 		t.Fatalf("unexpected key balance: %+v", bal)
 	}
 	if bal.Quota.Limit != 10000 || bal.Quota.Used != 2500 || bal.Quota.Remaining != 7500 ||
@@ -1403,35 +1403,49 @@ func TestPreFirstByteAutomaticFailoverAndRebind(t *testing.T) {
 }
 
 func TestUserBalanceUnlimitedKey(t *testing.T) {
-	_, gwSrv, st, _, apiKey, _ := setupTestGatewayEnv(t, false, nil)
-	acc, _, _ := st.UpsertAccountFromAuth(store.AuthState{
-		Token: "tok-bal-pool", UserID: 700001, Nickname: "Pool1", ExpiresAt: time.Now().Add(48 * time.Hour),
-	}, "P1")
-	_ = st.UpdateAccountBalance(acc.ID, 9000, 1000, 0)
-	_ = st.SetPoolMembership([]string{acc.ID})
-
-	req, _ := http.NewRequest(http.MethodGet, gwSrv.URL+"/v1/user/balance", nil)
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("GET /v1/user/balance: %v", err)
-	}
-	defer resp.Body.Close()
-	var bal openai.UserBalanceResponse
-	if err := json.NewDecoder(resp.Body).Decode(&bal); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK || !bal.Unlimited || !bal.IsAvailable {
-		t.Fatalf("expected unlimited key to be reported as unlimited, got status=%d bal=%+v", resp.StatusCode, bal)
-	}
-	// The user-facing requirement: an unlimited key reports the routing pool's
-	// total spendable amount instead of a -1 sentinel, converted to CNY at the
-	// default rate of 100 photons per CNY.
-	if bal.Balance != 100 || bal.PoolTotal != 100 || bal.Unit != config.QuotaUnitCNY {
-		t.Fatalf("unlimited key must report the pool balance in CNY, got bal=%+v", bal)
-	}
-	if len(bal.BalanceInfos) != 1 || bal.BalanceInfos[0].TotalBalance != "100.00" || bal.BalanceInfos[0].Currency != config.QuotaUnitCNY {
-		t.Fatalf("unexpected unlimited balance_infos: %+v", bal.BalanceInfos)
+	for _, tc := range []struct {
+		name, currency, want string
+		rate                 float64
+	}{
+		{"legacy", "", "10000", 0},
+		{"CNY", "CNY", "50.00", 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, gwSrv, st, _, apiKey, _ := setupTestGatewayEnvWithPolicy(t, false, func(cfg *config.Config) {
+				cfg.Gateway.BalanceCurrency = tc.currency
+				cfg.Gateway.PhotonPerCNY = tc.rate
+			}, nil)
+			acc, _, _ := st.UpsertAccountFromAuth(store.AuthState{
+				Token: "fixture-bal-pool", UserID: 700001, Nickname: "Pool1", ExpiresAt: time.Now().Add(48 * time.Hour),
+			}, "P1")
+			if err := st.UpdateAccountBalance(acc.ID, 9000, 1000, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SetPoolMembership([]string{acc.ID}); err != nil {
+				t.Fatal(err)
+			}
+			req, _ := http.NewRequest(http.MethodGet, gwSrv.URL+"/v1/user/balance", nil)
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			var bal openai.UserBalanceResponse
+			if err := json.NewDecoder(resp.Body).Decode(&bal); err != nil {
+				t.Fatal(err)
+			}
+			currency := config.QuotaUnitPhoton
+			if tc.currency != "" {
+				currency = tc.currency
+			}
+			if resp.StatusCode != http.StatusOK || !bal.Unlimited || !bal.IsAvailable || bal.Balance.String() != tc.want || bal.Currency != currency || bal.Unit != currency || bal.PoolTotal != 10000 || bal.PoolUnit != config.QuotaUnitPhoton {
+				t.Fatalf("unexpected unlimited balance: status=%d %+v", resp.StatusCode, bal)
+			}
+			if len(bal.BalanceInfos) != 1 || bal.BalanceInfos[0].TotalBalance != tc.want || bal.BalanceInfos[0].Currency != currency {
+				t.Fatalf("unexpected balance_infos: %+v", bal.BalanceInfos)
+			}
+		})
 	}
 }
 

@@ -63,7 +63,7 @@ internal/bohrium/                 Upstream Bohrium API client & multi-account Ma
   scix_billing.go / scix_title.go     Run settlement (rounds/finish), billing session polling, and first-turn session title generation
   scix_mirror.go                      Optional read-only local session/event mirror client (gateway.sessionMirror)
   scix_traces.go                      Optional OTLP span trace reporter (gateway.otlpTraces)
-internal/openai/                  OpenAI-compatible /v1/* chi gateway (modular handlers for models/chat/responses/images/search/balance, protocol converters, SSE stream bridges, telemetry/TTFT, photon accounting/mirroring, OTLP traces, weighted-balance PoolRouter + tests). `/v1/user/balance` reports TOKEN for token-limited keys and, for every other key, photon amounts converted to CNY at `gateway.photonPerCny` (default 100 photons = 1 CNY); quota enforcement and accounting stay photon-denominated
+internal/openai/                  OpenAI-compatible /v1/* chi gateway (modular handlers for models/chat/responses/images/search/balance, protocol converters, SSE stream bridges, telemetry/TTFT, photon accounting/mirroring, OTLP traces, weighted-balance PoolRouter + tests)
 internal/scheduler/               Multi-account randomized daily scheduler (scheduler.go, manual.go, jobs.go) + token refresh + balance sync + binding TTL purge
 internal/recon/                   Frontend snapshot/diff engine (snapshot.go, diff.go) + contract marker scanner + tests
 internal/server/                  chi-based HTTP server with grouped requireAdminMiddleware routes (server.go, spa.go, auth.go, auth_handlers.go, system_handlers.go, accounts_admin.go, gateway_admin.go, gateway_analytics.go, gateway_keys.go, wechat_binding.go + tests)
@@ -75,6 +75,8 @@ docs-site/                        VitePress documentation site (independent npm 
 ```
 
 ## 4. Upstream API Contract Notes
+
+- **Key balance display (`GET /v1/user/balance`)**: Token-limited keys always report TOKEN. Other keys default to PHOTON; `gateway.balanceCurrency: "CNY"` selects CNY for both photon-limited and unlimited keys at `gateway.photonPerCny` (default 100 photons = 1 CNY). Convert decimal amounts with exact arithmetic and round up to cents; preserve integer token balances in JSON. Photon quota fields and their `quota.unit` remain in PHOTON; token quota fields remain in TOKEN. `pool_total` always stays in PHOTON (`pool_unit: "PHOTON"`) and keeps its integer floor. These display settings are config-file-only and require a restart; accounting, admission, and routing weights remain unchanged.
 
 - **`club.bohrium.com/api/plaza/tasks*`** requires:
   - `Cookie: brmToken=<jwt>`

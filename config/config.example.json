@@ -50,6 +50,7 @@
     "sessionTitle": true,
     "otlpTraces": true,
     "analyticsRetentionDays": 180,
+    "balanceCurrency": "CNY",
     "photonPerCny": 100,
     "errorCapture": "full",
     "errorCaptureMaxBytes": 262144,

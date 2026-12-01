@@ -289,6 +289,7 @@ func fillMissingDefaults(cfg *Config, dataDir string) {
 	if cfg.Gateway.AnalyticsRetentionDays <= 0 {
 		cfg.Gateway.AnalyticsRetentionDays = DefaultAnalyticsRetentionDays
 	}
+	cfg.Gateway.BalanceCurrency = cfg.Gateway.EffectiveBalanceCurrency()
 	cfg.Gateway.PhotonPerCNY = cfg.Gateway.EffectivePhotonPerCNY()
 	switch strings.ToLower(strings.TrimSpace(cfg.Gateway.ErrorCapture)) {
 	case "off", "summary", "full":

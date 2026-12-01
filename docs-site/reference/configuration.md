@@ -48,7 +48,21 @@
 | --- | --- | --- |
 | `gateway.modelEnabled` | `{}` | 逐模型启用开关（键为规范模型 ID） |
 | `gateway.modelAliases` | `{}` | 模型 ID 映射：`{"<规范模型 ID>": "<对外模型 ID>"}`。映射名会成为 `/v1/models` 暴露的 model id 并可直接调用，响应体也回传映射名，向 upstream 始终请求规范 ID；原 ID 保持可用。留空即不启用 |
-| `gateway.photonPerCny` | `100` | `/v1/user/balance` 的光子折算汇率：多少光子等于 1 元人民币（默认 100，即 1 光子 = 1 分）。非正数或非法值回退 `100`；只影响余额展示，额度校验、路由池加权与用量账本仍以光子计量 |
+| `gateway.balanceCurrency` | `PHOTON` | 非 Token 限额 Key 的余额展示货币：`PHOTON` 或 `CNY`（忽略大小写及首尾空格）；未设置或不支持的字符串回退 `PHOTON`。Token 限额始终返回 `TOKEN` |
+| `gateway.photonPerCny` | `100` | 启用 `CNY` 时，多少光子折算为 1 元人民币。缺失或非正数回退 `100`；只影响余额展示，额度校验、路由池加权与用量账本仍以光子计量 |
+
+余额展示配置目前仅支持编辑配置文件。**先停止服务，再编辑 `gateway` 节点，最后启动服务**；运行中直接改文件尚未加载的值，可能被后续管理台保存操作覆盖。普通管理台保存会保留已加载的展示配置。没有对应的环境变量或 `PUT /api/gateway/settings` 参数。
+
+启用人民币展示时，在已有 `gateway` 节点中添加或修改以下字段（保留其余配置）：
+
+```json
+{
+  "balanceCurrency": "CNY",
+  "photonPerCny": 100
+}
+```
+
+启用后，光子限额及未设限额的 Key 都返回 `CNY`，金额向上取整到分；`quota.photon_*` 和 `pool_total` 仍以光子计量。错误的 JSON、字段类型错误（例如把汇率写成字符串）或无法解码的数值会导致启动失败，不会回退默认值。
 
 ## `data/config.json` 示例
 

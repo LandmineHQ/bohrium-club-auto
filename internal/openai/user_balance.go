@@ -1,23 +1,18 @@
 package openai
 
 import (
-	"fmt"
+	"encoding/json"
 	"math"
+	"math/big"
 	"net/http"
+	"strconv"
 	"time"
 
 	"bohrium-club-auto/internal/config"
 )
 
-// UserQuotaView describes the authenticated key's own limits. It intentionally
-// has no pool-account balances: those belong to the admin routing view and are
-// not the caller's spendable key quota.
-//
-// Token mode fills the integer fields; photon mode fills the Photon* fields.
-// Exactly one unit is ever active, because photon and token quota are mutually
-// exclusive. The Photon* fields stay photon-denominated even though
-// UserBalanceResponse reports its amount in CNY, so remaining quota is always
-// readable in the unit the key is actually metered in.
+// UserQuotaView describes the authenticated key's limits in their metered unit.
+// Photon fields remain in PHOTON even when the display currency is CNY.
 type UserQuotaView struct {
 	Unit               string  `json:"unit"`
 	Limit              int64   `json:"limit"`
@@ -33,23 +28,21 @@ type UserQuotaView struct {
 	Unlimited          bool    `json:"unlimited"`
 }
 
-// UserBalanceResponse is compatible with CC Switch's generic
-// {{baseUrl}}/user/balance query, which reads the numeric balance field.
-//
-// The reported currency follows the key's limit type. A token-limited key reports
-// TOKEN; every other key reports CNY, converted from photons at
-// gateway.photonPerCny (100 photons = 1 CNY by default). A key without any limit
-// reports the routing pool's total spendable amount instead of a sentinel value,
-// so clients always see a meaningful amount.
+// UserBalanceResponse supports the generic {{baseUrl}}/user/balance query.
+// Token-limited keys always report TOKEN. Other keys use the configured display
+// currency, defaulting to PHOTON. PoolTotal independently remains in PHOTON.
+// json.Number keeps integer quotas exact and CNY amounts at two decimal places
+// while encoding both as JSON numbers.
 type UserBalanceResponse struct {
 	Object       string                `json:"object"`
 	IsActive     bool                  `json:"is_active"`
 	IsAvailable  bool                  `json:"is_available"`
-	Balance      float64               `json:"balance"`
+	Balance      json.Number           `json:"balance"`
 	Currency     string                `json:"currency"`
 	Unit         string                `json:"unit"`
 	Unlimited    bool                  `json:"unlimited"`
-	PoolTotal    float64               `json:"pool_total"`
+	PoolTotal    int64                 `json:"pool_total"`
+	PoolUnit     string                `json:"pool_unit"`
 	APIKeyID     string                `json:"api_key_id"`
 	APIKeyName   string                `json:"api_key_name"`
 	ExpiresAt    string                `json:"expires_at,omitempty"`
@@ -68,12 +61,9 @@ func (g *Gateway) handleGetUserBalance(w http.ResponseWriter, r *http.Request) {
 		g.fail(w, r.Context(), newGatewayError("store_error"), failOptions{})
 		return
 	}
+	cfg := g.cfg.Get()
 	now := time.Now().UTC()
-	totalUsed, dailyUsed, err := g.mgr.Store().GatewayKeyUsageForAdmission(
-		key.ID,
-		now,
-		g.cfg.Get().Schedule.Timezone,
-	)
+	totalUsed, dailyUsed, err := g.mgr.Store().GatewayKeyUsageForAdmission(key.ID, now, cfg.Schedule.Timezone)
 	if err != nil {
 		g.fail(w, r.Context(), newGatewayError("store_error").WithDetail(err.Error()), failOptions{})
 		return
@@ -83,7 +73,7 @@ func (g *Gateway) handleGetUserBalance(w http.ResponseWriter, r *http.Request) {
 		g.fail(w, r.Context(), newGatewayError("store_error").WithDetail(err.Error()), failOptions{})
 		return
 	}
-	resp := buildUserBalanceResponse(key, totalUsed, dailyUsed, photonUsed, g.poolTotalPhotons(), g.cfg.Get().Gateway.EffectivePhotonPerCNY(), now)
+	resp := buildUserBalanceResponse(key, totalUsed, dailyUsed, photonUsed, g.poolTotalPhotons(), cfg.Gateway, now)
 	WriteJSON(w, http.StatusOK, resp)
 }
 
@@ -100,17 +90,18 @@ func (g *Gateway) poolTotalPhotons() float64 {
 	return total
 }
 
-func buildUserBalanceResponse(key config.APIKey, totalUsed, dailyUsed int64, photonUsed, poolTotal, photonsPerCNY float64, now time.Time) UserBalanceResponse {
+func buildUserBalanceResponse(key config.APIKey, totalUsed, dailyUsed int64, photonUsed, poolTotal float64, gateway config.GatewayConfig, now time.Time) UserBalanceResponse {
 	unit := key.QuotaUnit()
 	active := key.Enabled && !key.Expired(now)
-	poolCNY := photonsToCNY(poolTotal, photonsPerCNY)
-
+	currency := gateway.EffectiveBalanceCurrency()
+	poolInt := int64(math.Floor(math.Max(0, poolTotal)))
 	resp := UserBalanceResponse{
 		Object:       "balance",
 		IsActive:     active,
-		Currency:     config.QuotaUnitCNY,
-		Unit:         config.QuotaUnitCNY,
-		PoolTotal:    poolCNY,
+		Currency:     currency,
+		Unit:         currency,
+		PoolTotal:    poolInt,
+		PoolUnit:     config.QuotaUnitPhoton,
 		APIKeyID:     key.ID,
 		APIKeyName:   key.Name,
 		ExpiresAt:    key.ExpiresAt,
@@ -121,11 +112,18 @@ func buildUserBalanceResponse(key config.APIKey, totalUsed, dailyUsed int64, pho
 	switch unit {
 	case config.QuotaUnitPhoton:
 		remaining := math.Max(0, float64(key.PhotonQuota)-photonUsed)
-		balance := photonsToCNY(remaining, photonsPerCNY)
+		balance := json.Number(strconv.FormatInt(int64(math.Ceil(remaining)), 10))
+		granted := strconv.FormatInt(key.PhotonQuota, 10)
+		zero := "0"
+		if currency == config.QuotaUnitCNY {
+			// Subtract before converting to float so decimal usage such as 0.7
+			// cannot turn an exact cent into 0.30000000000000004 photons.
+			remainder := new(big.Rat).Sub(new(big.Rat).SetInt64(key.PhotonQuota), photonDecimal(photonUsed))
+			balance = photonAmountToCNY(remainder, gateway)
+			granted = photonAmountToCNY(new(big.Rat).SetInt64(key.PhotonQuota), gateway).String()
+			zero = "0.00"
+		}
 		resp.Balance = balance
-		resp.Unlimited = false
-		// Availability follows the raw photon remainder so a sub-cent remainder is
-		// never rounded away into an unusable key.
 		resp.IsAvailable = active && remaining > 0
 		resp.Quota = UserQuotaView{
 			Unit:            config.QuotaUnitPhoton,
@@ -134,10 +132,7 @@ func buildUserBalanceResponse(key config.APIKey, totalUsed, dailyUsed int64, pho
 			PhotonRemaining: remaining,
 		}
 		resp.BalanceInfos = append(resp.BalanceInfos, BalanceCurrencyInfo{
-			Currency:        config.QuotaUnitCNY,
-			TotalBalance:    formatCNY(balance),
-			GrantedBalance:  formatCNY(photonsToCNY(float64(key.PhotonQuota), photonsPerCNY)),
-			ToppedUpBalance: formatCNY(0),
+			Currency: currency, TotalBalance: balance.String(), GrantedBalance: granted, ToppedUpBalance: zero,
 		})
 
 	case config.QuotaUnitToken:
@@ -160,8 +155,7 @@ func buildUserBalanceResponse(key config.APIKey, totalUsed, dailyUsed int64, pho
 		}
 		resp.Currency = config.QuotaUnitToken
 		resp.Unit = config.QuotaUnitToken
-		resp.Balance = float64(effective)
-		resp.Unlimited = false
+		resp.Balance = json.Number(strconv.FormatInt(effective, 10))
 		resp.IsAvailable = active && effective > 0
 		resp.Quota = UserQuotaView{
 			Unit:               config.QuotaUnitToken,
@@ -175,53 +169,58 @@ func buildUserBalanceResponse(key config.APIKey, totalUsed, dailyUsed int64, pho
 		}
 		granted := "0"
 		if key.TokenQuota > 0 {
-			granted = fmt.Sprintf("%d", key.TokenQuota)
+			granted = strconv.FormatInt(key.TokenQuota, 10)
 		}
 		resp.BalanceInfos = append(resp.BalanceInfos, BalanceCurrencyInfo{
-			Currency:        config.QuotaUnitToken,
-			TotalBalance:    fmt.Sprintf("%d", effective),
-			GrantedBalance:  granted,
-			ToppedUpBalance: "0",
+			Currency: config.QuotaUnitToken, TotalBalance: resp.Balance.String(), GrantedBalance: granted, ToppedUpBalance: "0",
 		})
 
 	default:
-		// No key-level limit: report the pool's total spendable amount so the
-		// caller always sees a meaningful balance.
-		resp.Balance = poolCNY
+		balance := json.Number(strconv.FormatInt(poolInt, 10))
+		zero := "0"
+		if currency == config.QuotaUnitCNY {
+			balance = photonAmountToCNY(photonDecimal(poolTotal), gateway)
+			zero = "0.00"
+		}
+		resp.Balance = balance
 		resp.Unlimited = true
 		resp.IsAvailable = active
 		resp.Quota = UserQuotaView{Unit: config.QuotaUnitPhoton, Unlimited: true}
 		resp.BalanceInfos = append(resp.BalanceInfos, BalanceCurrencyInfo{
-			Currency:        config.QuotaUnitCNY,
-			TotalBalance:    formatCNY(poolCNY),
-			GrantedBalance:  formatCNY(0),
-			ToppedUpBalance: formatCNY(0),
+			Currency: currency, TotalBalance: balance.String(), GrantedBalance: zero, ToppedUpBalance: zero,
 		})
 	}
 	return resp
 }
 
-// photonsToCNY converts a photon amount to CNY at photonsPerCNY, rounding up to
-// whole cents so a nonzero remainder never displays as 0.00. The conversion is
-// display-only: quota enforcement and accounting stay photon-denominated.
-func photonsToCNY(photons, photonsPerCNY float64) float64 {
-	if photons <= 0 {
-		return 0
+// photonDecimal interprets a stored float using its shortest decimal form.
+func photonDecimal(value float64) *big.Rat {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return new(big.Rat)
 	}
-	rate := photonsPerCNY
-	if rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
-		rate = config.DefaultPhotonPerCNY
-	}
-	// The epsilon absorbs binary floating-point overshoot so an exact amount
-	// (e.g. 45 photons at a rate of 3) is not pushed into the next cent.
-	cents := math.Ceil(photons*100/rate - 1e-9)
-	if cents < 1 {
-		cents = 1
-	}
-	return cents / 100
+	amount, _ := new(big.Rat).SetString(strconv.FormatFloat(value, 'g', -1, 64))
+	return amount
 }
 
-// formatCNY renders a CNY amount with the two decimals the balance endpoint reports.
-func formatCNY(amount float64) string {
-	return fmt.Sprintf("%.2f", amount)
+// photonAmountToCNY rounds up to whole cents using decimal arithmetic. Integer
+// cents avoid floating-point overflow and preserve the JSON number's two decimals.
+func photonAmountToCNY(photons *big.Rat, gateway config.GatewayConfig) json.Number {
+	if photons.Sign() <= 0 {
+		return json.Number("0.00")
+	}
+	rate := photonDecimal(gateway.EffectivePhotonPerCNY())
+	amount := new(big.Rat).Quo(photons, rate)
+	amount.Mul(amount, big.NewRat(100, 1))
+	cents, remainder := new(big.Int), new(big.Int)
+	cents.QuoRem(amount.Num(), amount.Denom(), remainder)
+	if remainder.Sign() > 0 {
+		cents.Add(cents, big.NewInt(1))
+	}
+	yuan, fraction := new(big.Int), new(big.Int)
+	yuan.QuoRem(cents, big.NewInt(100), fraction)
+	text := fraction.String()
+	if len(text) == 1 {
+		text = "0" + text
+	}
+	return json.Number(yuan.String() + "." + text)
 }

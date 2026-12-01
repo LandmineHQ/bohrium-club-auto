@@ -28,10 +28,8 @@ type APIKey struct {
 	PhotonQuota      int64    `json:"photonQuota"`
 }
 
-// Quota units reported by the balance endpoint and the key management console.
-// QuotaUnitCNY is only reported by the balance endpoint for keys without a token
-// limit: photon amounts are converted to CNY, while the console and the usage
-// ledger keep accounting in PHOTON.
+// Balance and quota units reported by the gateway and the key management console.
+// CNY is a display currency; quota enforcement and accounting remain in PHOTON.
 const (
 	QuotaUnitToken  = "TOKEN"
 	QuotaUnitPhoton = "PHOTON"
@@ -134,8 +132,10 @@ type GatewayConfig struct {
 	ErrorCaptureMaxBytes int `json:"errorCaptureMaxBytes,omitempty"`
 	// ErrorCaptureRetentionDays purges retained captures. Absent means 14 days.
 	ErrorCaptureRetentionDays int `json:"errorCaptureRetentionDays,omitempty"`
-	// PhotonPerCNY is how many photons make 1 CNY on /v1/user/balance. Zero or an
-	// invalid value falls back to DefaultPhotonPerCNY.
+	// BalanceCurrency selects PHOTON (default) or CNY for non-token balances.
+	BalanceCurrency string `json:"balanceCurrency,omitempty"`
+	// PhotonPerCNY is how many photons make 1 CNY on /v1/user/balance. An absent,
+	// non-positive, or non-finite rate uses DefaultPhotonPerCNY.
 	PhotonPerCNY float64 `json:"photonPerCny"`
 }
 
@@ -175,6 +175,14 @@ func (g GatewayConfig) ErrorCaptureTTLDays() int {
 		return g.ErrorCaptureRetentionDays
 	}
 	return DefaultErrorCaptureRetentionDays
+}
+
+// EffectiveBalanceCurrency returns the display currency for non-token balances.
+func (g GatewayConfig) EffectiveBalanceCurrency() string {
+	if strings.EqualFold(strings.TrimSpace(g.BalanceCurrency), QuotaUnitCNY) {
+		return QuotaUnitCNY
+	}
+	return QuotaUnitPhoton
 }
 
 // EffectivePhotonPerCNY returns the rate used to convert photon balances to CNY,
