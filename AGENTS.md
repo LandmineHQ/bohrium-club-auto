@@ -76,7 +76,7 @@ docs-site/                        VitePress documentation site (independent npm 
 
 ## 4. Upstream API Contract Notes
 
-- **Key balance display (`GET /v1/user/balance`)**: Token-limited keys always report TOKEN. Other keys default to PHOTON; `gateway.balanceCurrency: "CNY"` selects CNY for both photon-limited and unlimited keys at `gateway.photonPerCny` (default 100 photons = 1 CNY). Convert decimal amounts with exact arithmetic and round up to cents; preserve integer token balances in JSON. Photon quota fields and their `quota.unit` remain in PHOTON; token quota fields remain in TOKEN. `pool_total` always stays in PHOTON (`pool_unit: "PHOTON"`) and keeps its integer floor. These display settings are config-file-only and require a restart; accounting, admission, and routing weights remain unchanged.
+- **Key balance display (`GET /v1/user/balance`)**: Token-limited keys always report TOKEN. Other keys default to PHOTON; `gateway.balanceCurrency: "CNY"` selects CNY for both photon-limited and unlimited keys at `gateway.photonPerCny` (default 100 photons = 1 CNY). Convert decimal amounts with exact arithmetic and round up to cents; preserve integer token balances in JSON. Photon quota fields and their `quota.unit` remain in PHOTON; token quota fields remain in TOKEN. `pool_total` always stays in PHOTON (`pool_unit: "PHOTON"`) and keeps its integer floor. These display settings are exposed in the gateway settings UI and GET `/api/gateway/status`; PUT `/api/gateway/settings` validates PHOTON/CNY and a finite positive rate, persists partial updates, and applies them immediately; accounting, admission, and routing weights remain unchanged.
 
 - **`club.bohrium.com/api/plaza/tasks*`** requires:
   - `Cookie: brmToken=<jwt>`

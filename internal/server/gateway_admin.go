@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -91,6 +92,8 @@ func (s *Server) handleGatewayStatus(w http.ResponseWriter, r *http.Request) {
 			"preflightMode":          gwCfg.PreflightMode,
 			"sciMasterPrompt":        gwCfg.SciMasterPrompt,
 			"analyticsRetentionDays": gwCfg.AnalyticsRetentionDays,
+			"balanceCurrency":        gwCfg.EffectiveBalanceCurrency(),
+			"photonPerCny":           gwCfg.EffectivePhotonPerCNY(),
 			"errorCapture":           gwCfg.ErrorCaptureMode(),
 			"errorCaptureMaxBytes":   gwCfg.ErrorCaptureLimit(),
 			"errorCaptureTTLDays":    gwCfg.ErrorCaptureTTLDays(),
@@ -335,6 +338,8 @@ func (s *Server) handleGatewayUpdateSettings(w http.ResponseWriter, r *http.Requ
 		PreflightMode          *bool           `json:"preflightMode"`
 		SciMasterPrompt        *bool           `json:"sciMasterPrompt"`
 		AnalyticsRetentionDays *int            `json:"analyticsRetentionDays"`
+		BalanceCurrency        *string         `json:"balanceCurrency"`
+		PhotonPerCNY           *float64        `json:"photonPerCny"`
 		ErrorCapture           *string         `json:"errorCapture"`
 		ErrorCaptureMaxBytes   *int            `json:"errorCaptureMaxBytes"`
 		ErrorCaptureTTLDays    *int            `json:"errorCaptureTTLDays"`
@@ -379,6 +384,22 @@ func (s *Server) handleGatewayUpdateSettings(w http.ResponseWriter, r *http.Requ
 				return &badInputError{"数据保留天数需在 1 ~ 3650 天之间"}
 			}
 			c.Gateway.AnalyticsRetentionDays = d
+		}
+		if body.BalanceCurrency != nil {
+			currency := strings.ToUpper(strings.TrimSpace(*body.BalanceCurrency))
+			switch currency {
+			case config.QuotaUnitPhoton, config.QuotaUnitCNY:
+				c.Gateway.BalanceCurrency = currency
+			default:
+				return &badInputError{"余额展示货币需为 PHOTON 或 CNY"}
+			}
+		}
+		if body.PhotonPerCNY != nil {
+			rate := *body.PhotonPerCNY
+			if rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+				return &badInputError{"每 1 元对应光子数必须为大于 0 的有限数值"}
+			}
+			c.Gateway.PhotonPerCNY = rate
 		}
 		if body.ErrorCapture != nil {
 			mode := strings.ToLower(strings.TrimSpace(*body.ErrorCapture))

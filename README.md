@@ -73,7 +73,7 @@ Windows 直接运行 `bohrium-club-auto.exe`。默认监听 `http://127.0.0.1:87
   - 新会话按有效余额比例（个人光子 + 组织余额）加权抽签分配账号，并在 SQLite 中缓存绑定关系，最长保留 7 天后自动清理；
   - 首包前遇到 401/402 自动冷却并切换池内其他可用账号重试；
   - 独立「API Key 管理」页支持每 Key 默认模型、模型白名单、滑动 60 秒速率、在途并发、RFC3339 有效期、Token 额度（累计/每日）或光子积分限额（`photonQuota`，与 Token 额度互斥）及密钥轮换；
-  - 支持 `/v1/models`、`/v1/user/balance`（CC Switch 通用余额模板，Token 限额按 `TOKEN` 返回，其余 Key 默认返回 `PHOTON`，设置 `gateway.balanceCurrency: "CNY"` 后返回折算金额（默认 100 光子 = 1 元），未设限额时余额取自路由池）、`/v1/chat/completions`、`/v1/responses` 及 `chat_completions` / `responses` 双向兼容桥接；
+  - 支持 `/v1/models`、`/v1/user/balance`（CC Switch 通用余额模板，Token 限额按 `TOKEN` 返回，其余 Key 默认返回 `PHOTON`，在控制台选择 CNY（`gateway.balanceCurrency`）后返回折算金额（默认 100 光子 = 1 元），未设限额时余额取自路由池）、`/v1/chat/completions`、`/v1/responses` 及 `chat_completions` / `responses` 双向兼容桥接；
   - 支持同步 `POST /v1/images/generations`（Base64 生图）与 `POST /v1/images/edits`（multipart 文件或 Base64 data URL 编辑，最多 5 张参考图），并支持扩展 `POST /v1/search`（网页/论文搜索），复用账号池、模型/Key 策略与轮次光子结算，仅允许光子额度或未设消费额度的 Key 调用；
   - 支持轮次级光子结算与用量追踪（工具续跑同轮计费、同 Key 同轮仅累计一次），以及可选的会话镜像、首轮标题与 OTLP 轨迹上报（可通过环境变量分别开关）。
 - **资产与前端检测**：聚合展示光子余额、即将过期批次、流水、配额与知识库存储容量；提供 `recon pull` / `recon diff` 检测上游前端资源变化。

@@ -42,7 +42,7 @@
 
 证据保存在 SQLite `gateway_error_events` 表，与 `gateway_usage_logs` 的 `request_id` 一一对应；`Authorization`、图片像素与 base64 载荷（含 `b64_json`、`file_data`、`source.data` 等形态）永不落库，查询串中的凭据类参数同样会被替换。
 
-### 仅 `data/config.json` 的网关配置项
+### 网关模型与余额展示配置
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
@@ -51,7 +51,9 @@
 | `gateway.balanceCurrency` | `PHOTON` | 非 Token 限额 Key 的余额展示货币：`PHOTON` 或 `CNY`（忽略大小写及首尾空格）；未设置或不支持的字符串回退 `PHOTON`。Token 限额始终返回 `TOKEN` |
 | `gateway.photonPerCny` | `100` | 启用 `CNY` 时，多少光子折算为 1 元人民币。缺失或非正数回退 `100`；只影响余额展示，额度校验、路由池加权与用量账本仍以光子计量 |
 
-余额展示配置目前仅支持编辑配置文件。**先停止服务，再编辑 `gateway` 节点，最后启动服务**；运行中直接改文件尚未加载的值，可能被后续管理台保存操作覆盖。普通管理台保存会保留已加载的展示配置。没有对应的环境变量或 `PUT /api/gateway/settings` 参数。
+余额展示可在控制台「OpenAI 路由池 → OpenAI 兼容接入配置」中设置：选择「余额展示货币」并填写「每 1 元对应光子数」，点击「保存网关设置」后立即生效，无需重启。`GET /api/gateway/status` 的 `config` 返回有效值；`PUT /api/gateway/settings` 接受 `balanceCurrency` 与 `photonPerCny`，缺省字段保持原值，非法货币或非正数汇率返回 HTTP `400`，不修改已有配置。没有对应的环境变量。
+
+也可编辑配置文件：先停止服务，再修改 `gateway` 节点，最后启动服务；运行中直接修改尚未加载的文件值，可能被后续管理台保存操作覆盖。
 
 启用人民币展示时，在已有 `gateway` 节点中添加或修改以下字段（保留其余配置）：
 

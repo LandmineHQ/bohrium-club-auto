@@ -319,6 +319,8 @@ export interface GatewayConfigView {
   preflightMode: boolean
   sciMasterPrompt: boolean
   analyticsRetentionDays?: number
+  balanceCurrency?: "PHOTON" | "CNY"
+  photonPerCny?: number
   storeId?: string
   apiKeys: GatewayApiKey[]
   modelEnabled?: Record<string, boolean>

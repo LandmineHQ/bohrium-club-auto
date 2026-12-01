@@ -48,7 +48,7 @@
 | <span class="api-method get">GET</span> | `/api/gateway/analytics` | 管理员 | 按时间（`days`、`granularity`）、`apiKeyId`、`model`、`accountId` 聚合 Token 消耗、倍率折算、平均首字 TTFT 与调用统计（默认保留 180 天） |
 | <span class="api-method get">GET</span> | `/api/gateway/analytics/logs` | 管理员 | 分页检索详细使用记录（支持 `days`、`apiKeyId`、`model`、`accountId`、`status`、`stream`、`q`、`page`、`pageSize`），返回密钥、模型/别名、推理强度、端点/协议桥接、路由账号/Session Hash、计费预检策略/倍率、Token 明细、光子消耗与结算状态（`settled` / `priced` / `pending` / `unknown` / `shared`）、首字 TTFT/总耗时、IP 与 User-Agent |
 | <span class="api-method post">POST</span> | `/api/gateway/analytics/purge` | 管理员 | 立即按保留天数清理过期记录（或传 `{"clearAll":true}` 清空全部用量历史） |
-| <span class="api-method put">PUT</span> | `/api/gateway/settings` | 管理员 | 更新网关开关、默认模型、Preflight 开关、SciMaster 提示词开关与数据保留天数（`analyticsRetentionDays`） |
+| <span class="api-method put">PUT</span> | `/api/gateway/settings` | 管理员 | 更新网关开关、默认模型、Preflight、SciMaster、数据保留天数（`analyticsRetentionDays`）、余额展示货币（`balanceCurrency`）及折算比例（`photonPerCny`），保存后立即生效 |
 | <span class="api-method put">PUT</span> | `/api/gateway/pool` | 管理员 | 手动编排 OpenAI 路由池成员与顺序（Body: `{"accountIds":["acc_1","acc_2"]}`） |
 | <span class="api-method get">GET</span> | `/api/gateway/bindings` | 管理员 | 查看 SQLite 中所有未过期的 7 天会话绑定（`sessionHash`、归属账号、命中次数、到期时间） |
 | <span class="api-method delete">DELETE</span> | `/api/gateway/bindings/{hash}` | 管理员 | 手动解绑单个会话哈希 |
@@ -61,6 +61,25 @@
 | <span class="api-method post">POST</span> | `/api/gateway/preflight` | 管理员 | 测试 `/billing/preflight`（支持指定 `accountId` 或使用路由池） |
 | <span class="api-method patch">PATCH</span> | `/api/gateway/models/{id}` | 管理员 | 更新单个模型的网关设置：Body 为 `{"enabled": true|false}` 和/或 `{"alias": "<对外模型 ID>"}`（`alias` 传空串即清除映射）。路径既接受原模型 ID（可带 `scix/` 前缀），也接受该模型当前对外暴露的映射名。映射名会成为 `/v1/models` 暴露的 model id，响应体中也会回传，但向 upstream 始终请求原模型 ID；映射名不得与原模型 ID、其它模型 ID、任一模型名称或已有映射名重复（`400`），并发抢占同一映射名返回 `409`，模型目录不可用时响应携带 `aliasVerified: false` 表示未做目录级冲突校验 |
 | <span class="api-method post">POST</span> | `/api/gateway/playground` | 管理员 | 控制台在线测试 `/v1/chat/completions` 与 `/v1/responses`（支持自动加权路由或指定 `accountId`） |
+
+### 余额展示配置
+
+`GET /api/gateway/status` 的 `config` 包含 `balanceCurrency`（默认 `PHOTON`）及 `photonPerCny`（默认 `100`）。管理员可通过控制台保存，也可调用：
+
+```http
+PUT /api/gateway/settings
+Content-Type: application/json
+Cookie: <管理员会话 Cookie>
+```
+
+```json
+{
+  "balanceCurrency": "CNY",
+  "photonPerCny": 100
+}
+```
+
+`balanceCurrency` 仅接受 `PHOTON` / `CNY`（忽略大小写及首尾空格），`photonPerCny` 必须为大于 `0` 的有限数值，可使用小数。缺省字段保持原值，校验失败返回 HTTP `400` 且配置不变；成功后持久化并立即影响后续余额请求，无需重启。Token 限额始终返回 `TOKEN`。
 
 ## 每日任务与积分容量
 

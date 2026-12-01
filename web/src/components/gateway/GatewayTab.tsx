@@ -6,7 +6,7 @@ import { copyClipboard, formatNum, formatTime, gatewayBaseURL } from "@/lib/util
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Input } from "@/components/ui/input"
+import { Input, NativeSelect } from "@/components/ui/input"
 import { Label, Switch } from "@/components/ui/primitives"
 import {
   Table,
@@ -51,6 +51,8 @@ export function GatewayTab({ data, onRefresh, onRefreshAll }: GatewayTabProps) {
   const [defaultModel, setDefaultModel] = useState("dspro-high")
   const [corsOrigins, setCorsOrigins] = useState("*")
   const [retentionDays, setRetentionDays] = useState(180)
+  const [balanceCurrency, setBalanceCurrency] = useState<"PHOTON" | "CNY">("PHOTON")
+  const [photonPerCny, setPhotonPerCny] = useState("100")
   const [savingSettings, setSavingSettings] = useState(false)
 
   const [pgAccountId, setPgAccountId] = useState("")
@@ -65,6 +67,8 @@ export function GatewayTab({ data, onRefresh, onRefreshAll }: GatewayTabProps) {
     setDefaultModel(cfg.defaultModel || "dspro-high")
     setCorsOrigins(cfg.corsOrigins || "*")
     setRetentionDays(cfg.analyticsRetentionDays || 180)
+    setBalanceCurrency(cfg.balanceCurrency === "CNY" ? "CNY" : "PHOTON")
+    setPhotonPerCny(String(cfg.photonPerCny ?? 100))
   }, [cfg])
 
   const sortedModels = useMemo(() => {
@@ -160,6 +164,11 @@ export function GatewayTab({ data, onRefresh, onRefreshAll }: GatewayTabProps) {
   }
 
   async function saveGatewaySettings() {
+    const rate = Number(photonPerCny)
+    if (!Number.isFinite(rate) || rate <= 0) {
+      toast.error("每 1 元对应光子数必须为大于 0 的有限数值")
+      return
+    }
     setSavingSettings(true)
     try {
       await apiRequest("/api/gateway/settings", {
@@ -172,6 +181,8 @@ export function GatewayTab({ data, onRefresh, onRefreshAll }: GatewayTabProps) {
           defaultModel: defaultModel.trim() || "dspro-high",
           corsOrigins: corsOrigins.trim() || "*",
           analyticsRetentionDays: Number(retentionDays) || 180,
+          balanceCurrency,
+          photonPerCny: rate,
         }),
       })
       toast.success("OpenAI 网关配置已保存")
@@ -351,8 +362,42 @@ export function GatewayTab({ data, onRefresh, onRefreshAll }: GatewayTabProps) {
               </div>
             </div>
 
+            <div className="space-y-3 rounded-md border p-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="gw-balance-currency">余额展示货币</Label>
+                  <NativeSelect
+                    id="gw-balance-currency"
+                    className="h-9 w-full text-sm"
+                    value={balanceCurrency}
+                    onChange={(e) => setBalanceCurrency(e.target.value === "CNY" ? "CNY" : "PHOTON")}
+                    aria-describedby="gw-balance-help"
+                  >
+                    <option value="PHOTON">PHOTON（光子）</option>
+                    <option value="CNY">CNY（人民币 ￥）</option>
+                  </NativeSelect>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="gw-photon-per-cny">每 1 元对应光子数</Label>
+                  <Input
+                    id="gw-photon-per-cny"
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={photonPerCny}
+                    onChange={(e) => setPhotonPerCny(e.target.value)}
+                    placeholder="100"
+                    aria-describedby="gw-balance-help"
+                  />
+                </div>
+              </div>
+              <p id="gw-balance-help" className="text-[11px] text-muted-foreground">
+                仅影响 /v1/user/balance 的非 Token 余额展示。选择 CNY 时按此比例折算，默认 100 光子 = 1 元，金额向上取整到分；Token 限额仍返回 TOKEN。保存后立即生效。
+              </p>
+            </div>
+
             <div className="flex flex-wrap gap-2">
-              <Button size="sm" disabled={savingSettings} onClick={saveGatewaySettings}>
+              <Button size="sm" disabled={savingSettings || !cfg} onClick={saveGatewaySettings}>
                 保存网关设置
               </Button>
               <Button

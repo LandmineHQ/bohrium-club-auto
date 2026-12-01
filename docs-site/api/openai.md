@@ -309,7 +309,7 @@ Token 限额示例响应：
 
 补充说明：
 
-- `gateway.balanceCurrency` 默认 `PHOTON`；显式设为 `CNY` 后，所有非 Token 限额 Key 的顶层 `currency` / `unit` 及唯一一条 `balance_infos` 都返回 `CNY`。汇率取 `gateway.photonPerCny`（默认 `100`，即 1 光子 = 1 分；缺失或非正数回退 `100`）。这些字段仅支持配置文件，须停止服务、修改后再启动，详见[配置说明](../reference/configuration)。错误的 JSON、字段类型或无法解码的数值会导致启动失败。
+- `gateway.balanceCurrency` 默认 `PHOTON`；显式设为 `CNY` 后，所有非 Token 限额 Key 的顶层 `currency` / `unit` 及唯一一条 `balance_infos` 都返回 `CNY`。汇率取 `gateway.photonPerCny`（默认 `100`，即 1 光子 = 1 分；缺失或非正数回退 `100`）。可在控制台「OpenAI 兼容接入配置」或通过 `PUT /api/gateway/settings` 保存这两个字段并立即生效，也可停服后编辑配置文件，详见[配置说明](../reference/configuration)。手动编辑配置文件时，错误的 JSON、字段类型或无法解码的数值会导致启动失败；管理 API 遇到非法参数返回 HTTP `400`。
 - CNY 金额向上取整到分，`balance` 为 JSON 数字（例如 `0.70`），`balance_infos` 中的金额为两位小数字符串（例如 `"0.70"`）。折算只影响展示，额度校验、路由权重与账本仍使用原计量单位。光子限额是否可用仍取决于实际剩余光子，正数但不足一分的金额显示 `0.01`。
 - 光子限额和未设限额的 `quota.unit` 保持 `PHOTON`；Token 限额的 `quota.unit` 保持 `TOKEN`。所有模式的 `pool_total` 均为向下取整的总光子数，`pool_unit` 固定为 `PHOTON`，不随顶层展示货币切换；CNY 模式下它与 `balance` 单位不同。
 - 网关按根轮次（`run`）结算并追踪原生光子账单：被登记的工具续跑复用其轮次并在完成后结算；同一会话的待续接槽位已占用时，其它工具轮次单独结算，相关工具结果会以新轮次继续转发。同一 Key 的同轮费用只累计一次（其余请求标记 `shared`），已知零额计为 `priced` / `settled`，与未取到定价的 `unknown` 严格区分。
