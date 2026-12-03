@@ -144,7 +144,13 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 			sc.setTelemetry(tel)
 			sc.setUpstreamExecution(execution, trace)
 		}
+		// An image generation or edit runs for tens of seconds before any body
+		// byte exists, so the caller, its CDN, and any reverse proxy see a silent
+		// connection and abort it. Commit 200 with a JSON-legal whitespace byte
+		// once the delay expires and keep it alive until the upstream answers.
+		preKA := startPreHeaderKeepalive(reqCtx, w, false, decision.Mode, g.preHeaderKeepaliveDelay(), g.keepaliveInterval())
 		resp, err := call.Invoke(reqCtx, decision.Client, execution, trace)
+		headersCommitted := preKA.Stop()
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
@@ -157,11 +163,11 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 					e = newGatewayError("upstream_timeout").WithDetail(reqCtx.Err().Error())
 				}
 			}
-			g.fail(w, ctx, e, failOptions{Format: failSilentIfCanceled(ctx)})
+			g.fail(w, ctx, e, failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
 			return // A transport failure may already have incurred cost; never replay it.
 		}
 		if resp == nil || resp.Body == nil {
-			g.fail(w, ctx, newGatewayError("invalid_upstream_response").WithDetail("missing service response"), failOptions{})
+			g.fail(w, ctx, newGatewayError("invalid_upstream_response").WithDetail("missing service response"), failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
 			return
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxNativeServiceResponseBytes+1))
@@ -180,7 +186,7 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 					e = newGatewayError("upstream_timeout").WithDetail(detail)
 				}
 			}
-			g.fail(w, ctx, e, failOptions{Format: failSilentIfCanceled(ctx)})
+			g.fail(w, ctx, e, failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
 			return
 		}
 		tel.RequestID = strings.TrimSpace(resp.Header.Get("x-request-id"))
@@ -199,6 +205,13 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 			}
 			// A superseded attempt is flushed as its own row on the next iteration
 			// so its run still settles; the final attempt is recorded once by fail.
+			// Failover is only possible while the caller still has no bytes: once
+			// the keepalive committed 200, the answer has to come from this attempt.
+			if headersCommitted {
+				copyNativeResponseHeaders(w, resp.Header)
+				g.fail(w, ctx, c, failOptions{Format: failCommittedJSON})
+				return
+			}
 			if explicit == "" && (resp.StatusCode == http.StatusUnauthorized || c.Code == "insufficient_balance") {
 				if resp.StatusCode == http.StatusUnauthorized {
 					g.markAccountExpired(decision.Account.ID, c.DetailText())
@@ -218,11 +231,18 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 		}
 		body, usage, decodeErr := call.Decode(raw)
 		if decodeErr != nil {
-			g.fail(w, ctx, newGatewayError("invalid_upstream_response").WithDetail(decodeErr.Error()), failOptions{})
+			g.fail(w, ctx, newGatewayError("invalid_upstream_response").WithDetail(decodeErr.Error()), failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
 			return
 		}
 		keyID, keyName := apiKeyIdentityFromCtx(ctx)
 		g.record(sc, buildLogEntry(keyID, keyName, r.URL.Path, call.UpstreamAPI, call.Model, decision, false, http.StatusOK, start, 0, usage, "", tel))
+		if headersCommitted {
+			// The status line and JSON content type were sent with the keepalive;
+			// the body continues the same document after the leading whitespace.
+			_, _ = w.Write(body)
+			flushWriter(w)
+			return
+		}
 		copyNativeResponseHeaders(w, resp.Header)
 		w.Header().Set("X-Bohrium-Routing-Mode", decision.Mode)
 		w.Header().Set("Content-Type", "application/json")
@@ -237,12 +257,15 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 	g.fail(w, ctx, lastErr, failOptions{})
 }
 
-// failSilentIfCanceled suppresses a body when the caller already went away.
-func failSilentIfCanceled(ctx context.Context) failFormat {
+// nativeFailureFormat keeps a committed keepalive response from trying to reset
+// its status line: once HTTP 200 and the leading whitespace byte are on the
+// wire, only the body can carry the error. A caller that already went away gets
+// no body at all and is only recorded.
+func nativeFailureFormat(ctx context.Context, headersCommitted bool) failFormat {
 	if ctx != nil && ctx.Err() != nil {
 		return failSilent
 	}
-	return failJSON
+	return committedOrFreshJSON(headersCommitted)
 }
 
 // recordNativeAttempt persists one superseded account attempt without ending the

@@ -315,6 +315,11 @@ func parseSearchDate(raw string) string {
 	return ""
 }
 
+// webPageFetchFunc is the fetch implementation the endpoint uses. It is a
+// package variable so tests can exercise a slow page load without reaching the
+// network; production code never reassigns it.
+var webPageFetchFunc = fetchWebPage
+
 func (g *Gateway) handleDeepSeekFetch(w http.ResponseWriter, r *http.Request) {
 	var input deepSeekFetchRequest
 	raw, err := readToolJSONBody(r)
@@ -366,10 +371,15 @@ func (g *Gateway) handleDeepSeekFetch(w http.ResponseWriter, r *http.Request) {
 	}
 	fetchCtx, cancel := context.WithTimeout(ctx, webFetchTimeout)
 	defer cancel()
-	page, status, err := fetchWebPage(fetchCtx, g.mgr.WebHTTPClient(), input.URL)
+	// A page fetch sends nothing until the whole document is parsed, so the
+	// caller and every intermediary would see a silent connection; keep it alive
+	// exactly as the image and search paths do.
+	preKA := startPreHeaderKeepalive(fetchCtx, w, false, "", g.preHeaderKeepaliveDelay(), g.keepaliveInterval())
+	page, status, err := webPageFetchFunc(fetchCtx, g.mgr.WebHTTPClient(), input.URL)
+	headersCommitted := preKA.Stop()
 	if err != nil {
 		if ctx.Err() != nil {
-			g.fail(w, ctx, newGatewayError("client_disconnected").WithDetail(ctx.Err().Error()), failOptions{Format: failSilentIfCanceled(ctx)})
+			g.fail(w, ctx, newGatewayError("client_disconnected").WithDetail(ctx.Err().Error()), failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
 			return
 		}
 		var httpErr *webFetchHTTPError
@@ -378,27 +388,31 @@ func (g *Gateway) handleDeepSeekFetch(w http.ResponseWriter, r *http.Request) {
 			if sc := scopeFrom(ctx); sc != nil {
 				sc.captureUpstreamResponse(response, httpErr.Body)
 			}
-			copyNativeResponseHeaders(w, httpErr.Header)
-			g.fail(w, ctx, classifyWebFetchHTTPError(httpErr), failOptions{})
+			if !headersCommitted {
+				copyNativeResponseHeaders(w, httpErr.Header)
+			}
+			g.fail(w, ctx, classifyWebFetchHTTPError(httpErr), failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
 			return
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			g.fail(w, ctx, newGatewayError("upstream_timeout").WithDetail(err.Error()), failOptions{})
+			g.fail(w, ctx, newGatewayError("upstream_timeout").WithDetail(err.Error()), failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
 			return
 		}
+		var fetchErr *GatewayError
 		switch webfetch.ErrorKindOf(err) {
 		case webfetch.ErrorBlockedURL:
-			g.fail(w, ctx, newGatewayError("search_invalid_request").WithParam("url").WithDetail(err.Error()), failOptions{})
+			fetchErr = newGatewayError("search_invalid_request").WithParam("url").WithDetail(err.Error())
 		case webfetch.ErrorUnsupportedType, webfetch.ErrorSizeLimit, webfetch.ErrorParse, webfetch.ErrorRedirect, webfetch.ErrorRedirectLimit:
-			g.fail(w, ctx, newGatewayError("invalid_upstream_response").WithDetail(err.Error()), failOptions{})
+			fetchErr = newGatewayError("invalid_upstream_response").WithDetail(err.Error())
 		default:
-			g.fail(w, ctx, classifyTransportError(err), failOptions{})
+			fetchErr = classifyTransportError(err)
 		}
+		g.fail(w, ctx, fetchErr, failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
 		return
 	}
 	body, err := json.Marshal(page)
 	if err != nil {
-		g.fail(w, ctx, newGatewayError("marshal_error").WithDetail(err.Error()), failOptions{})
+		g.fail(w, ctx, newGatewayError("marshal_error").WithDetail(err.Error()), failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
 		return
 	}
 	keyID, keyName := apiKeyIdentityFromCtx(ctx)
@@ -407,6 +421,13 @@ func (g *Gateway) handleDeepSeekFetch(w http.ResponseWriter, r *http.Request) {
 		tel = sc.tel
 	}
 	g.record(scopeFrom(ctx), buildLogEntry(keyID, keyName, "/v1/tools/fetch", "tools/fetch", model, nil, false, status, requestStart(ctx), 0, UsageMetrics{}, "", tel))
+	if headersCommitted {
+		// The keepalive already sent 200 and the JSON content type; the body
+		// continues the same document after its leading whitespace.
+		_, _ = w.Write(body)
+		flushWriter(w)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
