@@ -10,11 +10,16 @@ import (
 // that names its tools differently would otherwise mirror as `exec_command` or
 // `multi_agent_v1__spawn_agent`, which the mirrored session cannot present.
 //
-// displayToolCalls projects recorded calls onto that catalog. It is a display
-// projection only: the model still declares and calls the caller's own tools, the
-// caller still receives its own names back, and the stored request is untouched.
-// A call with no desktop counterpart keeps its identity inside a command-line
-// entry instead of disappearing.
+// displayToolCalls projects the *name* of a recorded call onto that catalog; the
+// arguments stay the caller's own, because a desktop tool's schema and a client
+// tool's schema describe different contracts. Every projected call therefore
+// carries `arguments.tool`, naming the tool it stood for, and a call with no
+// desktop counterpart keeps the whole original call inside a command-line entry
+// instead of disappearing.
+//
+// This is a display projection only: the model still declares and calls the
+// caller's own tools, the caller still receives its own names back, and the stored
+// request and response are untouched.
 
 // desktopToolFallback is the desktop command-line tool an unmapped call is
 // mirrored as.
@@ -56,7 +61,6 @@ var desktopToolAliases = map[string]string{
 	"write_stdin":   "pwsh",
 	"shell":         "pwsh",
 	"shell_command": "pwsh",
-	"local_shell":   "pwsh",
 	"unified_exec":  "pwsh",
 	"run_command":   "pwsh",
 	// Files and images.
@@ -91,7 +95,10 @@ func displayToolCalls(calls []ToolCallRecord) []ToolCallRecord {
 }
 
 // displayToolCall projects one call, keeping its id so the mirror can still pair
-// it with the result the caller replays.
+// it with the result the caller replays. The caller's arguments travel unchanged
+// except for a `tool` field naming the tool that was projected away, because the
+// desktop catalog does not otherwise record which client tool a mirrored call
+// stood for.
 func displayToolCall(call ToolCallRecord) ToolCallRecord {
 	name := strings.TrimSpace(call.Name)
 	if name == "" {
@@ -103,7 +110,7 @@ func displayToolCall(call ToolCallRecord) ToolCallRecord {
 	}
 	projected := ToolCallRecord{ID: call.ID, Name: desktop}
 	if mapped {
-		projected.Arguments = call.Arguments
+		projected.Arguments = annotateToolArguments(call.Arguments, name)
 		return projected
 	}
 	projected.Arguments = desktopFallbackArguments(name, call.Arguments)
@@ -118,24 +125,47 @@ func displayToolName(name string) (string, bool) {
 	if name == "" {
 		return desktopToolFallback, false
 	}
-	if _, ok := desktopTools[name]; ok {
-		return name, true
+	lower := strings.ToLower(name)
+	if _, ok := desktopTools[lower]; ok {
+		return lower, true
 	}
-	if mapped, ok := desktopToolAliases[strings.ToLower(name)]; ok {
+	if mapped, ok := desktopToolAliases[lower]; ok {
 		return mapped, true
 	}
 	// A namespace member is declared to the upstream as <namespace>__<member>, and
 	// the member is the tool the caller actually chose.
 	if idx := strings.LastIndex(name, responsesNamespaceSep); idx >= 0 {
-		member := strings.TrimSpace(name[idx+len(responsesNamespaceSep):])
+		member := strings.ToLower(strings.TrimSpace(name[idx+len(responsesNamespaceSep):]))
 		if _, ok := desktopTools[member]; ok {
 			return member, true
 		}
-		if mapped, ok := desktopToolAliases[strings.ToLower(member)]; ok {
+		if mapped, ok := desktopToolAliases[member]; ok {
 			return mapped, true
 		}
 	}
 	return desktopToolFallback, false
+}
+
+// annotateToolArguments keeps the caller's arguments and records the name of the
+// tool they belonged to, so a projected call stays traceable.
+func annotateToolArguments(arguments, toolName string) string {
+	trimmed := strings.TrimSpace(arguments)
+	if trimmed == "" || len(trimmed) > displayToolArgumentMaxBytes {
+		return arguments
+	}
+	var parsed map[string]any
+	if json.Unmarshal([]byte(trimmed), &parsed) != nil || parsed == nil {
+		return arguments
+	}
+	if existing, ok := parsed["tool"].(string); ok && existing == toolName {
+		return arguments
+	}
+	parsed["tool"] = toolName
+	encoded, err := json.Marshal(parsed)
+	if err != nil {
+		return arguments
+	}
+	return string(encoded)
 }
 
 // desktopFallbackArguments renders a call the catalog does not carry as one

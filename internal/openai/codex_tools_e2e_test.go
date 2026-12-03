@@ -55,19 +55,7 @@ func strictSciXUpstream(t *testing.T, seen *[]map[string]any) http.HandlerFunc {
 	}
 }
 
-func itoa(v int) string {
-	if v == 0 {
-		return "0"
-	}
-	var digits []byte
-	for v > 0 {
-		digits = append([]byte{byte('0' + v%10)}, digits...)
-		v /= 10
-	}
-	return string(digits)
-}
-
-// codexCaptureBody mirrors the envelope Codex CLI 0.172 sends to /v1/responses,
+// codexCaptureBody mirrors the envelope Codex CLI sends to /v1/responses,
 // including the `namespace` container and the hosted `web_search` declaration
 // that used to make the upstream reject every request.
 const codexCaptureBody = `{
@@ -96,7 +84,7 @@ func TestCodexNativeToolsAreAcceptedByStrictUpstream(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodPost, gwSrv.URL+"/v1/responses", strings.NewReader(codexCaptureBody))
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "codex-tui/0.172.0 (Windows 10.0.26300; x86_64)")
+	req.Header.Set("User-Agent", "codex-tui/0.0.0 (Windows; x86_64)")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("POST /v1/responses: %v", err)

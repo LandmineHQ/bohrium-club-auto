@@ -338,7 +338,10 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		defer upResp.Body.Close()
+		// body tracks the stream actually read below, including the spliced loop
+		// stream, so the close releases the pipe as well as the upstream body.
+		body := upResp.Body
+		defer func() { _ = body.Close() }()
 		if !headersCommitted {
 			copyUpstreamRequestID(w, upResp)
 			w.Header().Set("X-Bohrium-Routing-Mode", decision.Mode)
@@ -373,7 +376,8 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 			}
 			// The spliced stream is always an event stream, whatever the upstream
 			// framing was, so the finish path reads it the same way.
-			upResp.Body = loop.start(ctx, upResp.Body, isSSEContentType(upResp))
+			body = loop.start(ctx, body, isSSEContentType(upResp))
+			upResp.Body = body
 			upResp.Header.Set("Content-Type", "text/event-stream; charset=utf-8")
 		}
 

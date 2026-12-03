@@ -1908,7 +1908,13 @@ func TestPreHeaderDelayedKeepaliveAndFastErrorPreservation(t *testing.T) {
 		}
 	}
 
-	// Case B: Fast upstream 400 (0ms < 40ms delay) preserves HTTP 400 status code while sanitizing raw upstream text.
+	// Case B: Fast upstream 400 preserves the HTTP 400 status code while sanitizing
+	// raw upstream text. The keepalive window is deliberately generous: this case
+	// asserts the status of a rejection that beats the keepalive, so a timer tight
+	// enough to expire during the gateway's own routing would only measure load.
+	// The committed-error path is Case C's subject, and Case A already pins that the
+	// keepalive leads the upstream headers.
+	gw.SetPreHeaderKeepaliveDelay(2 * time.Second)
 	headerDelayNanos.Store(0)
 	upstreamStatus.Store(http.StatusBadRequest)
 	reqFastErr, _ := http.NewRequest(http.MethodPost, gwSrv.URL+"/v1/responses", strings.NewReader(`{"model":"dsflash-high","stream":true,"input":"fast err"}`))
@@ -1925,6 +1931,7 @@ func TestPreHeaderDelayedKeepaliveAndFastErrorPreservation(t *testing.T) {
 	}
 
 	// Case C: Slow upstream 502 (90ms > 40ms delay) after headers committed emits sanitized committed SSE/JSON error AND logs raw status 502.
+	gw.SetPreHeaderKeepaliveDelay(40 * time.Millisecond)
 	headerDelayNanos.Store(int64(90 * time.Millisecond))
 	upstreamStatus.Store(http.StatusBadGateway)
 

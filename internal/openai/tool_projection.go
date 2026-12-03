@@ -85,68 +85,77 @@ func newResponsesToolPlan(tools []json.RawMessage) *responsesToolPlan {
 		})
 	}
 
-	for _, raw := range tools {
-		decl := decodeResponsesTool(raw)
-		if decl == nil {
-			continue
-		}
-		kind, _ := decl["type"].(string)
-		switch kind {
-		case "function":
-			fn := decl
-			if nested, ok := decl["function"].(map[string]any); ok {
-				fn = nested
-			}
-			name := strings.TrimSpace(toolName(fn))
-			add(name, strings.TrimSpace(toolDescription(fn)), toolParameters(fn), toolStrict(fn), toolOrigin{Name: name})
-		case "custom":
-			name := strings.TrimSpace(toolName(decl))
-			if name == "" {
+	// A top-level tool always outranks a name invented while flattening a container
+	// or projecting a hosted declaration, whatever order the caller declared them
+	// in; the second pass then adds the derived names that are still unclaimed.
+	for pass := 0; pass < 2; pass++ {
+		for _, raw := range tools {
+			decl := decodeResponsesTool(raw)
+			if decl == nil {
 				continue
 			}
-			desc, params := customToolShape(decl)
-			add(name, desc, params, false, toolOrigin{Name: name, Custom: true})
-		case "namespace":
-			container := strings.TrimSpace(toolName(decl))
-			if container == "" {
+			kind, _ := decl["type"].(string)
+			topLevel := kind == "function" || kind == "custom"
+			if (pass == 0) != topLevel {
 				continue
 			}
-			containerDesc := strings.TrimSpace(toolDescription(decl))
-			members, _ := decl["tools"].([]any)
-			for _, rawMember := range members {
-				member, ok := rawMember.(map[string]any)
-				if !ok {
+			switch kind {
+			case "function":
+				fn := decl
+				if nested, ok := decl["function"].(map[string]any); ok {
+					fn = nested
+				}
+				name := strings.TrimSpace(toolName(fn))
+				add(name, strings.TrimSpace(toolDescription(fn)), toolParameters(fn), toolStrict(fn), toolOrigin{Name: name})
+			case "custom":
+				name := strings.TrimSpace(toolName(decl))
+				if name == "" {
 					continue
 				}
-				memberKind, _ := member["type"].(string)
-				memberName := strings.TrimSpace(toolName(member))
-				if memberName == "" {
+				desc, params := customToolShape(decl)
+				add(name, desc, params, false, toolOrigin{Name: name, Custom: true})
+			case "namespace":
+				container := strings.TrimSpace(toolName(decl))
+				if container == "" {
 					continue
 				}
-				flat := container + responsesNamespaceSep + memberName
-				origin := toolOrigin{Namespace: container, Name: memberName}
-				switch memberKind {
-				case "function":
-					add(flat, joinToolDescriptions(containerDesc, toolDescription(member)), toolParameters(member), toolStrict(member), origin)
-				case "custom":
-					ordr := origin
-					ordr.Custom = true
-					desc, params := customToolShape(member)
-					add(flat, joinToolDescriptions(containerDesc, desc), params, false, ordr)
+				containerDesc := strings.TrimSpace(toolDescription(decl))
+				members, _ := decl["tools"].([]any)
+				for _, rawMember := range members {
+					member, ok := rawMember.(map[string]any)
+					if !ok {
+						continue
+					}
+					memberKind, _ := member["type"].(string)
+					memberName := strings.TrimSpace(toolName(member))
+					if memberName == "" {
+						continue
+					}
+					flat := container + responsesNamespaceSep + memberName
+					origin := toolOrigin{Namespace: container, Name: memberName}
+					switch memberKind {
+					case "function":
+						add(flat, joinToolDescriptions(containerDesc, toolDescription(member)), toolParameters(member), toolStrict(member), origin)
+					case "custom":
+						ordr := origin
+						ordr.Custom = true
+						desc, params := customToolShape(member)
+						add(flat, joinToolDescriptions(containerDesc, desc), params, false, ordr)
+					}
+					// A member that is neither a function nor a freeform tool (a nested
+					// container or a hosted tool) cannot be executed by the caller once
+					// flattened, so it is left out.
 				}
-				// A member that is neither a function nor a freeform tool (a nested
-				// container or a hosted tool) cannot be executed by the caller once
-				// flattened, so it is left out.
+			case "web_search", "web_search_preview":
+				// A hosted declaration the gateway answers itself: the model calls it as
+				// a function, the loop that runs the turn executes the search, and the
+				// call never reaches a client that cannot execute it.
+				desc := strings.TrimSpace(toolDescription(decl))
+				if desc == "" {
+					desc = internalWebSearchDescription
+				}
+				add(internalWebSearchTool, desc, internalWebSearchParameters(), false, toolOrigin{Name: internalWebSearchTool, Internal: true})
 			}
-		case "web_search", "web_search_preview":
-			// A hosted declaration the gateway answers itself: the model calls it as
-			// a function, the loop that runs the turn executes the search, and the
-			// call never reaches a client that cannot execute it.
-			desc := strings.TrimSpace(toolDescription(decl))
-			if desc == "" {
-				desc = internalWebSearchDescription
-			}
-			add(internalWebSearchTool, desc, internalWebSearchParameters(), false, toolOrigin{Name: internalWebSearchTool, Internal: true})
 		}
 	}
 	return plan
@@ -347,6 +356,13 @@ func projectFunctionCallItem(item map[string]any) map[string]any {
 		return nil
 	}
 	kind, _ := item["type"].(string)
+	if kind == "custom_tool_call_output" {
+		// The upstream only knows the projected function call, so its result must
+		// travel as the matching function result.
+		out := cloneMap(item)
+		out["type"] = "function_call_output"
+		return out
+	}
 	if kind != "function_call" && kind != "custom_tool_call" {
 		return item
 	}

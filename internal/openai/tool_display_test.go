@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"bohrium-club-auto/internal/prompts"
 )
 
 // TestDisplayToolNameMapsClientToolsOntoDesktopCatalog pins the vocabulary the
@@ -45,14 +47,20 @@ func TestDisplayToolNameMapsClientToolsOntoDesktopCatalog(t *testing.T) {
 	}
 }
 
-func TestDisplayToolCallKeepsIDAndArgumentsForMappedTools(t *testing.T) {
+func TestDisplayToolCallKeepsArgumentsAndNamesTheOriginalTool(t *testing.T) {
 	call := ToolCallRecord{ID: "call_1", Name: "exec_command", Arguments: `{"cmd":"ls","workdir":"C:/w"}`}
 	projected := displayToolCall(call)
 	if projected.ID != "call_1" || projected.Name != "pwsh" {
 		t.Fatalf("projected = %#v, want the same id under the desktop name", projected)
 	}
-	if projected.Arguments != call.Arguments {
-		t.Fatalf("arguments = %q, want them untouched for a mapped tool", projected.Arguments)
+	// The desktop schema is not the caller's schema, so the arguments travel as the
+	// caller sent them and the original tool name is recorded beside them.
+	var body map[string]any
+	if err := json.Unmarshal([]byte(projected.Arguments), &body); err != nil {
+		t.Fatalf("arguments are not JSON: %v (%q)", err, projected.Arguments)
+	}
+	if body["cmd"] != "ls" || body["workdir"] != "C:/w" || body["tool"] != "exec_command" {
+		t.Fatalf("arguments = %#v, want the caller's arguments plus the original tool name", body)
 	}
 }
 
@@ -93,6 +101,84 @@ func TestDisplayToolCallIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestDisplayToolNameTreatsCatalogNamesCaseInsensitively(t *testing.T) {
+	for _, name := range []string{"PWSH", "Read", "WEB_SEARCH", "Read_Image"} {
+		desktop, mapped := displayToolName(name)
+		if !mapped || desktop != strings.ToLower(name) {
+			t.Errorf("displayToolName(%q) = (%q, %v), want the canonical catalog spelling", name, desktop, mapped)
+		}
+	}
+}
+
+func TestDisplayToolCatalogMatchesTheEmbeddedDesktopTools(t *testing.T) {
+	catalog, err := prompts.DesktopClientTools()
+	if err != nil {
+		t.Fatalf("DesktopClientTools: %v", err)
+	}
+	names := make(map[string]struct{}, len(catalog))
+	for _, item := range catalog {
+		fn, _ := item["function"].(map[string]any)
+		if name, ok := fn["name"].(string); ok {
+			names[name] = struct{}{}
+		}
+	}
+	if len(names) != len(desktopTools) {
+		t.Fatalf("catalog has %d tools, desktopTools has %d", len(names), len(desktopTools))
+	}
+	for name := range desktopTools {
+		if _, ok := names[name]; !ok {
+			t.Fatalf("desktopTools claims %q, which the embedded catalog does not carry", name)
+		}
+	}
+	for alias, target := range desktopToolAliases {
+		if _, ok := desktopTools[target]; !ok {
+			t.Fatalf("alias %q maps to %q, which is not a desktop tool", alias, target)
+		}
+	}
+}
+
+func TestDisplayFallbackBoundsTheRenderedCommand(t *testing.T) {
+	huge := make([]byte, displayToolArgumentMaxBytes+64)
+	for i := range huge {
+		huge[i] = 'x'
+	}
+	projected := displayToolCall(ToolCallRecord{ID: "c1", Name: "get_goal", Arguments: string(huge)})
+	var body map[string]any
+	if err := json.Unmarshal([]byte(projected.Arguments), &body); err != nil {
+		t.Fatalf("fallback arguments are not JSON: %v", err)
+	}
+	command, _ := body["command"].(string)
+	if runes := []rune(command); len(runes) > len("get_goal ")+displayToolCommandMaxRunes {
+		t.Fatalf("command has %d runes, want it bounded", len(runes))
+	}
+	if _, ok := body["arguments"]; ok {
+		t.Fatal("arguments beyond the display bound must not be embedded")
+	}
+}
+
+func TestDisplayFallbackKeepsNonJSONArgumentsInTheCommand(t *testing.T) {
+	projected := displayToolCall(ToolCallRecord{ID: "c1", Name: "get_goal", Arguments: "not json"})
+	var body map[string]any
+	if err := json.Unmarshal([]byte(projected.Arguments), &body); err != nil {
+		t.Fatalf("fallback arguments are not JSON: %v", err)
+	}
+	if body["command"] != "get_goal not json" {
+		t.Fatalf("command = %v, want the raw arguments in the command line", body["command"])
+	}
+	if _, ok := body["arguments"]; ok {
+		t.Fatal("unparseable arguments must not be embedded as a JSON value")
+	}
+}
+
+func TestDisplayProjectionLeavesToolResultsPairing(t *testing.T) {
+	calls := displayToolCalls([]ToolCallRecord{{ID: "call_1", Name: "exec_command", Arguments: "{}"}})
+	results := []ToolResult{{CallID: "call_1", Content: "ok"}}
+	for _, call := range calls {
+		if call.ID != results[0].CallID {
+			t.Fatalf("projected call id = %q, want it to keep pairing with the result %q", call.ID, results[0].CallID)
+		}
+	}
+}
 func TestDisplayToolCallsSkipsEmptyNames(t *testing.T) {
 	calls := []ToolCallRecord{{ID: "c1", Name: "  "}}
 	projected := displayToolCalls(calls)

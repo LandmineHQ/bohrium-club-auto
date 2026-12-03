@@ -9,11 +9,14 @@ func normalizeChatTools(tools []json.RawMessage, legacyFuncs []json.RawMessage) 
 	for _, raw := range tools {
 		var m map[string]any
 		if json.Unmarshal(raw, &m) == nil && m != nil {
-			if m["type"] == "function" {
-				if fn, ok := m["function"].(map[string]any); ok {
-					if _, hasStrict := fn["strict"]; !hasStrict {
-						fn["strict"] = false // Mirrors brain.mjs convertTools$2 default strict: false
-					}
+			// Chat Completions defines function tools only, and the upstream rejects
+			// every other declaration outright.
+			if m["type"] != "function" {
+				continue
+			}
+			if fn, ok := m["function"].(map[string]any); ok {
+				if _, hasStrict := fn["strict"]; !hasStrict {
+					fn["strict"] = false // Mirrors brain.mjs convertTools$2 default strict: false
 				}
 			}
 			out = append(out, m)

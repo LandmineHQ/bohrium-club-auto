@@ -57,6 +57,23 @@ type internalToolLoop struct {
 	search func(ctx context.Context, call internalToolCall) string
 }
 
+// loopStream is the stream the caller reads: closing it releases both the spliced
+// pipe and the upstream body the loop was reading.
+type loopStream struct {
+	pr  *io.PipeReader
+	src io.ReadCloser
+}
+
+func (s *loopStream) Read(p []byte) (int, error) { return s.pr.Read(p) }
+
+func (s *loopStream) Close() error {
+	err := s.pr.Close()
+	if s.src != nil {
+		_ = s.src.Close()
+	}
+	return err
+}
+
 // start wraps the upstream body so the finish path reads one well-formed stream
 // that already contains every spliced round.
 func (l *internalToolLoop) start(ctx context.Context, body io.ReadCloser, isSSE bool) io.ReadCloser {
@@ -67,14 +84,18 @@ func (l *internalToolLoop) start(ctx context.Context, body io.ReadCloser, isSSE 
 			_ = pw.CloseWithError(err)
 		}
 	}()
-	return pr
+	return &loopStream{pr: pr, src: body}
 }
 
-// run drives the loop: read one round, answer its internal calls, ask again.
+// run drives the loop: read one round, answer its internal calls, ask again. The
+// turn continues only while a round carries nothing but the gateway's own calls
+// and the round budget still allows another model call, so an upstream that keeps
+// asking for searches cannot extend the turn past maxInternalToolRounds+1 calls.
 func (l *internalToolLoop) run(ctx context.Context, w io.Writer, body io.ReadCloser, isSSE bool) error {
 	cur, curIsSSE := body, isSSE
+	var total UsageMetrics
 	for round := 0; ; round++ {
-		filter := &chatRoundFilter{plan: l.plan, internal: make(map[int]*internalToolCall), external: make(map[int]bool)}
+		filter := newChatRoundFilter(l.plan)
 		reader, err := chatRoundReader(cur, curIsSSE)
 		if err != nil {
 			_ = cur.Close()
@@ -85,17 +106,31 @@ func (l *internalToolLoop) run(ctx context.Context, w io.Writer, body io.ReadClo
 			return err
 		}
 		_ = cur.Close()
+		if filter.streamErr != nil {
+			return filter.streamErr
+		}
+		total = addUsage(total, filter.usageMetrics())
 
 		calls := filter.answerable()
-		if len(calls) == 0 {
-			return filter.finish(w)
+		switch {
+		case filter.hasCallerCalls():
+			// The caller owns a call in this round. Answering the gateway's call here
+			// would hand back an answer the model produced before the caller's tool
+			// ran, so the round ends and the caller drives the next request.
+			return filter.finish(w, total)
+		case len(calls) == 0:
+			return filter.finish(w, total)
+		case round >= maxInternalToolRounds:
+			// Out of rounds: withhold the call and close the turn.
+			return filter.finish(w, total)
 		}
+
 		results := make([]string, len(calls))
 		for i, call := range calls {
 			results[i] = l.answer(ctx, call)
 		}
 		if round+1 >= maxInternalToolRounds {
-			// Out of rounds: stop offering the tool so this call answers the turn.
+			// The next call is the last one: stop offering the tool so it answers.
 			l.dropInternalTools()
 		}
 		l.appendResults(calls, results, filter.text.String())
@@ -104,6 +139,18 @@ func (l *internalToolLoop) run(ctx context.Context, w io.Writer, body io.ReadClo
 			return err
 		}
 		cur, curIsSSE = next, nextIsSSE
+	}
+}
+
+// addUsage accumulates token usage across the rounds of one turn, so a spliced
+// turn reports what the upstream actually billed rather than its last round.
+func addUsage(total, round UsageMetrics) UsageMetrics {
+	return UsageMetrics{
+		PromptTokens:     total.PromptTokens + round.PromptTokens,
+		CompletionTokens: total.CompletionTokens + round.CompletionTokens,
+		ReasoningTokens:  total.ReasoningTokens + round.ReasoningTokens,
+		CachedTokens:     total.CachedTokens + round.CachedTokens,
+		TotalTokens:      total.TotalTokens + round.TotalTokens,
 	}
 }
 
@@ -230,17 +277,50 @@ type chatRoundFilter struct {
 	plan     *responsesToolPlan
 	internal map[int]*internalToolCall
 	external map[int]bool
+	// buffered holds deltas whose call index has no name yet. The name decides
+	// whether the call is the gateway's own, and upstreams may send it in any
+	// delta of the call, so nothing is classified until the name arrives.
+	buffered map[int][]ChatToolCall
 	text     strings.Builder
 	// terminal frames of this round, held until the loop knows whether the turn
 	// continues
 	terminal []string
-	usage    []string
+	// usage is this round's token accounting, and meta the identifiers a
+	// synthesized usage frame needs.
+	usage    *ChatUsage
+	metaID   string
+	metaAt   int64
+	metaName string
+	// outbox holds frames released during classification that must reach the
+	// caller before the frame being processed.
+	outbox []string
+	// streamErr records an upstream failure reported inside a 200 stream, which
+	// must be surfaced as a failure rather than a completed turn.
+	streamErr error
+}
+
+func newChatRoundFilter(plan *responsesToolPlan) *chatRoundFilter {
+	return &chatRoundFilter{
+		plan:     plan,
+		internal: make(map[int]*internalToolCall),
+		external: make(map[int]bool),
+		buffered: make(map[int][]ChatToolCall),
+	}
 }
 
 // pump reads one upstream stream and writes everything the caller may see.
 func (f *chatRoundFilter) pump(w io.Writer, body io.Reader) error {
 	sc := newSSEScanner(body)
 	var dataLines []string
+	drain := func() error {
+		for _, frame := range f.outbox {
+			if _, err := io.WriteString(w, "data: "+frame+"\n\n"); err != nil {
+				return err
+			}
+		}
+		f.outbox = f.outbox[:0]
+		return nil
+	}
 	flush := func() error {
 		if len(dataLines) == 0 {
 			return nil
@@ -252,6 +332,9 @@ func (f *chatRoundFilter) pump(w io.Writer, body io.Reader) error {
 		}
 		out, keep, err := f.filterFrame(payload)
 		if err != nil {
+			return err
+		}
+		if err := drain(); err != nil {
 			return err
 		}
 		if !keep {
@@ -283,13 +366,27 @@ func (f *chatRoundFilter) pump(w io.Writer, body io.Reader) error {
 
 // filterFrame decides what one upstream chunk contributes to the caller's stream.
 func (f *chatRoundFilter) filterFrame(payload string) (string, bool, error) {
+	// An error object inside a 200 stream is a failed turn, not an empty answer.
+	if _, isErr := parseInlineChatError(payload); isErr {
+		f.streamErr = fmt.Errorf("upstream stream error: %s", summarizeInlineError(payload))
+		return "", false, nil
+	}
 	var chunk ChatCompletionChunk
 	if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
 		// Not a chat chunk: forward it untouched rather than guess.
 		return payload, true, nil
 	}
+	if chunk.ID != "" {
+		f.metaID = chunk.ID
+	}
+	if chunk.Created != 0 {
+		f.metaAt = chunk.Created
+	}
+	if chunk.Model != "" {
+		f.metaName = chunk.Model
+	}
 	if chunk.Usage != nil && len(chunk.Choices) == 0 {
-		f.usage = append(f.usage, payload)
+		f.usage = mergeChatUsage(f.usage, chunk.Usage)
 		return "", false, nil
 	}
 	if len(chunk.Choices) == 0 {
@@ -307,7 +404,7 @@ func (f *chatRoundFilter) filterFrame(payload string) (string, bool, error) {
 			if call.Index != nil {
 				index = *call.Index
 			}
-			if f.collect(index, call) {
+			if f.classify(index, call) {
 				rewritten = true
 				continue
 			}
@@ -336,34 +433,93 @@ func (f *chatRoundFilter) filterFrame(payload string) (string, bool, error) {
 	return payload, true, nil
 }
 
-// collect records one tool-call delta and reports whether the caller must not see
-// it because the gateway answers that tool itself.
-func (f *chatRoundFilter) collect(index int, call ChatToolCall) bool {
+// classify records one tool-call delta and reports whether the caller must not
+// see it. A delta whose call index still has no name is buffered, because until
+// the name arrives the gateway cannot tell its own tool from the caller's.
+func (f *chatRoundFilter) classify(index int, call ChatToolCall) bool {
 	if state, seen := f.internal[index]; seen {
-		if state == nil {
-			return false
-		}
-		if call.ID != "" && state.callID == "" {
-			state.callID = call.ID
-		}
-		if len(state.arguments) < internalToolMaxArguments {
-			state.arguments += call.Function.Arguments
-		}
+		mergeToolCallDelta(state, call)
 		return true
 	}
 	if f.external[index] {
 		return false
 	}
-	if call.Function.Name != "" && f.plan.isInternalToolName(call.Function.Name) {
+	if strings.TrimSpace(call.Function.Name) == "" {
+		f.buffered[index] = append(f.buffered[index], call)
+		return true
+	}
+	if f.plan.isInternalToolName(call.Function.Name) {
 		state := &internalToolCall{index: index, callID: call.ID, name: call.Function.Name}
-		if len(call.Function.Arguments) <= internalToolMaxArguments {
-			state.arguments = call.Function.Arguments
+		for _, held := range f.buffered[index] {
+			mergeToolCallDelta(state, held)
 		}
+		delete(f.buffered, index)
+		mergeToolCallDelta(state, call)
 		f.internal[index] = state
 		return true
 	}
 	f.external[index] = true
+	// The caller's call was held back while its name was unknown; release it now,
+	// before the frame that supplied the name.
+	for _, held := range f.buffered[index] {
+		f.outbox = append(f.outbox, f.toolCallFrame(held))
+	}
+	delete(f.buffered, index)
 	return false
+}
+
+// mergeToolCallDelta folds one streamed delta into an accumulated call.
+func mergeToolCallDelta(state *internalToolCall, call ChatToolCall) {
+	if call.ID != "" && state.callID == "" {
+		state.callID = call.ID
+	}
+	if call.Function.Name != "" && state.name == "" {
+		state.name = call.Function.Name
+	}
+	if len(state.arguments) < internalToolMaxArguments {
+		state.arguments += call.Function.Arguments
+	}
+}
+
+// toolCallFrame renders one held delta back into a chunk of its own.
+func (f *chatRoundFilter) toolCallFrame(call ChatToolCall) string {
+	chunk := ChatCompletionChunk{
+		ID: f.metaID, Object: "chat.completion.chunk", Created: f.metaAt, Model: f.metaName,
+		Choices: []ChatCompletionChunkChoice{{Index: 0, Delta: ChatCompletionDelta{ToolCalls: []ChatToolCall{call}}}},
+	}
+	b, err := json.Marshal(chunk)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// hasCallerCalls reports whether this round issued a call the caller owns.
+func (f *chatRoundFilter) hasCallerCalls() bool {
+	for _, owned := range f.external {
+		if owned {
+			return true
+		}
+	}
+	return false
+}
+
+// usageMetrics renders this round's accounting.
+func (f *chatRoundFilter) usageMetrics() UsageMetrics { return usageFromChat(f.usage) }
+
+// mergeChatUsage adds one usage chunk onto the running total.
+func mergeChatUsage(total, next *ChatUsage) *ChatUsage {
+	if next == nil {
+		return total
+	}
+	if total == nil {
+		cp := *next
+		return &cp
+	}
+	total.PromptTokens += next.PromptTokens
+	total.CompletionTokens += next.CompletionTokens
+	total.TotalTokens += next.TotalTokens
+	return total
 }
 
 // answerable lists the internal calls of this round in the order the model made
@@ -374,9 +530,6 @@ func (f *chatRoundFilter) answerable() []internalToolCall {
 	}
 	calls := make([]internalToolCall, 0, len(f.internal))
 	for _, state := range f.internal {
-		if state == nil {
-			continue
-		}
 		if strings.TrimSpace(state.callID) == "" {
 			state.callID = RandomID("call_")
 		}
@@ -389,20 +542,53 @@ func (f *chatRoundFilter) answerable() []internalToolCall {
 	return calls
 }
 
-// finish closes the caller's stream with this round's terminal frames.
-func (f *chatRoundFilter) finish(w io.Writer) error {
+// finish closes the caller's stream with this round's terminal frames and the
+// token usage of every round the turn spent.
+func (f *chatRoundFilter) finish(w io.Writer, total UsageMetrics) error {
 	for _, frame := range f.terminal {
 		if _, err := io.WriteString(w, "data: "+frame+"\n\n"); err != nil {
 			return err
 		}
 	}
-	for _, frame := range f.usage {
-		if _, err := io.WriteString(w, "data: "+frame+"\n\n"); err != nil {
-			return err
+	if usage := chatUsageFromMetrics(total); usage != nil {
+		chunk := ChatCompletionChunk{
+			ID: f.metaID, Object: "chat.completion.chunk", Created: f.metaAt, Model: f.metaName,
+			Choices: []ChatCompletionChunkChoice{},
+			Usage:   usage,
+		}
+		if b, err := json.Marshal(chunk); err == nil {
+			if _, werr := io.WriteString(w, "data: "+string(b)+"\n\n"); werr != nil {
+				return werr
+			}
 		}
 	}
 	_, err := io.WriteString(w, "data: [DONE]\n\n")
 	return err
+}
+
+// summarizeInlineError extracts a short, caller-safe description of an upstream
+// failure reported inside a stream.
+func summarizeInlineError(payload string) string {
+	var ev struct {
+		Error struct {
+			Message string `json:"message"`
+			Code    string `json:"code"`
+		} `json:"error"`
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal([]byte(payload), &ev) != nil {
+		return "upstream reported an error"
+	}
+	switch {
+	case ev.Error.Message != "":
+		return ev.Error.Message
+	case ev.Error.Code != "":
+		return ev.Error.Code
+	case ev.Message != "":
+		return ev.Message
+	}
+	return "upstream reported an error"
 }
 
 // chatRoundReader accepts both upstream framings: an event stream is read as it

@@ -9,7 +9,7 @@ import (
 	"bohrium-club-auto/internal/bohrium"
 )
 
-// codexToolsFixture reproduces the declaration shapes Codex 0.172 sends: flat
+// codexToolsFixture reproduces the declaration shapes Codex sends: flat
 // Responses function tools, a `namespace` container grouping its multi-agent
 // tools, and a server-hosted `web_search` tool. The container is what made the
 // upstream reject every request with `tools[N].type: unknown variant`.
@@ -111,6 +111,55 @@ func TestDeclaredFunctionWinsOverTheHostedSearchName(t *testing.T) {
 	plan := newResponsesToolPlan(decodeToolsFixture(t, raw))
 	if plan.hasInternalTools() {
 		t.Fatal("a caller function already named web_search keeps the name; the hosted declaration cannot claim it")
+	}
+}
+
+// TestDeclaredFunctionWinsRegardlessOfDeclarationOrder pins the two-pass rule: a
+// caller tool declared after the container or hosted declaration still owns its name.
+func TestDeclaredFunctionWinsRegardlessOfDeclarationOrder(t *testing.T) {
+	raw := `[
+	  {"type":"web_search"},
+	  {"type":"namespace","name":"multi_agent_v1","description":"group","tools":[{"type":"function","name":"spawn_agent","parameters":{"type":"object"}}]},
+	  {"type":"function","name":"web_search","parameters":{"type":"object"}},
+	  {"type":"function","name":"multi_agent_v1__spawn_agent","parameters":{"type":"object"}}
+	]`
+	plan := newResponsesToolPlan(decodeToolsFixture(t, raw))
+	if plan.hasInternalTools() {
+		t.Fatal("the caller's own web_search function must win over the hosted declaration")
+	}
+	origin, ok := plan.origin("multi_agent_v1__spawn_agent")
+	if !ok || origin.Namespace != "" {
+		t.Fatalf("origin = %#v, want the caller's top-level tool, not the namespace member", origin)
+	}
+}
+
+// TestResponsesNativeCustomOutputIsProjectedToAFunctionResult covers the replayed
+// history of a freeform tool on the responses-native upstream path.
+func TestResponsesNativeCustomOutputIsProjectedToAFunctionResult(t *testing.T) {
+	req := &ResponsesRequest{
+		Model: "advanced",
+		Tools: decodeToolsFixture(t, `[{"type":"custom","name":"apply_patch","description":"patch"}]`),
+	}
+	payload, _, err := NormalizeResponsesRequestForSciX(req, bohrium.SciXModel{ID: "advanced", API: "responses"}, []map[string]any{
+		{"type": "message", "role": "user", "content": []map[string]any{{"type": "input_text", "text": "patch it"}}},
+		{"type": "custom_tool_call", "call_id": "call_1", "name": "apply_patch", "input": "*** Begin Patch"},
+		{"type": "custom_tool_call_output", "call_id": "call_1", "output": "done"},
+	}, nil, SciXRequestOptions{})
+	if err != nil {
+		t.Fatalf("NormalizeResponsesRequestForSciX: %v", err)
+	}
+	input, _ := payload["input"].([]map[string]any)
+	if len(input) != 3 {
+		t.Fatalf("input items = %d, want 3", len(input))
+	}
+	if input[1]["type"] != "function_call" {
+		t.Fatalf("replayed call type = %v, want function_call", input[1]["type"])
+	}
+	if input[2]["type"] != "function_call_output" {
+		t.Fatalf("replayed result type = %v, want function_call_output", input[2]["type"])
+	}
+	if input[2]["call_id"] != "call_1" {
+		t.Fatalf("replayed result call_id = %v, want call_1", input[2]["call_id"])
 	}
 }
 
