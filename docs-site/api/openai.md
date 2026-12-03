@@ -1,6 +1,6 @@
 # OpenAI 兼容网关（多账号混合池 · Chat Completions & Responses API）
 
-`bohrium-club-auto` 内置了一套严格遵循 **Bohrium 桌面客户端（SciX）原生协议** 的多账号混合路由 OpenAI 兼容网关，向外暴露标准的 `/v1/models`、CC Switch 兼容的 `/v1/user/balance`、`/v1/chat/completions`、`/v1/responses`、`/v1/images/generations`、`/v1/images/edits` 以及扩展 `/v1/search` 接口。
+`bohrium-club-auto` 内置一套多账号混合路由 OpenAI 兼容网关，向外暴露标准的 `/v1/models`、`/v1/user/balance`、`/v1/chat/completions`、`/v1/responses`、`/v1/images/generations`、`/v1/images/edits`，以及 DeepSeek 工具格式的 `/v1/tools/search` 和 `/v1/tools/fetch`。
 
 ## 多账号路由池与余额加权粘性绑定（SQLite）
 
@@ -59,7 +59,7 @@
 - 原模型 ID 保持可用，便于未迁移的客户端继续工作；`gateway.defaultModel` 与 Key 级默认模型既可填原 ID 也可填映射名。映射名不得与原 ID、其它模型 ID、任一模型的名称（`name` / `presentation.name`）或已有映射名重复，也不能包含空白字符与 `/ \ ? # %`，违者返回 `400`；同一映射名被并发写入时后到者返回 `409`。
 - 模型 ID 与映射名冲突时的解析顺序固定为：原模型 ID > 映射名 > 模型名称回退，因此映射名永远不会被另一个模型的名称抢走；若上游后续新增了与现存映射名同名的模型，该 ID 归真实模型所有，建议在模型目录更新后复查映射。
 - API Key 的模型白名单同时匹配原 ID 与映射名，因此按原 ID 配置的白名单不会因为客户端改用映射名而失效；映射名只有在不与其他模型 ID 重名时才扩展白名单，避免越权访问别的模型。用量日志的「模型 / 推理强度」列仍记录原 ID，客户端实际发送的映射名以「别名」标签显示。
-- 配置持久化在 `data/config.json` 的 `gateway.modelAliases`（`{"<原模型 ID>": "<对外模型 ID>"}`），也可直接编辑；手工编辑时若出现同一映射名被多个模型占用，网关按键名排序保留确定的一条并丢弃其余条目（API 写入则返回 `409`），因此控制台写入与直接改文件的结果始终可预测。`/v1/images/generations`、`/v1/images/edits` 与 `/v1/search` 使用固定服务模型，不参与该映射。
+- 配置持久化在 `data/config.json` 的 `gateway.modelAliases`（`{"<原模型 ID>": "<对外模型 ID>"}`），也可直接编辑；手工编辑时若出现同一映射名被多个模型占用，网关按键名排序保留确定的一条并丢弃其余条目（API 写入则返回 `409`），因此控制台写入与直接改文件的结果始终可预测。`/v1/images/generations`、`/v1/images/edits`、`/v1/tools/search` 与 `/v1/tools/fetch` 使用固定服务模型，不参与文本模型别名映射。
 
 ## 双向跨协议桥接
 
@@ -96,14 +96,15 @@ Bohrium 上游对不同模型限定了原生端点：
 | `POST` | `/v1/responses` | 完整 Responses API（SSE/非流式、`instructions`、`input` 项数组、工具调用、推理、视觉、`previous_response_id`） |
 | `POST` | `/v1/images/generations` | 同步 Base64 生图（`gpt-image-2.5-flare` / `gpt-image-2.5-sunburst`，`n=1`、`size=auto`，不含 URL 托管） |
 | `POST` | `/v1/images/edits` | 同步 Base64 图像编辑（OpenAI `multipart/form-data` 或桌面客户端 JSON `images[].image_url`，1–5 张参考图） |
-| `POST` | `/v1/search` | 扩展网页/论文搜索接口（独立调用，非 OpenAI 内置 `web_search` 托管工具） |
+| `POST` | `/v1/tools/search` | DeepSeek 风格 JSON 网页搜索，支持查询操作符与可选正文抓取 |
+| `POST` | `/v1/tools/fetch` | 抓取单个公网网页并返回标题与 Markdown 正文 |
 | `GET` | `/v1/responses/{id}` | 获取已存储的响应对象 |
 | `GET` | `/v1/responses/{id}/input_items` | 获取已存储响应的输入项列表 |
 | `DELETE` | `/v1/responses/{id}` | 删除本地存储的响应记录 |
 
 ## 图像生成、编辑与搜索
 
-图像与搜索接口沿用 API Key、显式入池账号、速率/并发限制及轮次光子追踪，但不走 Chat/Responses 的工具循环。调用者必须使用**光子额度 Key 或未设消费额度的 Key**；仅 Token 限额的 Key 返回 `403 quota_unit_not_supported`，避免不可按 Token 度量的服务绕过额度控制。光子额度耗尽返回 `429 photon_quota_exceeded`。
+图像、搜索与网页抓取接口沿用 API Key 与速率/并发限制，但不走 Chat/Responses 的工具循环。调用者必须使用**光子额度 Key 或未设消费额度的 Key**；仅 Token 限额的 Key 返回 `403 quota_unit_not_supported`，避免不可按 Token 度量的服务绕过额度控制。光子额度耗尽返回 `429 photon_quota_exceeded`。
 
 ### 同步图像生成（`POST /v1/images/generations`）
 
@@ -162,29 +163,33 @@ curl http://127.0.0.1:8788/v1/images/edits \
 
 编辑与生成共用账号池、Key 策略、光子结算与失败计次口径；`n` 固定为 `1`，需要多张结果时请并发发起多次请求。
 
-### 网页与论文搜索（`POST /v1/search`）
+### 搜索与网页抓取（`POST /v1/tools/search`、`POST /v1/tools/fetch`）
 
-`/v1/search` 为网关扩展接口，不等同于 Responses 的内置 `web_search` / `web_search_preview` 托管工具；应用需主动调用该端点并自行将检索结果回传给模型。
+两个端点使用独立的工具 JSON 契约；请求仍由本服务的 API Key 鉴权。搜索由内部搜索服务执行并转换成 DeepSeek 风格的 `results` 响应；抓取会读取指定公网网页、提取标题并将正文转换为 Markdown。
 
 ```bash
-curl http://127.0.0.1:8788/v1/search \
+curl http://127.0.0.1:8788/v1/tools/search \
   -H "Authorization: Bearer sk-brm-YOUR_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"query":"quantum error correction","type":"web","location":"global","site":"arxiv.org","recency":"oneWeek","numResults":5}'
+  -d '{"query":"DeepSeek API documentation site:api-docs.deepseek.com lang:en","count":3,"need_content":false,"ori_question":"DeepSeek 搜索接口的文档在哪里？"}'
+
+curl http://127.0.0.1:8788/v1/tools/fetch \
+  -H "Authorization: Bearer sk-brm-YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://example.org/article"}'
 ```
 
-- `type`：`web`（默认）或 `paper`。
-- `web`：`location=cn`（默认，GLM→Serper）或 `global`（Serper）；`query` 最多 200 个 Unicode 字符。
-- `paper`：`location=en`（默认，Bohrium→Exa）或 `zh`（Bohrium）。
-- `numResults` / `limit`：同义参数，默认 `5`，限制 `1–10`；同时提供时必须一致。
-- `site`：仅 `web` 支持，必须为裸域名（不接受 URL、端口或路径）。
-- `recency`：仅 `web` 支持，可选 `oneDay` / `oneWeek` / `oneMonth` / `oneYear` / `noLimit`（默认）。
-- 返回 `{object:"search",created,query,type,location,provider,sources,service_call_ids}`；结果自动过滤非法链接与重复项，并保留可获取的 `title`、`url`、`excerpt`、`publicationDate`、`DOI` 等元数据。
-- 整体超时 180 秒，不跟随重定向；上游供应商异常时按固定路由顺序自动回退，账号认证、权限或余额错误不会降级重试其他供应商。
+**Search 请求字段**：`query` 必填，1–128 个 Unicode 字符，支持 `site:`、`-site:`、短语、`lang:`、`after:`、`before:` 等查询操作符；`count` 为 1–50，默认 10；当前桌面搜索服务最多返回 10 条，较大的 count 会被限制为 10，且上游没有分页字段；`need_content` 默认 `false`，关闭时每条结果的 `content` 固定为空字符串；`localization` 接受客户端 IP 以兼容请求格式，但当前桌面搜索协议没有对应字段，故不会转发该 IP；`ori_question` 可选，为 1–128 个字符的原始问题。
+
+Search 响应为 `{ "results": [...] }`，每条包含 `rerank_score`、`title`、`url`、`snippet`、`summary`、`content`、`site_name`、`site_icon`、`date` 与 `authority`。上游没有提供的重排分数以 `0` 表示，未知权威度为 `-1`，未知的站点或日期为 `null`。开启 `need_content` 时会额外安全抓取结果页面；不可抓取的条目 `content` 留空。
+
+**Fetch 请求字段**：`url` 必填，1–8192 个字符，必须是无用户名/密码的绝对 HTTP(S) URL。抓取仅连接到公网地址，拒绝内网、环回、链路本地与保留地址，跳转目标会重新校验；支持 HTML、XHTML、纯文本和 Markdown，缺少内容类型时仅接受可识别的 HTML 或纯文本。响应为 `{ "title": "...", "content": "..." }`，其中 `content` 为清洗后的 Markdown 文本。
+
+搜索仍使用桌面搜索服务所定义的字段映射（`query` → 上游搜索词，`count` → 结果数），不接受任意代理目标；抓取独立实现，不允许访问本机或内网资源。搜索和抓取均跳过 LLM 模型目录与计费预检。
 
 ### 权限、限额与结算说明
 
-Key 的 `allowedModels` 与全局 `gateway.modelEnabled` 开关统一使用规范 ID：生图与编辑使用 `gpt-image-2.5-flare` / `gpt-image-2.5-sunburst`（`standard` / `fine` 先规范化后校验），搜索使用服务策略 ID `web-search` / `paper-search`。文本 `/v1/models` 目录不保证列出上述独立服务 ID，限制白名单的 Key 可通过管理接口显式添加。
+Key 的 `allowedModels` 与全局 `gateway.modelEnabled` 开关统一使用规范 ID：生图与编辑使用 `gpt-image-2.5-flare` / `gpt-image-2.5-sunburst`（`standard` / `fine` 先规范化后校验），搜索与抓取使用 `web-search` / `web-fetch`。文本 `/v1/models` 目录不保证列出上述独立服务 ID，限制白名单的 Key 可通过管理接口显式添加。
 
 每次独立的生图、编辑或搜索请求均新建独立 `rootRunId`，并忽略外部传入的执行头，以免干扰既有 Chat 工具续跑轮次；`x-session-id` 仅在同一 Key 与同类服务内提供账号粘性。终态复用 `rounds/finish` 与异步账单查询（不生成额外标题，已知零与 `unknown` 严格区分）。由于同步 JSON 接口在完成前不发送 SSE 保活帧，反代与客户端读取超时应至少覆盖对应的 180 秒 / 300 秒。
 

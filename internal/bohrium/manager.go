@@ -42,6 +42,11 @@ func (m *Manager) Store() *store.Store {
 	return m.store
 }
 
+// WebHTTPClient returns the shared Chrome-fingerprinted HTTP transport.
+func (m *Manager) WebHTTPClient() *chromehttp.Client {
+	return m.http
+}
+
 // SetEndpoints overrides upstream base URLs on all existing and future per-account clients (for testing).
 func (m *Manager) SetEndpoints(ep Endpoints) {
 	m.mu.Lock()

@@ -194,7 +194,29 @@ func TestCaptureRedactsCredentialQueryParams(t *testing.T) {
 	}
 }
 
-// TestEvidenceBudgetIsRespected keeps one failed request from storing two full
+func TestCaptureRedactsCredentialsEmbeddedInURLValues(t *testing.T) {
+	body := `{"url":"https://public.example/page?token=secret&safe=ok","nested":"https://public.example/?api%5Fkey=hidden","redirect":"https://public.example/?safe=x;token=semicolon-secret&next=https%3A%2F%2Fevil.example%2F%3Ftoken%3Dnested-secret"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/tools/fetch", strings.NewReader(body))
+	cap := buildInboundCapture(req, []byte(body), captureFull, defaultCaptureMaxBytes)
+	if cap == nil {
+		t.Fatal("expected a capture")
+	}
+	if strings.Contains(cap.BodyExcerpt, "secret") || strings.Contains(cap.BodyExcerpt, "hidden") || strings.Contains(cap.BodyExcerpt, "nested-secret") || strings.Contains(cap.BodyExcerpt, "semicolon-secret") {
+		t.Fatalf("URL credentials leaked in capture: %q", cap.BodyExcerpt)
+	}
+	if !strings.Contains(cap.BodyExcerpt, "safe") || !strings.Contains(cap.BodyExcerpt, "redacted") {
+		t.Fatalf("URL redaction lost safe query or marker: %q", cap.BodyExcerpt)
+	}
+	upstream, _ := upstreamExcerpt([]byte(`upstream failed at https://public.example/?token=secret`))
+	if strings.Contains(upstream, "secret") {
+		t.Fatalf("credential leaked from raw upstream excerpt: %q", upstream)
+	}
+	userinfo := redactStringValue("https://user:password@public.example/page")
+	if strings.Contains(userinfo, "password") || strings.Contains(userinfo, "user") {
+		t.Fatalf("URL userinfo leaked: %q", userinfo)
+	}
+}
+
 // payloads.
 func TestEvidenceBudgetIsRespected(t *testing.T) {
 	const budget = 4096

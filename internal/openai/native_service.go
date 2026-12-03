@@ -30,7 +30,7 @@ type nativeServiceCall struct {
 }
 
 func isNativeServiceEndpoint(path string) bool {
-	return path == "/v1/images/generations" || path == "/v1/images/edits" || path == "/v1/search"
+	return path == "/v1/images/generations" || path == "/v1/images/edits" || path == "/v1/tools/search" || path == "/v1/tools/fetch"
 }
 
 // serveNativeService shares pool selection, key/model policy, safe failover and
@@ -192,7 +192,7 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 				sc.captureUpstreamResponse(resp, raw)
 			}
 			c := classifyUpstreamError(resp.StatusCode, raw)
-			providerError := r.URL.Path == "/v1/search" && resp.Header.Get("X-Native-Search-Provider-Error") == "1"
+			providerError := r.URL.Path == "/v1/tools/search" && resp.Header.Get("X-Native-Search-Provider-Error") == "1"
 			if providerError && (c.Code == "insufficient_balance" ||
 				c.Status == http.StatusUnauthorized || c.Status == http.StatusForbidden) {
 				c = newGatewayError("search_provider_error").WithDetail(c.DetailText())

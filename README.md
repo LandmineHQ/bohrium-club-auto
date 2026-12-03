@@ -74,7 +74,7 @@ Windows 直接运行 `bohrium-club-auto.exe`。默认监听 `http://127.0.0.1:87
   - 首包前遇到 401/402 自动冷却并切换池内其他可用账号重试；
   - 独立「API Key 管理」页支持每 Key 默认模型、模型白名单、滑动 60 秒速率、在途并发、RFC3339 有效期、Token 额度（累计/每日）或光子积分限额（`photonQuota`，与 Token 额度互斥）及密钥轮换；
   - 支持 `/v1/models`、`/v1/user/balance`（CC Switch 通用余额模板，Token 限额按 `TOKEN` 返回，其余 Key 默认返回 `PHOTON`，在控制台选择 CNY（`gateway.balanceCurrency`）后返回折算金额（默认 100 光子 = 1 元），未设限额时余额取自路由池）、`/v1/chat/completions`、`/v1/responses` 及 `chat_completions` / `responses` 双向兼容桥接；
-  - 支持同步 `POST /v1/images/generations`（Base64 生图）与 `POST /v1/images/edits`（multipart 文件或 Base64 data URL 编辑，最多 5 张参考图），并支持扩展 `POST /v1/search`（网页/论文搜索），复用账号池、模型/Key 策略与轮次光子结算，仅允许光子额度或未设消费额度的 Key 调用；
+  - 支持同步 `POST /v1/images/generations`（Base64 生图）与 `POST /v1/images/edits`（multipart 文件或 Base64 data URL 编辑，最多 5 张参考图），并支持工具格式的 `POST /v1/tools/search`（网页搜索，复用账号池与轮次光子结算）与 `POST /v1/tools/fetch`（抓取公网网页正文）；以上服务仅允许光子额度或未设消费额度的 Key 调用；
   - 支持轮次级光子结算与用量追踪（工具续跑同轮计费、同 Key 同轮仅累计一次），以及可选的会话镜像、首轮标题与 OTLP 轨迹上报（可通过环境变量分别开关）。
 - **资产与前端检测**：聚合展示光子余额、即将过期批次、流水、配额与知识库存储容量；提供 `recon pull` / `recon diff` 检测上游前端资源变化。
 
@@ -194,7 +194,8 @@ docs-site/               VitePress 文档工程
 | `POST` | `/v1/responses` | Responses API（支持流式 SSE、`previous_response_id` 链式上下文） |
 | `POST` | `/v1/images/generations` | 同步 Base64 生图（`gpt-image-2.5-flare` / `gpt-image-2.5-sunburst`，`n=1`、`size=auto`） |
 | `POST` | `/v1/images/edits` | 同步 Base64 图像编辑（OpenAI `multipart/form-data` 或桌面客户端 JSON `images[].image_url`，最多 5 张参考图） |
-| `POST` | `/v1/search` | 扩展网页/论文搜索接口（仅光子额度或未设消费额度的 Key） |
+| `POST` | `/v1/tools/search` | 工具格式 JSON 网页搜索（仅光子额度或未设消费额度的 Key） |
+| `POST` | `/v1/tools/fetch` | 抓取公网网页并返回标题与 Markdown 正文 |
 | `GET` / `DELETE` | `/v1/responses/{id}` | 查询或删除已保存的响应记录 |
 | `GET` | `/v1/responses/{id}/input_items` | 查询指定响应的输入条目 |
 

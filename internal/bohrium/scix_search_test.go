@@ -169,7 +169,7 @@ func TestSciXSearchRejectsInvalidArgumentsBeforeNetwork(t *testing.T) {
 	client := protocolClient(t, func(w http.ResponseWriter, r *http.Request) { t.Errorf("invalid input reached network") })
 	cases := []SciXSearchRequest{
 		{}, {Query: "q", Type: "unknown"}, {Query: "q", Location: "en"},
-		{Query: "q", Limit: 11}, {Query: "q", Limit: -1}, {Query: strings.Repeat("汉", 201)},
+		{Query: "q", Limit: 11}, {Query: "q", Limit: 50}, {Query: "q", Limit: -1}, {Query: strings.Repeat("汉", 201)},
 		{Query: "q", Site: "https://evil.example"}, {Query: "q", Site: "example.org/path"},
 		{Query: "q", Site: "user@example.org"}, {Query: "q", Site: "example.org?x=y"},
 		{Query: "q", Recency: "today"}, {Query: "q", Type: "paper", Location: "global"},

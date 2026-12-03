@@ -99,7 +99,7 @@ var errRegistry = map[string]errSpec{
 	"photon_quota_exceeded":      {OriginClient, StageIngress, http.StatusTooManyRequests, typeInsufficient, "API key photon quota exhausted."},
 	"token_quota_exceeded":       {OriginClient, StageIngress, http.StatusTooManyRequests, typeInsufficient, "API key total token quota exhausted."},
 	"daily_token_quota_exceeded": {OriginClient, StageIngress, http.StatusTooManyRequests, typeInsufficient, "API key daily token quota exhausted."},
-	"quota_unit_not_supported":   {OriginClient, StageIngress, http.StatusForbidden, typePermission, "Image and search services require a photon-quota key or a key without consumption quotas."},
+	"quota_unit_not_supported":   {OriginClient, StageIngress, http.StatusForbidden, typePermission, "Image, search, and fetch services require a photon-quota key or a key without consumption quotas."},
 	"client_disconnected":        {OriginClient, StageStream, statusClientClosedRequest, typeClientError, "Client closed the request before it completed."},
 
 	// ---- caller side: decode --------------------------------------------------

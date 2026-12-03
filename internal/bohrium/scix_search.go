@@ -16,6 +16,9 @@ import (
 	"unicode/utf8"
 )
 
+// SciXSearchMaxResults is the desktop search tool's supported result limit.
+const SciXSearchMaxResults = 10
+
 // SciXSearchRequest is the small, supported subset of the desktop web_search
 // and paper_search tools. Location is cn/global for web and en/zh for paper.
 // No caller-supplied upstream URL, provider path, or credential is accepted.
@@ -79,6 +82,21 @@ func (e *SciXSearchError) Is(target error) bool {
 	return target == ErrSciXUnauthorized && e.StatusCode == http.StatusUnauthorized
 }
 
+// AdaptSciXSearchCount accepts an external result count of 1–50 and maps it to
+// the desktop limit. The desktop search contract exposes no pagination, so
+// larger counts may return fewer results rather than sending unproven fields.
+// All other supported desktop search options are preserved and validated.
+func AdaptSciXSearchCount(req SciXSearchRequest, count int) (SciXSearchRequest, error) {
+	if count < 1 || count > 50 {
+		return req, &SciXSearchError{StatusCode: http.StatusBadRequest, Code: "search_invalid_request", Message: "count must be an integer between 1 and 50", Terminal: true}
+	}
+	req.Limit = count
+	if req.Limit > SciXSearchMaxResults {
+		req.Limit = SciXSearchMaxResults
+	}
+	return ValidateSciXSearchRequest(req)
+}
+
 // ValidateSciXSearchRequest applies the desktop tool's supported input contract.
 // The returned copy contains normalized type, location, and result count.
 func ValidateSciXSearchRequest(req SciXSearchRequest) (SciXSearchRequest, error) {
@@ -98,7 +116,7 @@ func ValidateSciXSearchRequest(req SciXSearchRequest) (SciXSearchRequest, error)
 	if req.Query == "" {
 		return invalid("query must be non-empty")
 	}
-	if req.Limit < 1 || req.Limit > 10 {
+	if req.Limit < 1 || req.Limit > SciXSearchMaxResults {
 		return invalid("limit must be an integer between 1 and 10")
 	}
 	switch req.Type {
@@ -364,11 +382,7 @@ func sciXSearchHTTPError(resp *http.Response, payload map[string]any) *SciXSearc
 	if code == "" {
 		code = "search_upstream_error"
 	}
-	retryable := false
-	switch resp.StatusCode {
-	case 408, 429, 500, 502, 503, 504:
-		retryable = true
-	}
+	retryable := resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 && resp.StatusCode <= 599
 	explicitNoRetry := detail["retryable"] == false
 	if explicitNoRetry || code == "1113" {
 		retryable = false

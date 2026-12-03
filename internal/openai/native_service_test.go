@@ -39,7 +39,7 @@ func postNative(t *testing.T, base, path, key, body string) (*http.Response, str
 
 func TestSearchEndpointContract(t *testing.T) {
 	gw, srv, st, _, key, _ := setupTestGatewayEnv(t, true, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/bohrapi/v1/sigma-search/api/v1/scix/search/serper/search" {
+		if r.URL.Path != "/bohrapi/v1/sigma-search/api/v1/scix/search/glm/api/paas/v4/web_search" {
 			t.Errorf("unexpected route %s", r.URL.Path)
 			w.WriteHeader(404)
 			return
@@ -65,33 +65,42 @@ func TestSearchEndpointContract(t *testing.T) {
 		}
 		var payload map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&payload)
-		if payload["q"] != "(quantum) site:arxiv.org" || payload["num"] != float64(2) || payload["tbs"] != "qdr:w" {
-			t.Errorf("bad native search body: %v", payload)
+		if payload["search_query"] != "quantum" || payload["count"] != float64(10) {
+			t.Errorf("bad upstream search body: %v", payload)
 		}
 		w.Header().Set("X-Service-Call-Id", "search-call-123")
 		w.Header().Set("X-Request-Id", "search-request-123")
-		_, _ = io.WriteString(w, `{"organic":[{"title":"Paper","link":"https://arxiv.org/abs/1234","snippet":"A result","date":"2026"},{"title":"Duplicate","link":"https://arxiv.org/abs/1234"},{"title":"Other","link":"https://arxiv.org/abs/5678"}]}`)
+		_, _ = io.WriteString(w, `{"search_result":[{"link":"https://arxiv.org/abs/1234","title":"Paper","content":"A result","publish_date":"2026-11-26","icon":"https://arxiv.org/favicon.ico"}]}`)
 	})
-	resp, raw := postNative(t, srv.URL, "/v1/search", key, `{"query":"quantum","location":"global","site":"arxiv.org","recency":"oneWeek","numResults":2}`)
+	resp, raw := postNative(t, srv.URL, "/v1/tools/search", key, `{"query":"quantum","count":2}`)
 	if resp.StatusCode != 200 {
 		t.Fatalf("search status %d: %s", resp.StatusCode, raw)
 	}
 	var out struct {
-		Object, Provider, Query string
-		Sources                 []bohrium.SciXSearchSource
-		IDs                     []string `json:"service_call_ids"`
+		Results []struct {
+			RerankScore float64 `json:"rerank_score"`
+			Title       string  `json:"title"`
+			URL         string  `json:"url"`
+			Snippet     string  `json:"snippet"`
+			Summary     string  `json:"summary"`
+			Content     string  `json:"content"`
+			SiteName    *string `json:"site_name"`
+			SiteIcon    *string `json:"site_icon"`
+			Date        *string `json:"date"`
+			Authority   int     `json:"authority"`
+		} `json:"results"`
 	}
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
 		t.Fatal(err)
 	}
-	if out.Object != "search" || out.Provider != "serper" || len(out.Sources) != 2 || len(out.IDs) != 1 || out.IDs[0] != "search-call-123" {
-		t.Fatalf("unexpected result: %s", raw)
+	if len(out.Results) != 1 || out.Results[0].Title != "Paper" || out.Results[0].URL != "https://arxiv.org/abs/1234" || out.Results[0].Snippet != "A result" || out.Results[0].Content != "" || out.Results[0].SiteName == nil || *out.Results[0].SiteName != "arxiv.org" || out.Results[0].SiteIcon == nil || out.Results[0].Date == nil || *out.Results[0].Date != "2026-11-26T00:00:00Z" || out.Results[0].Authority != -1 {
+		t.Fatalf("unexpected DeepSeek-compatible result: %s", raw)
 	}
 	if resp.Header.Get("X-Service-Call-Id") != "search-call-123" {
 		t.Error("lost service call ID")
 	}
 	logs := st.RecentGatewayUsage(5)
-	if len(logs) != 1 || logs[0].Endpoint != "/v1/search" || logs[0].Model != "web-search" || logs[0].TotalTokens != 0 || logs[0].RunID == "" || logs[0].PhotonState == "" {
+	if len(logs) != 1 || logs[0].Endpoint != "/v1/tools/search" || logs[0].Model != "web-search" || logs[0].TotalTokens != 0 || logs[0].RunID == "" || logs[0].PhotonState == "" {
 		t.Fatalf("missing service accounting: %+v", logs)
 	}
 	if gw.Stats().TotalRequests != 1 {
@@ -102,9 +111,9 @@ func TestSearchEndpointContract(t *testing.T) {
 func TestSearchEndpointValidation(t *testing.T) {
 	var calls atomic.Int32
 	_, srv, _, _, key, _ := setupTestGatewayEnv(t, true, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(500) })
-	for _, body := range []string{`{}`, `null`, `[]`, `{"query":""}`, `{"query":"a","limit":0}`, `{"query":"a","limit":11}`, `{"query":"a","limit":1.5}`, `{"query":"a","limit":2,"numResults":3}`, `{"query":"a","url":"http://localhost"}`, `{"query":"a","type":"proxy"}`, `{"query":"a","location":"en"}`, `{"query":"a","recency":"yesterday"}`, `{"query":"a","site":"http://127.0.0.1"}`, `{"query":"a","type":"paper","site":"arxiv.org"}`, `{"query":"a"} {}`} {
+	for _, body := range []string{`{}`, `null`, `[]`, `{"query":""}`, `{"query":"   "}`, `{"query":"a","count":0}`, `{"query":"a","count":51}`, `{"query":"a","count":1.5}`, `{"query":"a","localization":"not-an-ip"}`, `{"query":"a","ori_question":""}`, `{"query":"a","url":"http://example.com"}`, `{"query":"a"} {}`} {
 		t.Run(body, func(t *testing.T) {
-			resp, raw := postNative(t, srv.URL, "/v1/search", key, body)
+			resp, raw := postNative(t, srv.URL, "/v1/tools/search", key, body)
 			if resp.StatusCode != 400 {
 				t.Fatalf("status=%d body=%s", resp.StatusCode, raw)
 			}
@@ -116,7 +125,7 @@ func TestSearchEndpointValidation(t *testing.T) {
 }
 
 func TestNativeServiceQuotaPolicies(t *testing.T) {
-	for _, path := range []string{"/v1/images/generations", "/v1/search"} {
+	for _, path := range []string{"/v1/images/generations", "/v1/tools/search", "/v1/tools/fetch"} {
 		for _, mode := range []string{"tokens", "photons"} {
 			t.Run(path+mode, func(t *testing.T) {
 				var calls atomic.Int32
@@ -133,8 +142,10 @@ func TestNativeServiceQuotaPolicies(t *testing.T) {
 					}
 				}
 				body := `{"prompt":"test"}`
-				if path == "/v1/search" {
+				if path == "/v1/tools/search" {
 					body = `{"query":"test"}`
+				} else if path == "/v1/tools/fetch" {
+					body = `{"url":"https://example.org"}`
 				}
 				resp, raw := postNative(t, srv.URL, path, key, body)
 				status, code := 403, "quota_unit_not_supported"
@@ -158,11 +169,11 @@ func TestNativeServiceRateAndModelPolicies(t *testing.T) {
 		c.Gateway.APIKeys[0].RestrictModels = true
 		c.Gateway.APIKeys[0].AllowedModels = []string{"paper-search"}
 	}, nil)
-	resp, raw := postNative(t, srv.URL, "/v1/search", key, `{"query":"test","location":"global"}`)
+	resp, raw := postNative(t, srv.URL, "/v1/tools/search", key, `{"query":"test"}`)
 	if resp.StatusCode != 403 || !strings.Contains(raw, "model_not_allowed") {
 		t.Fatalf("status=%d body=%s", resp.StatusCode, raw)
 	}
-	resp, raw = postNative(t, srv.URL, "/v1/search", key, `{"query":"test","type":"paper"}`)
+	resp, raw = postNative(t, srv.URL, "/v1/tools/search", key, `{"query":"test"}`)
 	if resp.StatusCode != 429 || !strings.Contains(raw, "rate_limit_exceeded") {
 		t.Fatalf("status=%d body=%s", resp.StatusCode, raw)
 	}
@@ -231,9 +242,9 @@ func TestSearchProviderQuotaDoesNotCoolAccount(t *testing.T) {
 		w.WriteHeader(http.StatusPaymentRequired)
 		_, _ = io.WriteString(w, `{"error":{"code":"insufficient_balance","message":"provider quota exhausted"}}`)
 	})
-	resp, raw := postNative(t, srv.URL, "/v1/search", key, `{"query":"test","location":"global"}`)
-	if resp.StatusCode != http.StatusBadGateway || calls.Load() != 1 {
-		t.Fatalf("provider failure was retried across accounts: status=%d calls=%d body=%s", resp.StatusCode, calls.Load(), raw)
+	resp, raw := postNative(t, srv.URL, "/v1/tools/search", key, `{"query":"test"}`)
+	if resp.StatusCode != http.StatusBadGateway || calls.Load() != 2 {
+		t.Fatalf("provider failure was retried across providers unexpectedly: status=%d calls=%d body=%s", resp.StatusCode, calls.Load(), raw)
 	}
 	accounts, _ := st.ListAccounts()
 	if len(accounts) != 1 || accounts[0].HealthStatus != "active" || !accounts[0].CooldownUntil.IsZero() {

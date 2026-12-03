@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -211,8 +212,116 @@ func redactStringValue(s string) string {
 	if binaryRunPattern.MatchString(s) {
 		s = binaryRunPattern.ReplaceAllString(s, "[binary payload elided]")
 	}
-	return truncateText(s, inlineStringLimit)
+	return truncateText(redactURLsInText(s), inlineStringLimit)
 }
+
+var embeddedURLPattern = regexp.MustCompile(`(?i)https?://[^[:space:]"'<>]+`)
+
+const maxNestedURLRedactionDepth = 8
+
+func redactURLString(raw string) string {
+	return redactURLStringDepth(raw, 0)
+}
+
+func redactURLStringDepth(raw string, depth int) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return raw
+	}
+	changed := false
+	if u.User != nil {
+		u.User = url.User("[redacted]")
+		changed = true
+	}
+	if u.RawQuery != "" {
+		redactedQuery := redactQueryDepth(u.RawQuery, depth+1)
+		if redactedQuery != u.RawQuery {
+			u.RawQuery = redactedQuery
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	return u.String()
+}
+
+func redactQuery(rawQuery string) string {
+	return redactQueryDepth(rawQuery, 0)
+}
+
+func redactQueryDepth(rawQuery string, depth int) string {
+	if strings.TrimSpace(rawQuery) == "" {
+		return ""
+	}
+	var out strings.Builder
+	for start := 0; start < len(rawQuery); {
+		end := start
+		for end < len(rawQuery) && rawQuery[end] != '&' && rawQuery[end] != ';' {
+			end++
+		}
+		part := rawQuery[start:end]
+		name, value, hasValue := strings.Cut(part, "=")
+		decodedName, err := url.QueryUnescape(name)
+		if err != nil {
+			decodedName = name
+		}
+		switch {
+		case hasValue && credentialParamPattern.MatchString(decodedName):
+			out.WriteString(name)
+			out.WriteString("=[redacted]")
+		case hasValue:
+			out.WriteString(name)
+			out.WriteByte('=')
+			scrubbedValue, changed := redactNestedQueryValue(value, depth)
+			if changed {
+				out.WriteString(url.QueryEscape(scrubbedValue))
+			} else {
+				out.WriteString(value)
+			}
+		default:
+			out.WriteString(part)
+		}
+		if end == len(rawQuery) {
+			break
+		}
+		out.WriteByte(rawQuery[end])
+		start = end + 1
+	}
+	return out.String()
+}
+
+func redactNestedQueryValue(raw string, depth int) (string, bool) {
+	current := raw
+	for level := depth + 1; level <= maxNestedURLRedactionDepth; level++ {
+		decoded, err := url.QueryUnescape(current)
+		if err != nil || decoded == current {
+			return "", false
+		}
+		scrubbed := redactURLsInTextDepth(decoded, level)
+		if scrubbed != decoded {
+			return scrubbed, true
+		}
+		current = decoded
+	}
+	if looksLikeEncodedURL(current) {
+		return "[redacted]", true
+	}
+	return "", false
+}
+
+func looksLikeEncodedURL(value string) bool {
+	lower := strings.ToLower(value)
+	return strings.Contains(lower, "http") && (strings.Contains(lower, "%3a") || strings.Contains(lower, "%2f"))
+}
+
+func redactURLsInTextDepth(s string, depth int) string {
+	return embeddedURLPattern.ReplaceAllStringFunc(s, func(match string) string {
+		return redactURLStringDepth(match, depth)
+	})
+}
+
+func redactURLsInText(s string) string { return redactURLsInTextDepth(s, 0) }
 
 // redactRawText scrubs inline binary payloads from a body that is not valid
 // JSON, so a failed parse still cannot persist image bytes.
@@ -223,26 +332,7 @@ func redactRawText(raw string) string {
 	if binaryRunPattern.MatchString(raw) {
 		raw = binaryRunPattern.ReplaceAllString(raw, "[binary payload elided]")
 	}
-	return raw
-}
-
-// redactQuery keeps a query string usable for diagnosis while stripping
-// credential-looking parameter values.
-func redactQuery(rawQuery string) string {
-	if strings.TrimSpace(rawQuery) == "" {
-		return ""
-	}
-	parts := strings.Split(rawQuery, "&")
-	for i, part := range parts {
-		name, _, found := strings.Cut(part, "=")
-		if !found {
-			continue
-		}
-		if credentialParamPattern.MatchString(name) {
-			parts[i] = name + "=[redacted]"
-		}
-	}
-	return strings.Join(parts, "&")
+	return redactURLsInText(raw)
 }
 
 // newInboundCapture is buildInboundCapture over already-retained metadata.
@@ -606,10 +696,13 @@ func upstreamExcerpt(body []byte) (string, bool) {
 	if json.Valid(body) {
 		var compact any
 		if json.Unmarshal(body, &compact) == nil {
+			compact = redactJSONValue(compact, "")
 			if b, err := json.Marshal(compact); err == nil {
 				text = string(b)
 			}
 		}
+	} else {
+		text = redactRawText(text)
 	}
 	truncated := len(text) > upstreamExcerptLimit
 	return truncateText(text, upstreamExcerptLimit), truncated
