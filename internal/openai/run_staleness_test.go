@@ -12,7 +12,7 @@ import (
 
 func waitForOpenRun(t *testing.T, st *store.Store, sessionKey, wantRun string) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(asyncSettleBudget)
 	for time.Now().Before(deadline) {
 		run, _ := st.PeekOpenRun(sessionKey)
 		if run == wantRun {
@@ -85,7 +85,7 @@ func TestContinuationAfterStaleWindowStartsNewRound(t *testing.T) {
 		t.Fatalf("expired marker was cleared before settlement: %q", run)
 	}
 	gw.photon.sweepStaleOpenRuns(time.Now().Add(time.Hour))
-	deadline := time.After(3 * time.Second)
+	deadline := time.After(asyncSettleBudget)
 	for {
 		select {
 		case finish := <-finishes:
@@ -158,7 +158,7 @@ data: {"type":"response.completed","response":{"id":"resp_aux","object":"respons
 		if finish["rootRunId"] != auxiliary.RunID || finish["status"] != "completed" {
 			t.Fatalf("auxiliary finish = %v", finish)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(asyncSettleBudget):
 		t.Fatal("non-owner tool round was not settled")
 	}
 	waitForOpenRun(t, gw.mgr.Store(), sessionKey, "")
@@ -187,7 +187,7 @@ func TestSweepSettlesAbandonedRound(t *testing.T) {
 		if finish["rootRunId"] != first.RunID || finish["status"] != "cancelled" {
 			t.Fatalf("sweep finish = %v", finish)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(asyncSettleBudget):
 		t.Fatal("abandoned round was not settled by the sweep")
 	}
 	waitForOpenRun(t, gw.mgr.Store(), sessionKey, "")
@@ -238,7 +238,7 @@ data: {"type":"response.completed","response":{"id":"resp_parallel_done","object
 		if finish["rootRunId"] != first.RunID || finish["status"] != "completed" {
 			t.Fatalf("unexpected finish: %v", finish)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(asyncSettleBudget):
 		t.Fatal("terminal continuation with sibling tool call was not settled")
 	}
 	waitForOpenRun(t, gw.mgr.Store(), sessionKey, "")
@@ -281,7 +281,7 @@ func TestFailedFinishPreservesOriginalOpenRunTimestamp(t *testing.T) {
 	_ = nextReviewEntry(t, entries)
 	select {
 	case <-finishAttempted:
-	case <-time.After(3 * time.Second):
+	case <-time.After(asyncSettleBudget):
 		t.Fatal("rounds/finish was not attempted")
 	}
 

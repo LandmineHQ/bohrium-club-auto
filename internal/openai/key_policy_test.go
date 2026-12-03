@@ -166,7 +166,7 @@ func TestPerKeyConcurrencyLimit(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(asyncSettleBudget):
 		t.Fatal("timed out waiting for first request")
 	}
 
@@ -191,7 +191,7 @@ func TestPerKeyConcurrencyLimit(t *testing.T) {
 		if first.StatusCode != http.StatusOK {
 			t.Fatalf("first request status=%d", first.StatusCode)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(asyncSettleBudget):
 		t.Fatal("timed out releasing first request")
 	}
 }

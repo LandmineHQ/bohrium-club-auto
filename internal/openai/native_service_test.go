@@ -304,13 +304,13 @@ func TestNativeImageCancellationSettlesCancelled(t *testing.T) {
 	}()
 	select {
 	case <-started:
-	case <-time.After(3 * time.Second):
+	case <-time.After(asyncSettleBudget):
 		t.Fatal("upstream did not start")
 	}
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(asyncSettleBudget):
 		t.Fatal("client did not cancel")
 	}
 	select {
@@ -318,7 +318,7 @@ func TestNativeImageCancellationSettlesCancelled(t *testing.T) {
 		if status != "cancelled" {
 			t.Fatalf("finish status = %q", status)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(asyncSettleBudget):
 		t.Fatal("cancelled run was not settled")
 	}
 	logs := st.RecentGatewayUsage(2)
@@ -372,7 +372,7 @@ func TestNativeImageOwnsSettlementRun(t *testing.T) {
 		if body["rootRunId"] != actual.RootRunID {
 			t.Fatalf("settled wrong run: %v expected %s", body, actual.RootRunID)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(asyncSettleBudget):
 		t.Fatal("native image root run was not settled")
 	}
 }

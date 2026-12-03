@@ -163,7 +163,7 @@ func TestPhotonTrackerResolvesSettledCost(t *testing.T) {
 		RunID: "run-photon-1", Status: 200, Endpoint: "/v1/chat/completions",
 	})
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(asyncSettleBudget)
 	for {
 		used, err := st.GatewayKeyPhotonUsageForAdmission("key-photon")
 		if err != nil {
@@ -462,7 +462,7 @@ func TestPhotonTrackerFinishesRoundAndSettles(t *testing.T) {
 		Status: 200,
 	})
 
-	deadline := time.Now().Add(6 * time.Second)
+	deadline := time.Now().Add(asyncSettleBudget)
 	for {
 		used, _ := st.GatewayKeyPhotonUsageForAdmission("key-finish")
 		if used == 1 {
@@ -590,7 +590,7 @@ func TestPhotonTrackerGeneratesTitleOnFirstTurn(t *testing.T) {
 		Status: 200, FirstTurn: true, TitlePrompt: "请只回复OK",
 	})
 
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(asyncSettleBudget)
 	for {
 		used, _ := st.GatewayKeyPhotonUsageForAdmission("key-title")
 		if used == 2 {
@@ -703,7 +703,7 @@ func TestPhotonTrackerReportsCancelledOnClientDisconnect(t *testing.T) {
 				RunID: "run-cancel", SessionID: "session-cancel", CallID: "call-cancel", Status: tc.status,
 			})
 
-			deadline := time.Now().Add(5 * time.Second)
+			deadline := time.Now().Add(asyncSettleBudget)
 			for {
 				mu.Lock()
 				got := status

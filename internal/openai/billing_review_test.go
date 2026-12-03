@@ -119,7 +119,7 @@ func nextReviewEntry(t *testing.T, entries <-chan RequestLogEntry) RequestLogEnt
 	select {
 	case entry := <-entries:
 		return entry
-	case <-time.After(3 * time.Second):
+	case <-time.After(asyncSettleBudget):
 		t.Fatal("request was not recorded")
 		return RequestLogEntry{}
 	}
@@ -187,7 +187,7 @@ func TestBillingToolLoopAcrossProtocols(t *testing.T) {
 						if finish["rootRunId"] != first.RunID || finish["status"] != "completed" {
 							t.Fatalf("finish = %v", finish)
 						}
-					case <-time.After(3 * time.Second):
+					case <-time.After(asyncSettleBudget):
 						t.Fatal("completed tool round was never closed")
 					}
 				})
@@ -243,7 +243,7 @@ func TestGatewayFailureRetainsSettlementContext(t *testing.T) {
 				if finish["status"] != want || finish["failedCallId"] != tel.CallID {
 					t.Fatalf("finish = %v, want status %s", finish, want)
 				}
-			case <-time.After(3 * time.Second):
+			case <-time.After(asyncSettleBudget):
 				t.Fatal("failed request never finished its round")
 			}
 		})
@@ -285,7 +285,7 @@ func TestPhotonTrackerOrdersTitleBeforeContinuationFinish(t *testing.T) {
 	})
 	select {
 	case <-titleStarted:
-	case <-time.After(3 * time.Second):
+	case <-time.After(asyncSettleBudget):
 		t.Fatal("title call never started")
 	}
 	gw.respDir.RecordRequest(RequestLogEntry{
@@ -303,7 +303,7 @@ func TestPhotonTrackerOrdersTitleBeforeContinuationFinish(t *testing.T) {
 		if finish["rootRunId"] != runID || finish["status"] != "completed" {
 			t.Fatalf("finish = %v", finish)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(asyncSettleBudget):
 		t.Fatal("continuation never closed its round after the title finished")
 	}
 }
@@ -352,7 +352,7 @@ func TestInterleavedRequestKeepsPendingToolRound(t *testing.T) {
 		t.Fatalf("continuation lost its round: first=%+v continuation=%+v", first, continuation)
 	}
 
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(asyncSettleBudget)
 	for {
 		select {
 		case finish := <-finishes:

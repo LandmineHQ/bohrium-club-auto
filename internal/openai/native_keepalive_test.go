@@ -378,7 +378,7 @@ func TestNativeClientDisconnectDuringKeepaliveStaysSilent(t *testing.T) {
 	gw, srv, st, _, apiKey, _ := setupTestGatewayEnv(t, true, func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
-		case <-time.After(5 * time.Second):
+		case <-time.After(asyncSettleBudget):
 		}
 	})
 	gw.SetPreHeaderKeepaliveDelay(testKeepaliveDelay)
@@ -409,19 +409,19 @@ func TestNativeClientDisconnectDuringKeepaliveStaysSilent(t *testing.T) {
 	}()
 	select {
 	case <-committed:
-	case <-time.After(5 * time.Second):
+	case <-time.After(asyncSettleBudget):
 		t.Fatal("the keepalive never committed, so nothing was there to disconnect from")
 	}
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(asyncSettleBudget):
 		t.Fatal("client did not return after cancelling")
 	}
 	if strings.Contains(string(received), "error") {
 		t.Fatalf("a disconnected caller must not receive an error body: %q", received)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(asyncSettleBudget)
 	for {
 		logs := st.RecentGatewayUsage(2)
 		if len(logs) == 1 {

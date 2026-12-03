@@ -124,7 +124,7 @@ func TestUpstreamRejectionIsLabelledUpstream(t *testing.T) {
 	}
 
 	var row store.GatewayUsageRecord
-	for i := 0; i < 20; i++ {
+	for deadline := time.Now().Add(asyncSettleBudget); time.Now().Before(deadline); {
 		page, _ := st.ListGatewayUsageLogs(store.UsageLogsQueryOptions{RangeDays: 1, Page: 1, PageSize: 10})
 		if len(page.Items) > 0 {
 			row = page.Items[0]
@@ -164,7 +164,7 @@ func TestNativeTerminalFailureRecordsOneRow(t *testing.T) {
 	requestID := resp.Header.Get("X-Request-Id")
 
 	var rows []store.GatewayUsageRecord
-	for i := 0; i < 20; i++ {
+	for deadline := time.Now().Add(asyncSettleBudget); time.Now().Before(deadline); {
 		rows = rows[:0]
 		for _, rec := range st.RecentGatewayUsage(50) {
 			if rec.Endpoint == "/v1/images/generations" {
@@ -255,7 +255,7 @@ func TestFailedResponseEventIsRecordedAsFailure(t *testing.T) {
 	_, _ = io.ReadAll(resp.Body)
 
 	var row store.GatewayUsageRecord
-	for i := 0; i < 20; i++ {
+	for deadline := time.Now().Add(asyncSettleBudget); time.Now().Before(deadline); {
 		found := false
 		for _, rec := range st.RecentGatewayUsage(20) {
 			if rec.Endpoint == "/v1/responses" {

@@ -1720,7 +1720,7 @@ func TestCDNSSEAndNonStreamJSONKeepaliveAndClientDisconnect499(t *testing.T) {
 			}
 			select {
 			case <-r.Context().Done():
-			case <-time.After(3 * time.Second):
+			case <-time.After(asyncSettleBudget):
 			}
 			return
 		}
@@ -1799,7 +1799,7 @@ func TestCDNSSEAndNonStreamJSONKeepaliveAndClientDisconnect499(t *testing.T) {
 
 	// Wait briefly for handler defer / RecordRequest to finish inserting into SQLite.
 	var found499 bool
-	for i := 0; i < 20; i++ {
+	for deadline := time.Now().Add(asyncSettleBudget); time.Now().Before(deadline); {
 		page, err := st.ListGatewayUsageLogs(store.UsageLogsQueryOptions{RangeDays: 1, Page: 1, PageSize: 20})
 		if err == nil {
 			for _, it := range page.Items {
@@ -1956,7 +1956,7 @@ func TestPreHeaderDelayedKeepaliveAndFastErrorPreservation(t *testing.T) {
 	}
 
 	var count502 int
-	for i := 0; i < 20; i++ {
+	for deadline := time.Now().Add(asyncSettleBudget); time.Now().Before(deadline); {
 		page, err := st.ListGatewayUsageLogs(store.UsageLogsQueryOptions{RangeDays: 1, Page: 1, PageSize: 20})
 		if err == nil {
 			count502 = 0
@@ -2106,7 +2106,7 @@ func TestCatalogFetchFailureReturns502Not400(t *testing.T) {
 
 	// Confirm gateway_usage_logs recorded 502 (not 400) along with raw diagnostic detail.
 	var found502 bool
-	for i := 0; i < 20; i++ {
+	for deadline := time.Now().Add(asyncSettleBudget); time.Now().Before(deadline); {
 		page, err := st.ListGatewayUsageLogs(store.UsageLogsQueryOptions{RangeDays: 1, Page: 1, PageSize: 20})
 		if err == nil {
 			cnt := 0
@@ -2320,7 +2320,7 @@ func TestUpstreamErrorsNeverLeakToDownstream(t *testing.T) {
 
 	// Confirm raw upstream diagnostics ARE still retained internally in gateway_usage_logs.
 	var sawRaw500, sawRawSSE bool
-	for i := 0; i < 20; i++ {
+	for deadline := time.Now().Add(asyncSettleBudget); time.Now().Before(deadline); {
 		page, err := st.ListGatewayUsageLogs(store.UsageLogsQueryOptions{RangeDays: 1, Page: 1, PageSize: 20})
 		if err == nil {
 			for _, it := range page.Items {

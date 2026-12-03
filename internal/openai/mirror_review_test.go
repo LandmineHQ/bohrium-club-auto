@@ -77,7 +77,7 @@ func TestMirrorOutputAcrossOpenAIProtocols(t *testing.T) {
 								}
 								return
 							}
-						case <-time.After(3 * time.Second):
+						case <-time.After(asyncSettleBudget):
 							t.Fatalf("mirror did not finish: %v", operations)
 						}
 					}
