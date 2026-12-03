@@ -121,7 +121,7 @@ func TestAdminPasswordProtectionAndHealthz(t *testing.T) {
 	req6 := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec6 := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec6, req6)
-	if rec6.Code != http.StatusOK || !strings.Contains(rec6.Body.String(), "Bohrium Club Auto") {
+	if rec6.Code != http.StatusOK || !strings.Contains(rec6.Body.String(), "控制台") {
 		t.Fatalf("expected embedded dashboard HTML, got code=%d", rec6.Code)
 	}
 }

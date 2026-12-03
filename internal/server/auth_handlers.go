@@ -55,7 +55,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		s.limiter.recordFailure(ip)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{
 			"ok":    false,
-			"error": "管理员密码错误",
+			"error": "密码错误",
 		})
 		return
 	}

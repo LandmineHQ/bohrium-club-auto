@@ -41,7 +41,7 @@ func spaHandler(embedded fs.FS) http.Handler {
 }
 
 func unbuiltSPAHandler() http.Handler {
-	const fallbackHTML = `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8" /><title>Bohrium Club Auto</title></head><body style="font-family:system-ui,sans-serif;padding:32px;max-width:640px;margin:0 auto;"><h1>Bohrium Club Auto</h1><p>前端尚未构建，请先在项目根目录执行 <code>npm ci --prefix web &amp;&amp; npm run build --prefix web</code> 后重新编译 Go 二进制。</p></body></html>`
+	const fallbackHTML = `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8" /><meta name="robots" content="noindex, nofollow" /><title>控制台</title></head><body style="font-family:system-ui,sans-serif;padding:32px;max-width:640px;margin:0 auto;"><h1>控制台</h1><p>页面资源尚未就绪，请稍后重试。</p></body></html>`
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
