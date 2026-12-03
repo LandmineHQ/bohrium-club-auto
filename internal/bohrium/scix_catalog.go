@@ -333,14 +333,19 @@ func (c *Client) GetSciXModelCatalog(ctx context.Context, forceRefresh bool) (*S
 	}
 
 	rawURL := c.endpoints.SigmaLLMBase + "/models?tag=" + url.QueryEscape(SciXModelCatalogTag)
-	doCatalog := func(tok string, closeConn bool) ([]byte, int, error) {
+	// No attempt sets Connection: close. Forcing it makes the server tear the
+	// connection down immediately after the response, which can race the client's
+	// read and surface as a reset, so a retry that actually succeeded was reported
+	// as a transport failure. Reusing a healthy connection is preferable, and a
+	// connection that died is retired by the transport, which replays an
+	// idempotent GET on a fresh one.
+	doCatalog := func(tok string) ([]byte, int, error) {
 		attemptCtx, cancel := context.WithTimeout(ctx, scixCatalogAttemptTimeout)
 		defer cancel()
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, rawURL, nil)
 		if err != nil {
 			return nil, 0, err
 		}
-		req.Close = closeConn
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("traceparent", NewTraceparent())
@@ -370,12 +375,12 @@ func (c *Client) GetSciXModelCatalog(ctx context.Context, forceRefresh bool) (*S
 			err = ctx.Err()
 			break
 		}
-		body, statusCode, err = doCatalog(tok, attempt > 0)
+		body, statusCode, err = doCatalog(tok)
 		if err == nil && statusCode == http.StatusUnauthorized && !refreshedOnce {
 			refreshedOnce = true
 			if refreshed, rErr := c.RefreshToken(ctx, "system"); rErr == nil && refreshed.Token != "" && refreshed.Token != tok {
 				tok = refreshed.Token
-				body, statusCode, err = doCatalog(tok, true)
+				body, statusCode, err = doCatalog(tok)
 			}
 		}
 		if err == nil && statusCode >= 200 && statusCode < 300 {
