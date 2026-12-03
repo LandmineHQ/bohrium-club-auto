@@ -58,32 +58,43 @@ type deepSeekFetchResponse struct {
 	Content string `json:"content"`
 }
 
+// searchAcceptedParameters is the complete caller surface of POST
+// /v1/tools/search, quoted in every rejection so a model can retry correctly.
+var searchAcceptedParameters = []string{"query", "count", "need_content", "localization", "ori_question"}
+
+// fetchAcceptedParameters is the complete caller surface of POST /v1/tools/fetch.
+var fetchAcceptedParameters = []string{"url"}
+
 func validateDeepSeekSearchRequest(req deepSeekSearchRequest) (deepSeekSearchRequest, error) {
-	invalid := func(field, message string) (deepSeekSearchRequest, error) {
-		return req, invalidRequest("search_invalid_request", field, message)
-	}
 	if strings.TrimSpace(req.Query) == "" {
-		return invalid("query", "query must not be empty or whitespace")
+		return req, paramError("query",
+			`%q must be a non-empty search string of 1-128 Unicode characters; operators site:, -site:, "phrase", lang:, after: and before: are supported.`, "query")
 	}
 	if n := utf8.RuneCountInString(req.Query); n < 1 || n > 128 {
-		return invalid("query", "query must be 1 to 128 Unicode characters")
+		return req, paramError("query",
+			"%q must be 1-128 Unicode characters (received %d); shorten it and retry.", "query", n)
 	}
 	if req.Count == nil {
 		count := webSearchDefaultCount
 		req.Count = &count
 	}
 	if *req.Count < 1 || *req.Count > 50 {
-		return invalid("count", "count must be an integer between 1 and 50")
+		return req, paramError("count",
+			"%q must be an integer from 1 to 50 (received %d); the search backend returns at most %d results per call.",
+			"count", *req.Count, bohrium.SciXSearchMaxResults)
 	}
 	if req.Localization != "" && net.ParseIP(req.Localization) == nil {
-		return invalid("localization", "localization must be a valid IP address")
+		return req, paramError("localization",
+			`%q must be an IPv4 or IPv6 address string such as "203.0.113.10", or omitted. It is accepted for compatibility but not forwarded to the search backend.`, "localization")
 	}
 	if req.OriQuestion != nil {
 		if strings.TrimSpace(*req.OriQuestion) == "" {
-			return invalid("ori_question", "ori_question must not be empty when provided")
+			return req, paramError("ori_question",
+				"%q must be a non-empty string when provided, or null/omitted.", "ori_question")
 		}
 		if n := utf8.RuneCountInString(*req.OriQuestion); n > 128 {
-			return invalid("ori_question", "ori_question must not exceed 128 Unicode characters")
+			return req, paramError("ori_question",
+				"%q must be at most 128 Unicode characters (received %d), or null/omitted.", "ori_question", n)
 		}
 	}
 	return req, nil
@@ -100,22 +111,25 @@ func sanitizeFetchInput(raw string) string {
 }
 
 func validateDeepSeekFetchRequest(req deepSeekFetchRequest) (deepSeekFetchRequest, error) {
-	invalid := func(message string) (deepSeekFetchRequest, error) {
-		return req, invalidRequest("search_invalid_request", "url", message)
+	if strings.TrimSpace(req.URL) == "" {
+		return req, invalidRequest("missing_required_parameter", "url",
+			`"url" is required: an absolute http:// or https:// URL with a host, 1-8192 characters, without username/password.`)
 	}
 	if n := utf8.RuneCountInString(req.URL); n < 1 || n > 8192 {
-		return invalid("url must be 1 to 8192 characters")
+		return req, paramError("url",
+			"%q must be 1-8192 characters (received %d).", "url", n)
 	}
 	u, err := url.Parse(req.URL)
 	if err != nil || u == nil || !u.IsAbs() || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.Host == "" || u.Hostname() == "" || u.User != nil {
-		return invalid("url must be an absolute HTTP or HTTPS URL with a host and no credentials")
+		return req, paramError("url",
+			`%q must be one absolute http:// or https:// URL with a host, 1-8192 characters, and no username/password (for example "https://example.org/article").`, "url")
 	}
 	return req, nil
 }
 
 func (g *Gateway) handleDeepSeekSearch(w http.ResponseWriter, r *http.Request) {
 	var input deepSeekSearchRequest
-	raw, err := readStrictJSON(r, &input)
+	raw, err := readToolJSONBody(r)
 	if err != nil {
 		g.fail(w, r.Context(), deepSeekRequestBodyError(err), failOptions{})
 		return
@@ -123,8 +137,17 @@ func (g *Gateway) handleDeepSeekSearch(w http.ResponseWriter, r *http.Request) {
 	if sc := scopeFrom(r.Context()); sc != nil {
 		sc.rememberInbound(r, raw)
 	}
+	if err := decodeEndpointJSON(raw, &input, "/v1/tools/search", searchAcceptedParameters); err != nil {
+		g.fail(w, r.Context(), normalizeRequestError(err), failOptions{})
+		return
+	}
 	if err := rejectNullJSONFields(raw, "count", "need_content", "localization"); err != nil {
 		g.fail(w, r.Context(), normalizeRequestError(err), failOptions{})
+		return
+	}
+	if !jsonFieldPresent(raw, "query") {
+		g.fail(w, r.Context(), normalizeRequestError(invalidRequest("missing_required_parameter", "query",
+			`"query" is required: a search string of 1-128 Unicode characters; operators site:, -site:, "phrase", lang:, after: and before: are supported.`)), failOptions{})
 		return
 	}
 	input, err = validateDeepSeekSearchRequest(input)
@@ -294,13 +317,17 @@ func parseSearchDate(raw string) string {
 
 func (g *Gateway) handleDeepSeekFetch(w http.ResponseWriter, r *http.Request) {
 	var input deepSeekFetchRequest
-	raw, err := readStrictJSON(r, &input)
+	raw, err := readToolJSONBody(r)
 	if err != nil {
 		g.fail(w, r.Context(), deepSeekRequestBodyError(err), failOptions{})
 		return
 	}
 	if sc := scopeFrom(r.Context()); sc != nil {
 		sc.rememberInbound(r, raw)
+	}
+	if err := decodeEndpointJSON(raw, &input, "/v1/tools/fetch", fetchAcceptedParameters); err != nil {
+		g.fail(w, r.Context(), normalizeRequestError(err), failOptions{})
+		return
 	}
 	input, err = validateDeepSeekFetchRequest(input)
 	if err != nil {
@@ -386,20 +413,6 @@ func (g *Gateway) handleDeepSeekFetch(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-func rejectNullJSONFields(raw []byte, fields ...string) error {
-	var values map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &values); err != nil {
-		return err
-	}
-	for _, field := range fields {
-		value, exists := values[field]
-		if exists && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-			return invalidRequest("search_invalid_request", field, field+" must not be null")
-		}
-	}
-	return nil
-}
-
 func classifyWebFetchHTTPError(fetchErr *webFetchHTTPError) *GatewayError {
 	if fetchErr == nil {
 		return newGatewayError("search_failed")
@@ -459,21 +472,15 @@ func truncateRunes(value string, max int) string {
 	return string(runes[:max])
 }
 
-func readStrictJSON(r *http.Request, target any) ([]byte, error) {
+// readToolJSONBody reads the bounded body of a tool endpoint; decoding and
+// per-field reporting happen in decodeEndpointJSON.
+func readToolJSONBody(r *http.Request) ([]byte, error) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 	if err != nil {
 		return nil, &requestBodyReadError{err: err}
 	}
 	if len(raw) > maxRequestBodyBytes {
 		return nil, &requestValidationError{code: "payload_too_large", msg: "Request payload exceeds 32 MiB limit."}
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(target); err != nil {
-		return raw, err
-	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		return raw, errors.New("request must contain exactly one JSON object")
 	}
 	return raw, nil
 }

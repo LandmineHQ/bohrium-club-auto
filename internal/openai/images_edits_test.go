@@ -228,7 +228,7 @@ func TestImageEditsRejectInvalidRequests(t *testing.T) {
 		{"not an image", `{"prompt":"x","images":[{"image_url":"data:image/png;base64,bm90IGFuIGltYWdl"}]}`, "invalid_image_request"},
 		{"scalar data URL", `{"prompt":"x","images":["` + valid + `"]}`, "invalid_image_request"},
 		{"unknown item field", `{"prompt":"x","images":[{"image_url":"` + valid + `","mask":true}]}`, "invalid_image_request"},
-		{"unknown parameter", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"seed":1}`, "invalid_image_request"},
+		{"unknown parameter", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"seed":1}`, "unsupported_parameter"},
 		{"mask parameter", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"mask":"m"}`, "unsupported_parameter"},
 		{"markup parameter", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"markup":"m"}`, "unsupported_parameter"},
 		{"explicit size", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"size":"1024x1024"}`, "unsupported_parameter"},

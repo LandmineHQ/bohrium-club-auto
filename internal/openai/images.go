@@ -72,30 +72,25 @@ var imageScalarFields = []string{
 	"output_format", "response_format", "stream", "user", "safety_identifier",
 }
 
-var imageGenerationFields = fieldSet(imageScalarFields)
+// Endpoint names and accepted-parameter lists are quoted in every rejection so a
+// calling model can retry with a legal body instead of guessing.
+const (
+	imageGenerationEndpoint = "/v1/images/generations"
+	imageEditEndpoint       = "/v1/images/edits"
+)
 
-// imageEditFields adds the desktop client's reference-image array.
-var imageEditFields = withImageField(imageGenerationFields, "images")
+var (
+	imageGenerationAccepted = append([]string(nil), imageScalarFields...)
+	imageEditJSONAccepted   = append([]string{"images"}, imageScalarFields...)
+	imageMultipartAccepted  = append(append([]string(nil), imageScalarFields...), "image")
+)
 
-// imageMultipartFields is the form-data subset: reference images arrive as parts,
-// not as an "images" field.
-var imageMultipartFields = imageGenerationFields
-
-func fieldSet(names []string) map[string]bool {
-	set := make(map[string]bool, len(names))
-	for _, name := range names {
-		set[name] = true
-	}
-	return set
-}
-
-func withImageField(base map[string]bool, extra string) map[string]bool {
-	set := make(map[string]bool, len(base)+1)
-	for name := range base {
-		set[name] = true
-	}
-	set[extra] = true
-	return set
+// imageFieldDefaults lets a null-rejection name the value a caller would get by
+// omitting the field.
+var imageFieldDefaults = map[string]string{
+	"prompt": "", "model": defaultImageGenerationModel, "n": "1", "size": "auto",
+	"quality": "medium", "background": "auto", "output_format": "png",
+	"response_format": "b64_json", "stream": "false", "user": "", "safety_identifier": "",
 }
 
 // handleImageGenerations mirrors POST /v1/images/generations onto the native
@@ -157,7 +152,7 @@ func decodeImageGenerationRequest(body []byte) (imageRequest, error) {
 	if err != nil {
 		return imageRequest{}, err
 	}
-	if err := rejectUnknownImageFields(fields, imageGenerationFields); err != nil {
+	if err := rejectUnknownImageFields(fields, imageGenerationAccepted, imageGenerationEndpoint); err != nil {
 		return imageRequest{}, err
 	}
 	req := newImageRequest()
@@ -184,10 +179,10 @@ func decodeImageJSONObject(body []byte) (map[string]json.RawMessage, error) {
 	return fields, nil
 }
 
-func rejectUnknownImageFields(fields map[string]json.RawMessage, allowed map[string]bool) error {
+func rejectUnknownImageFields(fields map[string]json.RawMessage, allowed []string, endpoint string) error {
 	var unknown []string
 	for name := range fields {
-		if !allowed[name] {
+		if !containsString(allowed, name) {
 			unknown = append(unknown, name)
 		}
 	}
@@ -195,15 +190,21 @@ func rejectUnknownImageFields(fields map[string]json.RawMessage, allowed map[str
 		return nil
 	}
 	sort.Strings(unknown)
-	return invalidRequest("invalid_image_request", unknown[0], "Unsupported image parameter: "+unknown[0])
+	return unknownParameter(endpoint, unknown[0], allowed)
 }
 
 // rejectUnsupportedImageFields rejects parameters that this deployment cannot
 // honor at all, before the generic unknown-field check can label them as typos.
 func rejectUnsupportedImageFields(fields map[string]json.RawMessage, names ...string) error {
 	for _, name := range names {
-		if _, ok := fields[name]; ok {
-			return invalidRequest("unsupported_parameter", name, "Image "+name+" is not supported by this deployment")
+		if _, ok := fields[name]; !ok {
+			continue
+		}
+		switch name {
+		case "mask", "markup":
+			return invalidRequestf("unsupported_parameter", name, `%q is not supported: this deployment edits the whole image and has no area-mask contract. Remove %q and describe the change in "prompt".`, name, name)
+		default:
+			return invalidRequestf("unsupported_parameter", name, `%q is not supported by this deployment; remove it.`, name)
 		}
 	}
 	return nil
@@ -214,7 +215,10 @@ func rejectUnsupportedImageFields(fields map[string]json.RawMessage, names ...st
 func parseImageJSONScalars(fields map[string]json.RawMessage, req *imageRequest) error {
 	for _, name := range imageScalarFields {
 		if raw, ok := fields[name]; ok && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-			return invalidRequest("invalid_image_request", name, "Image parameter "+name+" must not be null")
+			if fallback := imageFieldDefaults[name]; fallback != "" {
+				return invalidRequestf("invalid_image_request", name, `%q must not be null; omit it to use the default %q.`, name, fallback)
+			}
+			return invalidRequestf("invalid_image_request", name, `%q must not be null; omit it.`, name)
 		}
 	}
 	for _, field := range []struct {
@@ -230,21 +234,24 @@ func parseImageJSONScalars(fields map[string]json.RawMessage, req *imageRequest)
 			continue
 		}
 		if err := json.Unmarshal(raw, field.target); err != nil {
-			return invalidRequest("invalid_image_request", field.name, field.name+" must be a string")
+			return invalidRequestf("invalid_image_request", field.name, `%q must be a string.`, field.name)
 		}
 	}
 	if raw, ok := fields["n"]; ok {
 		if err := json.Unmarshal(raw, &req.N); err != nil {
-			return invalidRequest("invalid_image_request", "n", "n must be an integer between 1 and 10")
+			return invalidRequest("invalid_image_request", "n",
+				`"n" must be the integer 1 (this deployment returns one image per request).`)
 		}
 	}
 	if raw, ok := fields["stream"]; ok {
 		var stream bool
 		if err := json.Unmarshal(raw, &stream); err != nil {
-			return invalidRequest("invalid_image_request", "stream", "stream must be a boolean")
+			return invalidRequest("invalid_image_request", "stream",
+				`"stream" must be a boolean; send false or omit it.`)
 		}
 		if stream {
-			return invalidRequest("unsupported_parameter", "stream", "Streaming image generation is not supported; omit stream or send false")
+			return invalidRequest("unsupported_parameter", "stream",
+				`"stream" must be false or omitted: responses are returned as one synchronous JSON body, never as SSE.`)
 		}
 	}
 	for _, name := range []string{"user", "safety_identifier"} {
@@ -254,7 +261,7 @@ func parseImageJSONScalars(fields map[string]json.RawMessage, req *imageRequest)
 		}
 		var ignored string
 		if err := json.Unmarshal(raw, &ignored); err != nil {
-			return invalidRequest("invalid_image_request", name, name+" must be a string")
+			return invalidRequestf("invalid_image_request", name, `%q must be a string when provided, or omitted.`, name)
 		}
 	}
 	return nil
@@ -267,10 +274,10 @@ func parseImageJSONScalars(fields map[string]json.RawMessage, req *imageRequest)
 func validateImageRequest(req *imageRequest) error {
 	req.Prompt = strings.TrimSpace(req.Prompt)
 	if req.Prompt == "" {
-		return invalidRequest("invalid_image_request", "prompt", "prompt must be a non-empty string")
+		return invalidRequestf("invalid_image_request", "prompt", `"prompt" is required: a non-empty description of the image or edit, at most %d characters.`, maxImagePromptRunes)
 	}
 	if utf8.RuneCountInString(req.Prompt) > maxImagePromptRunes {
-		return invalidRequest("invalid_image_request", "prompt", fmt.Sprintf("prompt must be at most %d characters", maxImagePromptRunes))
+		return invalidRequestf("invalid_image_request", "prompt", `"prompt" must be at most %d characters (received %d); shorten it and retry.`, maxImagePromptRunes, utf8.RuneCountInString(req.Prompt))
 	}
 
 	switch model := strings.TrimSpace(req.Model); model {
@@ -281,19 +288,25 @@ func validateImageRequest(req *imageRequest) error {
 	case defaultImageGenerationModel, fineImageGenerationModel:
 		req.Model = model
 	default:
-		return invalidRequest("invalid_image_request", "model",
-			fmt.Sprintf("model must be standard, fine, %s, or %s", defaultImageGenerationModel, fineImageGenerationModel))
+		return invalidRequestf("invalid_image_request", "model", `"model" must be one of: standard, fine, %s, %s.`, defaultImageGenerationModel, fineImageGenerationModel)
 	}
 
 	if req.N < 1 || req.N > 10 {
-		return invalidRequest("invalid_image_request", "n", "n must be an integer between 1 and 10")
+		return invalidRequestf("invalid_image_request", "n", `"n" must be the integer 1 (received %d); this deployment returns one image per request.`, req.N)
 	}
 	if req.N != 1 {
-		return invalidRequest("unsupported_parameter", "n", "n must be 1 on this deployment; send one request per image")
+		return invalidRequest("unsupported_parameter", "n",
+			`"n" must be 1: this deployment returns one image per call. Send one request per image instead.`)
 	}
 	req.Size = strings.TrimSpace(req.Size)
 	if req.Size != "auto" {
-		return invalidRequest("unsupported_parameter", "size", "size must be auto; describe the aspect ratio in the prompt")
+		received := strings.TrimSpace(truncateRunes(req.Size, 32))
+		if received == "" {
+			return invalidRequest("unsupported_parameter", "size",
+				`"size" must be "auto": this deployment always renders at the model's default size. Describe the desired aspect ratio in "prompt" instead of a pixel size.`)
+		}
+		return invalidRequestf("unsupported_parameter", "size",
+			`"size" must be "auto": this deployment always renders at the model's default size. Describe the desired aspect ratio in "prompt" instead of a pixel size such as %q.`, received)
 	}
 	switch quality := strings.ToLower(strings.TrimSpace(req.Quality)); quality {
 	case "low", "medium", "high", "auto":
@@ -303,22 +316,24 @@ func validateImageRequest(req *imageRequest) error {
 	case "hd":
 		req.Quality = "high"
 	default:
-		return invalidRequest("invalid_image_request", "quality", "quality must be low, medium, high, or auto")
+		return invalidRequest("invalid_image_request", "quality",
+			`"quality" must be one of: low, medium, high, auto (aliases: standard=medium, hd=high).`)
 	}
 	req.Background = strings.TrimSpace(req.Background)
 	if req.Background != "auto" {
-		return invalidRequest("unsupported_parameter", "background", "background must be auto")
+		return invalidRequest("unsupported_parameter", "background",
+			`"background" must be "auto": transparent and opaque backgrounds are not supported by the upstream image service.`)
 	}
 	req.OutputFormat = strings.TrimSpace(req.OutputFormat)
 	switch req.OutputFormat {
 	case "png", "jpeg":
 	default:
-		return invalidRequest("unsupported_parameter", "output_format", "output_format must be png or jpeg")
+		return invalidRequestf("unsupported_parameter", "output_format", `"output_format" must be "png" or "jpeg" (webp is not supported); received %q.`, truncateRunes(req.OutputFormat, 32))
 	}
 	req.ResponseFormat = strings.TrimSpace(req.ResponseFormat)
 	if req.ResponseFormat != "b64_json" {
 		return invalidRequest("unsupported_parameter", "response_format",
-			"Only response_format=b64_json is supported; images are returned as base64")
+			`"response_format" must be "b64_json": images are returned inline as base64, and hosted "url" responses are not offered.`)
 	}
 	return nil
 }
@@ -349,18 +364,19 @@ func buildImagePayload(req imageRequest) ([]byte, error) {
 // carries bytes and a type that agree.
 func canonicalImageDataURL(raw string) (imageAttachment, error) {
 	var attachment imageAttachment
+	const shape = `image_url must be a base64 data URL: "data:image/png;base64,<data>" (accepted media types: png, jpeg, webp, gif; at most %d MiB per image)`
 	trimmed := strings.TrimSpace(raw)
 	if !strings.HasPrefix(trimmed, "data:") {
-		return attachment, fmt.Errorf("image_url must be a base64 data URL (data:image/...)")
+		return attachment, fmt.Errorf(shape, maxImageInputBytes>>20)
 	}
 	header, encoded, ok := strings.Cut(trimmed[len("data:"):], ",")
 	if !ok {
-		return attachment, fmt.Errorf("image_url is not a valid data URL")
+		return attachment, fmt.Errorf("image_url is not a valid data URL; expected "+shape, maxImageInputBytes>>20)
 	}
 	meta := strings.Split(header, ";")
 	mediaType := strings.ToLower(strings.TrimSpace(meta[0]))
 	if !strings.HasPrefix(mediaType, "image/") {
-		return attachment, fmt.Errorf("image_url must declare an image media type")
+		return attachment, fmt.Errorf("image_url must declare an image media type such as image/png; "+shape, maxImageInputBytes>>20)
 	}
 	isBase64 := false
 	for _, param := range meta[1:] {
@@ -369,7 +385,7 @@ func canonicalImageDataURL(raw string) (imageAttachment, error) {
 		}
 	}
 	if !isBase64 {
-		return attachment, fmt.Errorf("image_url must be base64 encoded")
+		return attachment, fmt.Errorf(`image_url must be base64 encoded (append ";base64," before the data); `+shape, maxImageInputBytes>>20)
 	}
 	encoded = strings.Map(func(r rune) rune {
 		if r == ' ' || r == '\n' || r == '\r' || r == '\t' {
@@ -379,14 +395,14 @@ func canonicalImageDataURL(raw string) (imageAttachment, error) {
 	}, encoded)
 	data, err := decodeBase64Image(encoded)
 	if err != nil || len(data) == 0 {
-		return attachment, fmt.Errorf("image_url has invalid base64 data")
+		return attachment, fmt.Errorf("image_url contains invalid or empty base64 data; "+shape, maxImageInputBytes>>20)
 	}
 	if len(data) > maxImageInputBytes {
-		return attachment, fmt.Errorf("each image must be at most %d MiB", maxImageInputBytes>>20)
+		return attachment, fmt.Errorf("each image must be at most %d MiB (received %d MiB); downscale it and retry", maxImageInputBytes>>20, len(data)>>20)
 	}
 	detected := sniffImageMIME(data)
 	if detected == "" {
-		return attachment, fmt.Errorf("image content must be a PNG, JPEG, WebP, or GIF image")
+		return attachment, fmt.Errorf("image content must be a PNG, JPEG, WebP, or GIF image; the base64 payload did not match any of those signatures")
 	}
 	return imageAttachment{MediaType: detected, Data: data}, nil
 }
@@ -417,14 +433,14 @@ func sniffImageMIME(data []byte) string {
 func dataURLForImageBytes(data []byte) (imageAttachment, error) {
 	var attachment imageAttachment
 	if len(data) == 0 {
-		return attachment, fmt.Errorf("image part is empty")
+		return attachment, fmt.Errorf("image part is empty; upload a PNG, JPEG, WebP or GIF file up to %d MiB", maxImageInputBytes>>20)
 	}
 	if len(data) > maxImageInputBytes {
-		return attachment, fmt.Errorf("each image must be at most %d MiB", maxImageInputBytes>>20)
+		return attachment, fmt.Errorf("each image must be at most %d MiB (received %d MiB); downscale it and retry", maxImageInputBytes>>20, len(data)>>20)
 	}
 	detected := sniffImageMIME(data)
 	if detected == "" {
-		return attachment, fmt.Errorf("image content must be a PNG, JPEG, WebP, or GIF image")
+		return attachment, fmt.Errorf("image content must be a PNG, JPEG, WebP, or GIF image; the uploaded bytes did not match any of those signatures")
 	}
 	return imageAttachment{MediaType: detected, Data: data}, nil
 }

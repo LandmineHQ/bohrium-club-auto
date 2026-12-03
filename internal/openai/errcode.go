@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 )
@@ -106,6 +107,7 @@ var errRegistry = map[string]errSpec{
 	"read_error":                  {OriginClient, StageDecode, http.StatusBadRequest, typeInvalidRequest, "Failed to read request body."},
 	"payload_too_large":           {OriginClient, StageDecode, http.StatusRequestEntityTooLarge, typeInvalidRequest, "Request payload exceeds 32 MiB limit."},
 	"invalid_json":                {OriginClient, StageDecode, http.StatusBadRequest, typeInvalidRequest, "Request body is not valid JSON."},
+	"invalid_request_parameter":   {OriginClient, StageDecode, http.StatusBadRequest, typeInvalidRequest, "A request parameter has an invalid value."},
 	"invalid_input":               {OriginClient, StageDecode, http.StatusBadRequest, typeInvalidRequest, "Invalid Responses API input."},
 	"missing_required_parameter":  {OriginClient, StageDecode, http.StatusBadRequest, typeInvalidRequest, "A required parameter is missing."},
 	"unsupported_parameter":       {OriginClient, StageDecode, http.StatusBadRequest, typeInvalidRequest, "A requested parameter is not supported."},
@@ -185,9 +187,36 @@ type requestValidationError struct {
 
 func (e *requestValidationError) Error() string { return e.msg }
 
-// invalidRequest builds a validation error with an optional JSON path.
+// invalidRequest builds a validation error with an optional JSON path. The path
+// is bounded and stripped of control characters because it also reaches the
+// caller-facing message as a "(param: …)" suffix and the process log.
 func invalidRequest(code, param, msg string) error {
-	return &requestValidationError{code: code, param: param, msg: msg}
+	return &requestValidationError{code: code, param: sanitizeParam(param), msg: sanitizeValidationMessage(msg)}
+}
+
+// invalidRequestf is invalidRequest for messages that enumerate accepted values;
+// the format string keeps the caller-facing text in one place.
+func invalidRequestf(code, param, format string, args ...any) error {
+	return &requestValidationError{code: code, param: sanitizeParam(param), msg: sanitizeValidationMessage(fmt.Sprintf(format, args...))}
+}
+
+// maxErrorMessageRunes bounds one caller-facing rejection message. A message
+// that long can only come from echoed caller text, never from the fixed texts
+// these validators build.
+const maxErrorMessageRunes = 1024
+
+// sanitizeParam bounds and cleans a caller-supplied parameter path.
+func sanitizeParam(param string) string {
+	return clipIdentifier(strings.TrimSpace(param), 128)
+}
+
+// sanitizeValidationMessage bounds a rejection message so one request body
+// cannot inflate the response or the single-line process log.
+func sanitizeValidationMessage(msg string) string {
+	if runes := []rune(msg); len(runes) > maxErrorMessageRunes {
+		return string(runes[:maxErrorMessageRunes]) + "…"
+	}
+	return msg
 }
 
 // newGatewayError builds a classified error from the registry. Unknown codes

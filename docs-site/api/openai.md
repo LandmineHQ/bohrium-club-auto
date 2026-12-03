@@ -44,7 +44,25 @@
 - **`stage`（哪一步）**：`ingress`｜`decode`｜`admission`｜`model`｜`validate`｜`translate`｜`catalog`｜`preflight`｜`transport`｜`upstream_response`｜`stream`｜`storage`｜`internal`，与上表一一对应，便于按环节定位。
 - **响应头**：所有响应携带 `X-Request-Id`（本站请求 ID，与用量记录行 ID 一致，且始终指向最终尝试那一行）；未提交响应体的错误额外携带 `X-Bohrium-Error-Origin`、`X-Bohrium-Error-Stage`、`X-Bohrium-Error-Code`——流式响应已开始后发生的错误无法再补写响应头，只能通过流内的错误帧与 `error.request_id` 关联；上游返回的请求 ID 经白名单过滤后通过 `X-Upstream-Request-Id` 单独透传（上游拒绝时同样透传），不覆盖本站 ID。
 - **未知端点与错误方法**：`/v1/*` 下的未知路径返回 `404`（`code = "unsupported_endpoint"`），不支持的方法返回 `405`（`code = "method_not_allowed"`），两者同样是标准错误信封并带来源标注。
-- **与旧版的错误码差异**：除下文列出的补充外，原有 `code` 取值保持不变；仅两处因需要区分来源而拆分为新码——上游 `429` 记为 `upstream_rate_limited`（原为 `rate_limit_exceeded`，该码现在专指调用方限流），上游 `413` 记为 `upstream_payload_too_large`。上游 `422` 仍返回 `422`。
+- **与旧版的错误码差异**：上游 `429` 记为 `upstream_rate_limited`（原为 `rate_limit_exceeded`，该码现在专指调用方限流），上游 `413` 记为 `upstream_payload_too_large`；上游 `422` 仍返回 `422`。非文本服务的参数错误另按下表拆分，`invalid_parameter`（`club-auto`/`validate`，表示网关能力不支持某个已解析的取值）与 `invalid_request_parameter`（`client`/`decode`，表示调用方字段本身不合法）是两个不同来源的码：
+
+  | 端点范围 | 旧 `code` | 新 `code` |
+  | --- | --- | --- |
+  | `/v1/tools/search`、`/v1/tools/fetch` 取值/范围/格式错误（含空 `query`、超长 `query`、非法 `url`） | `search_invalid_request` | `invalid_request_parameter` |
+  | 同上，未知参数 | `invalid_json`（解码器原文只进服务端 detail） | `unsupported_parameter`（消息列出可接受参数） |
+  | `/v1/tools/fetch` 缺少 `url` | `search_invalid_request` | `missing_required_parameter` |
+  | `/v1/images/generations`、`/v1/images/edits` 顶层未知参数（JSON 与 multipart） | `invalid_image_request` | `unsupported_parameter` |
+
+  图像端点其余结构性取值错误仍返回 `invalid_image_request`，未知字段名与取值枚举现在统一给出可接受集合与合法取值。
+
+- **参数错误自描述（search / fetch / 生图 / 编辑）**：这四类非文本服务的字段契约固定，因此结构性参数被拒时除 `param` 与 `code` 外，`message` 会给出**合法取值或替代方案**，使调用方（含大模型）无需查阅文档即可改正后重试。约定如下：
+  - `code = "invalid_request_parameter"`：字段存在但取值/类型/范围/格式不合法，消息给出范围与示例，例如 `"count" must be an integer from 1 to 50 (received 99); the search backend returns at most 10 results per call.`
+  - `code = "unsupported_parameter"`：该端点不接受此字段或不支持该取值，消息给出替代方案，例如 `"size" must be "auto": this deployment always renders at the model's default size. Describe the desired aspect ratio in "prompt" instead of a pixel size.`
+  - `code = "missing_required_parameter"`：必填字段缺失（键不存在），消息给出最小可用形状，例如 `"images" is required for image edits: an array of 1-5 objects shaped {"image_url":"data:image/png;base64,..."}.`
+  - 未知字段会整体列出该端点接受的参数集合，例如 `Unsupported parameter "seed" for /v1/tools/search; accepted parameters: query, count, need_content, localization, ori_question. Remove it or replace it with an accepted one.`
+  - 回显的字段名与取值长度受限（≤64 / 32 字符并去除控制字符），单个请求无法用超长参数名放大响应或日志。
+  - 各字段的合法取值见下文「搜索与网页抓取」「同步图像生成」「同步图像编辑」小节。图像端点仅在该请求的字段集合、类型与 JSON 形状都合法时，才按 `prompt → model → n → size → quality → background → output_format → response_format` 报告首个取值错误；未知字段、类型错误与 `null` 会先于取值校验返回。工具端点的顺序为未知字段（字典序）→ 类型错误 → 必填 → `query → count → localization → ori_question`。
+  - 该自描述只覆盖**结构性**参数错误；抓取目标的公网限制（SSRF 拦截）、multipart 体破损、字段超长等运行时限制仍返回固定文案。
 - **脱敏边界不变**：上游 URL、主机、IP、端口、服务品牌词与原始报文仍不会出现在对客响应中；上游 4xx 也一律使用固定文案，原始原因只写入服务端用量记录。
 - **失败取证**：失败请求按 `gateway.errorCapture` 策略留存证据（默认 `full`），包含入站请求结构摘要与脱敏后的请求体、发往上游的载荷摘要、上游响应原文（截断 16 KiB）、以及多次故障转移的完整失败链路；单次失败的证据总量受 `gateway.errorCaptureMaxBytes`（默认 256 KiB）约束，图片与内联二进制（data URI、`b64_json`、`file_data`、`source.data` 等）会被替换为 `[image: <mime> <bytes>]` / `[binary: <bytes>]` 摘要，查询串中的凭据参数同样被替换，`Authorization` 永不落库。记录保存在 SQLite `gateway_error_events` 表（最多 20000 行），按 `gateway.errorCaptureRetentionDays`（默认 14 天）清理，可通过控制台「详细使用记录」详情面板或 `GET /api/gateway/analytics/error/{requestId}` 查看。
 - **失败计次口径**：一次调用只产生一条"根"记录（`X-Request-Id` 指向它）；图像与搜索端点的故障转移会为被放弃的账号另记一行（`request_group` 相同、`attempt_index` 为各自序号），这些行标记为不计入密钥累计用量，只用于该轮次的结算与排障。上游在 `200` 流中返回的错误事件（SSE `error` 块、`response.failed`）同样记为失败，不会显示为成功。

@@ -49,7 +49,8 @@ func (g *Gateway) handleImageEdits(w http.ResponseWriter, r *http.Request) {
 		req, err = decodeImageEditJSON(body)
 	default:
 		g.fail(w, r.Context(), newGatewayError("invalid_image_request").
-			WithMessage("Content-Type must be multipart/form-data or application/json").
+			WithMessage(`Content-Type must be multipart/form-data with a boundary, or application/json with {"prompt":"...","images":[{"image_url":"data:image/png;base64,..."}]}`).
+			WithParam("Content-Type").
 			WithDetail(truncateText("unsupported content type "+mediaType, 128)), failOptions{})
 		return
 	}
@@ -70,7 +71,7 @@ func decodeImageEditJSON(body []byte) (imageRequest, error) {
 	if err := rejectUnsupportedImageFields(fields, "mask", "markup"); err != nil {
 		return imageRequest{}, err
 	}
-	if err := rejectUnknownImageFields(fields, imageEditFields); err != nil {
+	if err := rejectUnknownImageFields(fields, imageEditJSONAccepted, imageEditEndpoint+` (JSON body)`); err != nil {
 		return imageRequest{}, err
 	}
 	req := newImageRequest()
@@ -79,7 +80,8 @@ func decodeImageEditJSON(body []byte) (imageRequest, error) {
 	}
 	raw, ok := fields["images"]
 	if !ok {
-		return imageRequest{}, invalidRequest("missing_required_parameter", "images", "images is required for image edits")
+		return imageRequest{}, invalidRequest("missing_required_parameter", "images",
+			`"images" is required for image edits: an array of 1-5 objects shaped {"image_url":"data:image/png;base64,..."}.`)
 	}
 	images, err := parseImageJSONImages(raw)
 	if err != nil {
@@ -99,13 +101,15 @@ func parseImageJSONImages(raw json.RawMessage) ([]imageAttachment, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&items); err != nil {
-		return nil, invalidRequest("invalid_image_request", "images", "images must be an array of {\"image_url\": \"data:image/...\"} objects")
+		return nil, invalidRequest("invalid_image_request", "images",
+			`"images" must be an array of 1-5 objects, each shaped {"image_url":"data:image/png;base64,..."} with no other fields.`)
 	}
 	if len(items) == 0 {
-		return nil, invalidRequest("missing_required_parameter", "images", "images must contain at least one image")
+		return nil, invalidRequest("missing_required_parameter", "images",
+			`"images" must contain 1-5 reference images (received 0).`)
 	}
 	if len(items) > maxImageInputs {
-		return nil, invalidRequest("unsupported_parameter", "images", fmt.Sprintf("At most %d reference images are supported", maxImageInputs))
+		return nil, invalidRequestf("unsupported_parameter", "images", `"images" may contain at most %d reference images (received %d); reduce the array and retry.`, maxImageInputs, len(items))
 	}
 	images := make([]imageAttachment, 0, len(items))
 	for i, item := range items {
@@ -129,7 +133,8 @@ func decodeImageEditMultipart(w http.ResponseWriter, r *http.Request) (imageRequ
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	reader, err := r.MultipartReader()
 	if err != nil {
-		return imageRequest{}, invalidRequest("invalid_image_request", "", "Request body must be multipart/form-data with a boundary")
+		return imageRequest{}, invalidRequestf("invalid_image_request", "", `Content-Type must be multipart/form-data with a boundary. Accepted form fields: %s, plus 1-5 image parts named image, image[], or image[N].`,
+			acceptedValues(imageScalarFields))
 	}
 	fields := make(map[string]string)
 	var images []imageAttachment
@@ -145,7 +150,7 @@ func decodeImageEditMultipart(w http.ResponseWriter, r *http.Request) (imageRequ
 		if isImagePartName(name) {
 			if len(images) >= maxImageInputs {
 				_ = part.Close()
-				return imageRequest{}, invalidRequest("unsupported_parameter", name, fmt.Sprintf("At most %d reference images are supported", maxImageInputs))
+				return imageRequest{}, invalidRequestf("unsupported_parameter", name, `At most %d image parts are accepted (received more); send 1-%d images named image, image[], or image[N].`, maxImageInputs, maxImageInputs)
 			}
 			image, readErr := readImagePart(part)
 			_ = part.Close()
@@ -157,15 +162,15 @@ func decodeImageEditMultipart(w http.ResponseWriter, r *http.Request) (imageRequ
 		}
 		if name == "mask" || name == "markup" {
 			_ = part.Close()
-			return imageRequest{}, invalidRequest("unsupported_parameter", name, "Image "+name+" is not supported by this deployment")
+			return imageRequest{}, invalidRequestf("unsupported_parameter", name, `%q is not supported: this deployment edits the whole image and has no area-mask contract. Remove it and describe the change in "prompt".`, name)
 		}
-		if !imageMultipartFields[name] {
+		if !containsString(imageScalarFields, name) {
 			_ = part.Close()
-			return imageRequest{}, invalidRequest("invalid_image_request", name, "Unsupported image parameter: "+name)
+			return imageRequest{}, unknownParameter(imageEditEndpoint+" (multipart form)", name, imageMultipartAccepted)
 		}
 		if _, exists := fields[name]; exists {
 			_ = part.Close()
-			return imageRequest{}, invalidRequest("invalid_image_request", name, "Image parameter "+name+" must not be repeated")
+			return imageRequest{}, invalidRequestf("invalid_image_request", name, `%q must not be repeated: send the field once.`, name)
 		}
 		value, readErr := readImageFormField(part, maxImageFormField, name)
 		_ = part.Close()
@@ -175,7 +180,8 @@ func decodeImageEditMultipart(w http.ResponseWriter, r *http.Request) (imageRequ
 		fields[name] = value
 	}
 	if len(images) == 0 {
-		return imageRequest{}, invalidRequest("missing_required_parameter", "image", "At least one image part is required for image edits")
+		return imageRequest{}, invalidRequest("missing_required_parameter", "image",
+			`At least one "image" part is required for image edits: upload 1-5 PNG, JPEG, WebP or GIF images as file parts or base64 data URLs.`)
 	}
 	req := newImageRequest()
 	if err := parseImageStringScalars(fields, &req); err != nil {
@@ -219,7 +225,8 @@ func readImagePart(part interface {
 			return attachment, imagePartReadError(err, "Failed to read the image part")
 		}
 		if len(data) > maxImageInputBytes {
-			return attachment, invalidRequest("invalid_image_request", "image", fmt.Sprintf("Each image must be at most %d MiB", maxImageInputBytes>>20))
+			return attachment, invalidRequestf("invalid_image_request", "image",
+				"Each image must be at most %d MiB (received %d MiB); downscale it and retry.", maxImageInputBytes>>20, len(data)>>20)
 		}
 		parsed, err := dataURLForImageBytes(data)
 		if err != nil {
@@ -239,14 +246,16 @@ func readImagePart(part interface {
 		return parsed, nil
 	}
 	if strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://") {
-		return attachment, invalidRequest("unsupported_parameter", "image", "Remote image URLs are not fetched; upload the image bytes or send a data URL")
+		return attachment, invalidRequest("unsupported_parameter", "image",
+			`Remote image URLs are not fetched; upload the PNG, JPEG, WebP or GIF bytes as a file part, or send a "data:image/...;base64," string.`)
 	}
 	// Some clients send a file part without a filename; accept the bytes when
 	// they are a supported image instead of insisting on the data-URL form.
 	if parsed, sniffErr := dataURLForImageBytes([]byte(value)); sniffErr == nil {
 		return parsed, nil
 	}
-	return attachment, invalidRequest("invalid_image_request", "image", "image must be a file upload or a base64 data URL")
+	return attachment, invalidRequest("invalid_image_request", "image",
+		`"image" must be a file upload of PNG, JPEG, WebP or GIF bytes, or a "data:image/...;base64," string; received text that is neither.`)
 }
 
 // imagePartReadError maps a body-cap overflow raised while reading a part onto
@@ -304,21 +313,23 @@ func parseImageStringScalars(fields map[string]string, req *imageRequest) error 
 		case "n":
 			n, err := strconv.Atoi(strings.TrimSpace(value))
 			if err != nil {
-				return invalidRequest("invalid_image_request", "n", "n must be an integer between 1 and 10")
+				return invalidRequestf("invalid_image_request", "n", `"n" must be the integer 1 (received %q); this deployment returns one image per request.`, truncateText(value, 24))
 			}
 			req.N = n
 		case "stream":
 			stream, err := strconv.ParseBool(strings.TrimSpace(value))
 			if err != nil {
-				return invalidRequest("invalid_image_request", "stream", "stream must be true or false")
+				return invalidRequest("invalid_image_request", "stream",
+					`"stream" must be true or false; send false or omit it.`)
 			}
 			if stream {
-				return invalidRequest("unsupported_parameter", "stream", "Streaming image generation is not supported; omit stream or send false")
+				return invalidRequest("unsupported_parameter", "stream",
+					`"stream" must be false or omitted: responses are returned as one synchronous JSON body, never as SSE.`)
 			}
 		case "user", "safety_identifier":
 			// Accepted for OpenAI compatibility; the native endpoint has no equivalent.
 		default:
-			return invalidRequest("invalid_image_request", name, "Unsupported image parameter: "+name)
+			return invalidRequestf("invalid_image_request", name, `%q is not an accepted form field; accepted fields: %s.`, name, acceptedValues(imageScalarFields))
 		}
 	}
 	return nil
