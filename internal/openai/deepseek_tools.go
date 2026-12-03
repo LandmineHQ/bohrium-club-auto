@@ -375,8 +375,16 @@ func (g *Gateway) handleDeepSeekFetch(w http.ResponseWriter, r *http.Request) {
 	// caller and every intermediary would see a silent connection; keep it alive
 	// exactly as the image and search paths do.
 	preKA := startPreHeaderKeepalive(fetchCtx, w, false, "", g.preHeaderKeepaliveDelay(), g.keepaliveInterval())
+	// A recovered panic in the fetch must not leave the keepalive writing while
+	// the recovery handler writes its own response.
+	defer preKA.Stop()
 	page, status, err := webPageFetchFunc(fetchCtx, g.mgr.WebHTTPClient(), input.URL)
 	headersCommitted := preKA.Stop()
+	if headersCommitted {
+		if sc := scopeFrom(ctx); sc != nil {
+			sc.markKeepaliveCommitted()
+		}
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			g.fail(w, ctx, newGatewayError("client_disconnected").WithDetail(ctx.Err().Error()), failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})

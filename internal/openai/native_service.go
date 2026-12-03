@@ -57,6 +57,14 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	// noteCommitted records on the request scope that the status line is already
+	// on the wire, which is what makes a later failure unable to choose its own.
+	noteCommitted := func(v bool) bool {
+		if v && sc != nil {
+			sc.markKeepaliveCommitted()
+		}
+		return v
+	}
 	scope := apiKeyScopeFromCtx(reqCtx) + ":native:" + r.URL.Path + ":" + call.Model
 	sessionHash := ComputeSessionHash(scope, r.Header.Get("x-session-id"), "", "", bohrium.NewCanonicalUUID())
 	baseTel := reqTelemetry{
@@ -149,8 +157,11 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 		// connection and abort it. Commit 200 with a JSON-legal whitespace byte
 		// once the delay expires and keep it alive until the upstream answers.
 		preKA := startPreHeaderKeepalive(reqCtx, w, false, decision.Mode, g.preHeaderKeepaliveDelay(), g.keepaliveInterval())
+		// A recovered panic in Invoke must not leave this goroutine writing while
+		// the recovery handler writes its own response.
+		defer preKA.Stop()
 		resp, err := call.Invoke(reqCtx, decision.Client, execution, trace)
-		headersCommitted := preKA.Stop()
+		committed := noteCommitted(preKA.Stop())
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
@@ -163,14 +174,29 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 					e = newGatewayError("upstream_timeout").WithDetail(reqCtx.Err().Error())
 				}
 			}
-			g.fail(w, ctx, e, failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
+			g.fail(w, ctx, e, failOptions{Format: nativeFailureFormat(ctx, committed)})
 			return // A transport failure may already have incurred cost; never replay it.
 		}
 		if resp == nil || resp.Body == nil {
-			g.fail(w, ctx, newGatewayError("invalid_upstream_response").WithDetail("missing service response"), failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
+			g.fail(w, ctx, newGatewayError("invalid_upstream_response").WithDetail("missing service response"), failOptions{Format: nativeFailureFormat(ctx, committed)})
 			return
 		}
+		success := resp.StatusCode >= 200 && resp.StatusCode < 300
+		// On a 2xx the body is the payload that takes tens of seconds to produce,
+		// so the read needs the same protection as the header wait. The status is
+		// already known to be 2xx here, so committing it cannot hide a rejection.
+		stopBody := func() {}
+		if success {
+			if committed {
+				stopBody = beginNonStreamJSONKeepalive(reqCtx, w, g.keepaliveInterval(), true)
+			} else {
+				bodyKA := startPreHeaderKeepalive(reqCtx, w, false, decision.Mode, g.preHeaderKeepaliveDelay(), g.keepaliveInterval())
+				defer bodyKA.Stop()
+				stopBody = func() { committed = committed || noteCommitted(bodyKA.Stop()) }
+			}
+		}
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxNativeServiceResponseBytes+1))
+		stopBody()
 		_ = resp.Body.Close()
 		if readErr != nil || len(raw) > maxNativeServiceResponseBytes || reqCtx.Err() != nil {
 			detail := "service response exceeds 64 MiB"
@@ -186,14 +212,14 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 					e = newGatewayError("upstream_timeout").WithDetail(detail)
 				}
 			}
-			g.fail(w, ctx, e, failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
+			g.fail(w, ctx, e, failOptions{Format: nativeFailureFormat(ctx, committed)})
 			return
 		}
 		tel.RequestID = strings.TrimSpace(resp.Header.Get("x-request-id"))
 		if sc != nil {
 			sc.setTelemetry(tel)
 		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if !success {
 			if sc != nil {
 				sc.captureUpstreamResponse(resp, raw)
 			}
@@ -203,23 +229,30 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 				c.Status == http.StatusUnauthorized || c.Status == http.StatusForbidden) {
 				c = newGatewayError("search_provider_error").WithDetail(c.DetailText())
 			}
-			// A superseded attempt is flushed as its own row on the next iteration
-			// so its run still settles; the final attempt is recorded once by fail.
-			// Failover is only possible while the caller still has no bytes: once
-			// the keepalive committed 200, the answer has to come from this attempt.
-			if headersCommitted {
-				copyNativeResponseHeaders(w, resp.Header)
-				g.fail(w, ctx, c, failOptions{Format: failCommittedJSON})
-				return
-			}
-			if explicit == "" && (resp.StatusCode == http.StatusUnauthorized || c.Code == "insufficient_balance") {
-				if resp.StatusCode == http.StatusUnauthorized {
+			unauthorized := resp.StatusCode == http.StatusUnauthorized
+			failoverable := unauthorized || c.Code == "insufficient_balance"
+			// Account health is retired before the commit check, as the chat path
+			// does: a 401/402 that arrives after the caller already has bytes must
+			// still remove the account from the pool. Only the transparent retry
+			// depends on the caller having received nothing.
+			if explicit == "" && failoverable {
+				if unauthorized {
 					g.markAccountExpired(decision.Account.ID, c.DetailText())
 					c = eAccountExpired(c)
 				} else {
 					g.markAccountInsufficient(decision.Account.ID, c.DetailText())
 					c = eInsufficientBalance(c)
 				}
+			}
+			// A superseded attempt is flushed as its own row on the next iteration
+			// so its run still settles; the final attempt is recorded once by fail.
+			// Failover is only possible while the caller still has no bytes: once
+			// the keepalive committed 200, the answer has to come from this attempt.
+			if committed {
+				g.fail(w, ctx, c, failOptions{Format: failCommittedJSON})
+				return
+			}
+			if explicit == "" && failoverable {
 				excluded[decision.Account.ID] = true
 				lastErr = c
 				pending, pendingStart = c, attemptStart
@@ -231,12 +264,12 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 		}
 		body, usage, decodeErr := call.Decode(raw)
 		if decodeErr != nil {
-			g.fail(w, ctx, newGatewayError("invalid_upstream_response").WithDetail(decodeErr.Error()), failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
+			g.fail(w, ctx, newGatewayError("invalid_upstream_response").WithDetail(decodeErr.Error()), failOptions{Format: nativeFailureFormat(ctx, committed)})
 			return
 		}
 		keyID, keyName := apiKeyIdentityFromCtx(ctx)
 		g.record(sc, buildLogEntry(keyID, keyName, r.URL.Path, call.UpstreamAPI, call.Model, decision, false, http.StatusOK, start, 0, usage, "", tel))
-		if headersCommitted {
+		if committed {
 			// The status line and JSON content type were sent with the keepalive;
 			// the body continues the same document after the leading whitespace.
 			_, _ = w.Write(body)
@@ -254,6 +287,9 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 	if lastErr == nil {
 		lastErr = newGatewayError("routing_error")
 	}
+	// Reaching here means no attempt ever wrote a byte: every committing branch
+	// returns, and a committed success returns above. Failover therefore still
+	// owns the status line.
 	g.fail(w, ctx, lastErr, failOptions{})
 }
 

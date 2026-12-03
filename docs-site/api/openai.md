@@ -19,7 +19,14 @@
 - **两层额度预检与兜底**：默认开启用户轮次准入预检 `POST /billing/preflight`（仅带 `Authorization`、`traceparent` 与 `x-scix-runtime`，与后续 LLM 请求共享同一 `traceparent`）。准入粒度是**轮次**而非单个请求：响应当轮工具批次的续接调用——工具结果位于末位、被其它消息包裹，或经由 `previous_response_id` 链接续——都会归入原轮次并不再重复预检，只有新的用户轮次才重新准入；仅“在历史里提到过”某工具调用不算续接，因此用户放弃某个工具批次后提出的新问题仍会正常准入，不会让该会话长期失去准入。用量日志的计费预检策略列区分 `preflight` / `turn_skip`（同轮跳过，历史记录为 `tool_skip`）/ `disabled`。若预检拒绝或运行中上游返回光子不足（`insufficient_balance` / `BILLING_PHOTON_NOT_ENOUGH`），统一返回 HTTP `402` 与 `insufficient_quota` / `insufficient_balance` 错误信封。可通过控制台或 `BOHRIUM_GATEWAY_PREFLIGHT=false` 关闭前置预检。需要说明的是，本网关的准入频率与桌面客户端一致，但**失败语义更严格**：客户端对预检超时/异常一律放行，本网关对预检不可用返回 `502`、对 401 触发换号。
 - **Chat/Responses 上游始终 SSE 流式拉取**：对于 Chat Completions 与 Responses，无论外部调用方传 `stream: true` 还是 `stream: false`，网关对 Bohrium 上游均以 `stream: true`（Chat 模式附带 `stream_options: { include_usage: true }`）发起请求；当调用方要求非流式时，由网关在本地实时聚合 SSE 帧为完整 JSON 响应返回。
 - **CDN / 反代长耗时保活与 `499` 断连识别**：若 Bohrium 上游在大上下文 Prefill 阶段超过 **8 秒**仍未下发响应头，网关会提前向客户端提交 `HTTP 200` 与首个保活帧，并在此后及响应聚合/流式等待期间每 **10 秒**发送标准 SSE `: keepalive` 注释（流式）或前置空白符（非流式 JSON，符合 JSON 规范），帮助请求稳定穿透 Cloudflare（100s）、Nginx/OpenResty（60s）或客户端 30s 首字节超时（8 秒内快速返回的 401/402/400 错误仍完整保留原始状态码与首字节前故障转移）；若客户端或 CDN 提前断开连接，用量日志准确记为 HTTP `499`（与上游 `502` 严格区分）。
-- **同步服务接口同样保活**：生图、图片编辑、网页搜索与网页抓取都是「等上游算完才产生第一个字节」的同步接口（生图与编辑实测约需 27 秒），因此与 Chat/Responses 使用同一套保活机制——超过 **8 秒**未完成即提交 `HTTP 200` 与一个前置空白符，随后每 **10 秒**续写空白符，最终仍以一个合法 JSON 文档结束。这避免了调用方或其 CDN 因长时间收不到任何字节而主动断连；代价是：若上游的拒绝晚于该 8 秒才到达，状态码已固定为 `200`，错误改由响应体中的 `error` 信封（含 `origin`／`stage`／`request_id`）表达，而 8 秒内返回的拒绝仍保留原始 `4xx`／`5xx` 与首字节前故障转移。这类响应无法再补写 `X-Bohrium-Error-*` 与 `X-Upstream-Request-Id` 响应头。
+- **同步服务接口同样保活**：生图、图片编辑、网页搜索与网页抓取都要等上游算完才产生第一个字节，因此与 Chat/Responses 使用同一套保活机制：等待响应头期间、以及返回 `2xx` 后等待响应体期间，任一阶段超过 **8 秒**没有进展都会提交 `HTTP 200` 与一个前置空白符，此后每 **10 秒**续写空白符，最终仍以一个合法 JSON 文档结束。为了让调用方与中间层都不至于长时间收不到字节而掐断连接，这是必要的；但它把状态行提前固定下来，因此有以下取舍：
+
+  - **晚于保活门槛才到达的拒绝**状态码已写成 `200`，失败只能由响应体中的 `error` 信封表达（含 `origin`／`stage`／`code`／`upstream_status`／`request_id`）。**调用方必须先检查 `error` 字段再读 `data`／`results`**：生图与图片编辑的 `200` 错误体不含 `data`，搜索与抓取的 `200` 错误体不含 `results`，按成功解析会得到空结果而不是报错。
+  - 这类响应无法补写 `X-Bohrium-Error-Origin/-Stage/-Code`、`X-Upstream-Request-Id`、`X-Service-Call-Id` 与 `Retry-After`；慢请求即使最终成功也拿不到后四个上游标识与退避头，因此需要 `Retry-After` 的调用方应把自身读取超时控制在保活门槛之内。
+  - **保活门槛之内**返回的拒绝仍保留分类后的状态码（`4xx`／`5xx`，由 `classifyUpstreamError` 映射，不是原样透传上游状态），并保留对 `401` 与 `insufficient_balance` 的首字节前故障转移。
+  - 用量日志记录的是分类后的真实状态（例如上游 `401` 记为 `401`／`account_expired`），与该次调用实际写出的 `200` 可能不一致；需要区分时看日志行即可。
+
+  保活只能保证「连接上一直有字节流动」，不能延长调用方的总体超时：若客户端或中间层设的是从发起到收完的总时长上限，保活不会让它放宽，仍应按 180 秒／300 秒设计。
 - **SciMaster 系统提示词开关（默认开启）**：默认对主模型自动前置 Bohrium 桌面客户端原生 `SciMaster` 系统提示词（`title`/`summary`/`vision` 辅助模型与调用方已自带 `You are SciMaster` 前缀的请求不重复注入；`vision` 在桌面客户端中以 `purpose: "read_image"` 运行并使用独立短提示词），可在 Web 控制台「03 OpenAI 网关」或通过 `BOHRIUM_GATEWAY_SCIMASTER_PROMPT=false` 一键关闭以纯透传原始 Prompt。
 - **原生兼容性规范化**：遵循客户端 `chat_completions` / `responses` 兼容规则（Chat 模式将 `developer` 规范化为 `system`、合并 `max_completion_tokens` 到 `max_tokens`、剥离 `store`；Responses 模式将系统提示词放进 `input[0]` 并附带 `prompt_cache_key` 与 `store: false`；函数工具默认补齐 `strict: false`；自动将推理强度 `reasoning_effort` 映射至目标模型支持的档位并过滤上游 `: heartbeat` 心跳注释）。
 
@@ -210,7 +217,7 @@ Search 响应为 `{ "results": [...] }`，每条包含 `rerank_score`、`title`�
 
 Key 的 `allowedModels` 与全局 `gateway.modelEnabled` 开关统一使用规范 ID：生图与编辑使用 `gpt-image-2.5-flare` / `gpt-image-2.5-sunburst`（`standard` / `fine` 先规范化后校验），搜索与抓取使用 `web-search` / `web-fetch`。文本 `/v1/models` 目录不保证列出上述独立服务 ID，限制白名单的 Key 可通过管理接口显式添加。
 
-每次独立的生图、编辑或搜索请求均新建独立 `rootRunId`，并忽略外部传入的执行头，以免干扰既有 Chat 工具续跑轮次；`x-session-id` 仅在同一 Key 与同类服务内提供账号粘性。终态复用 `rounds/finish` 与异步账单查询（不生成额外标题，已知零与 `unknown` 严格区分）。由于同步 JSON 接口在完成前不发送 SSE 保活帧，反代与客户端读取超时应至少覆盖对应的 180 秒 / 300 秒。
+每次独立的生图、编辑或搜索请求均新建独立 `rootRunId`，并忽略外部传入的执行头，以免干扰既有 Chat 工具续跑轮次；`x-session-id` 仅在同一 Key 与同类服务内提供账号粘性。终态复用 `rounds/finish` 与异步账单查询（不生成额外标题，已知零与 `unknown` 严格区分）。这些接口在计算期间会持续写出前置空白符保活（见上文「同步服务接口同样保活」），但保活只消除连接空闲，不缩短上游耗时，因此调用方与反代的**总时长**上限仍应至少覆盖对应的 180 秒 / 300 秒。
 
 ### `/v1/models` 扩展字段（OpenRouter 与多客户端兼容超集）
 

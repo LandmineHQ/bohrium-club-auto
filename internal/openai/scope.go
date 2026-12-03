@@ -59,6 +59,9 @@ type requestScope struct {
 	accountLbl  string
 	routingMode string
 	counted     bool
+	// keepaliveCommitted records that the keepalive already sent HTTP 200 and a
+	// whitespace byte, so a later failure could no longer choose its status line.
+	keepaliveCommitted bool
 
 	tel      reqTelemetry
 	attempts []attemptRecord
@@ -274,6 +277,15 @@ func (sc *requestScope) captureUpstreamResponse(resp *http.Response, body []byte
 		capture.BodyExcerpt, capture.Truncated = upstreamExcerpt(body)
 	}
 	sc.upResp = capture
+}
+
+// markKeepaliveCommitted records that the response status line is already on the
+// wire, so a later failure cannot choose its status and the log can prove it.
+func (sc *requestScope) markKeepaliveCommitted() {
+	if sc == nil {
+		return
+	}
+	sc.keepaliveCommitted = true
 }
 
 // noteAttempt appends one failed failover attempt to the request chain.
@@ -546,6 +558,12 @@ func logGatewayFailure(sc *requestScope, e *GatewayError, detail ErrorDetail, ac
 	}
 	if sc != nil {
 		attrs = append(attrs, "attempt", len(sc.attempts)+1, "dur_ms", time.Since(sc.start).Milliseconds(), "client", sc.clientIP)
+		// Whether bytes were already on the wire separates "the caller aborted a
+		// silent connection" from "the caller's own deadline expired", which a
+		// bare 499 cannot tell apart.
+		if sc.keepaliveCommitted {
+			attrs = append(attrs, "keepalive", "committed")
+		}
 	}
 	if account != "" {
 		attrs = append(attrs, "account", account)
