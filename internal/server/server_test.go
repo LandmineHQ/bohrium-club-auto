@@ -78,10 +78,23 @@ func TestAdminPasswordProtectionAndHealthz(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Chrome/") {
 		t.Fatalf("unexpected /healthz: code=%d body=%s", rec.Code, rec.Body.String())
 	}
+	var health map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
+		t.Fatalf("/healthz returned invalid JSON: %v", err)
+	}
+	wantKeys := []string{"ok", "uptimeSec", "userAgent", "version"}
+	if len(health) != len(wantKeys) {
+		t.Fatalf("/healthz keys = %v, want %v", health, wantKeys)
+	}
+	for _, key := range wantKeys {
+		if _, ok := health[key]; !ok {
+			t.Fatalf("/healthz missing %q: %v", key, health)
+		}
+	}
 	lowerBody := strings.ToLower(rec.Body.String())
-	for _, forbidden := range []string{"bohrium", "account", "service"} {
-		if strings.Contains(lowerBody, forbidden) {
-			t.Fatalf("public /healthz leaked %q: %s", forbidden, rec.Body.String())
+	for _, leaked := range []string{"bohrium", "club-auto"} {
+		if strings.Contains(lowerBody, leaked) {
+			t.Fatalf("/healthz leaked %q: %s", leaked, rec.Body.String())
 		}
 	}
 
@@ -127,8 +140,15 @@ func TestAdminPasswordProtectionAndHealthz(t *testing.T) {
 	req6 := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec6 := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec6, req6)
-	if rec6.Code != http.StatusOK || !strings.Contains(rec6.Body.String(), "控制台") {
+	htmlBody := rec6.Body.String()
+	if rec6.Code != http.StatusOK || !strings.Contains(htmlBody, "<title>控制台</title>") {
 		t.Fatalf("expected embedded dashboard HTML, got code=%d", rec6.Code)
+	}
+	lowerHTML := strings.ToLower(htmlBody)
+	for _, leaked := range []string{"bohrium", "config.json"} {
+		if strings.Contains(lowerHTML, leaked) {
+			t.Fatalf("dashboard HTML leaked %q", leaked)
+		}
 	}
 }
 

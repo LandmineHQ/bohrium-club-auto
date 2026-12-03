@@ -2,6 +2,7 @@ package server
 
 import (
 	"io/fs"
+	"log"
 	"net/http"
 	"strings"
 )
@@ -41,6 +42,7 @@ func spaHandler(embedded fs.FS) http.Handler {
 }
 
 func unbuiltSPAHandler() http.Handler {
+	log.Printf("[spa] web/dist is unavailable; serving placeholder page (build with: npm ci --prefix web && npm run build --prefix web)")
 	const fallbackHTML = `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8" /><meta name="robots" content="noindex, nofollow" /><title>控制台</title></head><body style="font-family:system-ui,sans-serif;padding:32px;max-width:640px;margin:0 auto;"><h1>控制台</h1><p>页面资源尚未就绪，请稍后重试。</p></body></html>`
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

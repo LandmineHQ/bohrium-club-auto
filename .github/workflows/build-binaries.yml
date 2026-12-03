@@ -141,7 +141,7 @@ jobs:
 
           curl -fsS http://127.0.0.1:18788/healthz | grep -q '"ok":true'
           curl -fsS http://127.0.0.1:18788/healthz | grep -q 'Chrome/'
-          curl -fsS http://127.0.0.1:18788/ | grep -q 'Bohrium Club Auto'
+          curl -fsS http://127.0.0.1:18788/ | grep -q '<div id="root">'
           curl -fsS http://127.0.0.1:18788/ | grep -q '/assets/'
           CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18788/api/settings)
           test "$CODE" = "401"
