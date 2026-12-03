@@ -122,7 +122,7 @@ func TestCodexNativeToolsAreAcceptedByStrictUpstream(t *testing.T) {
 		name, _ := fn["name"].(string)
 		names = append(names, name)
 	}
-	want := []string{"exec_command", "write_stdin", "multi_agent_v1__spawn_agent", "multi_agent_v1__wait_agent"}
+	want := []string{"exec_command", "write_stdin", "multi_agent_v1__spawn_agent", "multi_agent_v1__wait_agent", "web_search"}
 	if len(names) != len(want) {
 		t.Fatalf("forwarded tools = %v, want %v", names, want)
 	}

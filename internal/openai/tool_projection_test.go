@@ -70,7 +70,7 @@ func TestUpstreamToolsAreNeverAnythingButFunctions(t *testing.T) {
 func TestNamespaceContainerFlattensToQualifiedFunctionNames(t *testing.T) {
 	plan := newResponsesToolPlan(decodeToolsFixture(t, codexToolsFixture))
 	got := toolNamesOf(t, plan.chatTools())
-	want := []string{"exec_command", "write_stdin", "multi_agent_v1__spawn_agent", "multi_agent_v1__apply_patch"}
+	want := []string{"exec_command", "write_stdin", "multi_agent_v1__spawn_agent", "multi_agent_v1__apply_patch", internalWebSearchTool}
 	if len(got) != len(want) {
 		t.Fatalf("names = %v, want %v", got, want)
 	}
@@ -81,10 +81,55 @@ func TestNamespaceContainerFlattensToQualifiedFunctionNames(t *testing.T) {
 	}
 }
 
-func TestHostedToolsAreNotForwarded(t *testing.T) {
+func TestHostedWebSearchIsProjectedForTheGatewayToAnswer(t *testing.T) {
 	plan := newResponsesToolPlan(decodeToolsFixture(t, codexToolsFixture))
-	if _, ok := plan.origin("web_search"); ok {
-		t.Fatal("hosted web_search must not be forwarded to an upstream that cannot run it")
+	if !plan.hasInternalTools() {
+		t.Fatal("a hosted web_search declaration must start the gateway-side tool loop")
+	}
+	origin, ok := plan.origin(internalWebSearchTool)
+	if !ok || !origin.Internal {
+		t.Fatalf("web_search origin = %#v (found=%v), want a gateway-executed tool", origin, ok)
+	}
+	if !plan.isInternalToolName(internalWebSearchTool) || plan.isInternalToolName("exec_command") {
+		t.Fatal("internal tool names must be limited to the hosted declaration")
+	}
+	// It still reaches the model as a plain function with one query string.
+	tools := plan.chatTools()
+	fn := tools[len(tools)-1].(map[string]any)["function"].(map[string]any)
+	params, _ := fn["parameters"].(map[string]any)
+	props, _ := params["properties"].(map[string]any)
+	if _, ok := props["query"].(map[string]any); !ok {
+		t.Fatalf("web_search parameters = %#v, want a query field", params)
+	}
+}
+
+func TestDeclaredFunctionWinsOverTheHostedSearchName(t *testing.T) {
+	raw := `[
+	  {"type":"function","name":"web_search","parameters":{"type":"object"}},
+	  {"type":"web_search"}
+	]`
+	plan := newResponsesToolPlan(decodeToolsFixture(t, raw))
+	if plan.hasInternalTools() {
+		t.Fatal("a caller function already named web_search keeps the name; the hosted declaration cannot claim it")
+	}
+}
+
+// TestResponsesNativePathNeverOffersTheInternalTool pins the split: the
+// responses-native upstream path has no loop, so it must not advertise a tool
+// whose calls it cannot answer.
+func TestResponsesNativePathNeverOffersTheInternalTool(t *testing.T) {
+	plan := newResponsesToolPlan(decodeToolsFixture(t, codexToolsFixture))
+	for _, raw := range plan.responsesTools() {
+		item, _ := raw.(map[string]any)
+		if item["name"] == internalWebSearchTool {
+			t.Fatal("the responses-native tool list must not carry a gateway-executed tool")
+		}
+	}
+	if got := plan.projectToolChoice(json.RawMessage(`{"type":"web_search"}`), false); got != "auto" {
+		t.Fatalf("responses-native hosted tool_choice = %#v, want auto", got)
+	}
+	if got := plan.projectToolChoice(json.RawMessage(`{"type":"function","name":"web_search"}`), false); got != "auto" {
+		t.Fatalf("responses-native internal tool_choice = %#v, want auto", got)
 	}
 }
 
@@ -248,10 +293,17 @@ func TestProjectToolChoiceOnFlattenedNames(t *testing.T) {
 		t.Fatalf("undeclared bare choice = %#v, want auto", got)
 	}
 
-	// A choice that names a tool the plan dropped cannot be honoured upstream.
-	dropped := json.RawMessage(`{"type":"web_search"}`)
+	// A choice that names a tool nothing declares cannot be honoured upstream.
+	dropped := json.RawMessage(`{"type":"function","name":"apply_patch_preview"}`)
 	if got := plan.projectToolChoice(dropped, true); got != "auto" {
-		t.Fatalf("dropped choice = %#v, want auto", got)
+		t.Fatalf("undeclared choice = %#v, want auto", got)
+	}
+	// Forcing the hosted search resolves to the gateway-executed function.
+	hosted := json.RawMessage(`{"type":"web_search"}`)
+	hostedChoice, _ := plan.projectToolChoice(hosted, true).(map[string]any)
+	hostedFn, _ := hostedChoice["function"].(map[string]any)
+	if hostedFn["name"] != internalWebSearchTool {
+		t.Fatalf("hosted tool_choice = %#v, want the gateway-executed function", hostedChoice)
 	}
 	if got := plan.projectToolChoice(json.RawMessage(`"required"`), true); got != "required" {
 		t.Fatalf("string choice = %#v, want it unchanged", got)
@@ -302,8 +354,8 @@ func TestResponsesToChatRequestProjectsCodexTools(t *testing.T) {
 	}
 
 	tools, _ := payload["tools"].([]any)
-	if len(tools) != 4 {
-		t.Fatalf("forwarded tools = %d, want 4", len(tools))
+	if len(tools) != 5 {
+		t.Fatalf("forwarded tools = %d, want 5", len(tools))
 	}
 	for _, raw := range tools {
 		item := raw.(map[string]any)

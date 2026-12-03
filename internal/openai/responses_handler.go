@@ -344,6 +344,39 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Bohrium-Routing-Mode", decision.Mode)
 		}
 
+		// A declaration the gateway executes itself keeps the turn internal: the
+		// model's call is answered here, so the caller only ever reads one stream.
+		if loopPlan := newResponsesToolPlan(req.Tools); upstreamAPI != "responses" && loopPlan.hasInternalTools() {
+			loop := &internalToolLoop{
+				decision: decision,
+				plan:     loopPlan,
+				payload:  payloadMap,
+				subPath:  subPath,
+				trace:    traceparent,
+				execution: bohrium.SciXExecOptions{
+					IncomingHeader:   r.Header.Get(bohrium.SciXExecutionHeader),
+					SessionID:        decision.SciXSessionID,
+					RootSessionID:    decision.SciXSessionID,
+					RunID:            decision.SciXRunID,
+					RootRunID:        decision.SciXRunID,
+					SessionCreatedAt: decision.SessionCreatedAt,
+					Purpose:          "agent",
+					Question:         question,
+					ModelID:          model.ID,
+					ToolCallID:       toolCallID,
+				},
+				onSend: func(payload []byte, execution string) {
+					if sc != nil {
+						sc.rememberUpstreamRequest(subPath, payload, execution, traceparent)
+					}
+				},
+			}
+			// The spliced stream is always an event stream, whatever the upstream
+			// framing was, so the finish path reads it the same way.
+			upResp.Body = loop.start(ctx, upResp.Body, isSSEContentType(upResp))
+			upResp.Header.Set("Content-Type", "text/event-stream; charset=utf-8")
+		}
+
 		if upstreamAPI == "responses" {
 			g.finishResponsesFromResponsesUpstream(ctx, w, &req, model, decision, turnItems, effectiveInstr, shouldStore, upResp, start, tel, headersCommitted)
 		} else {

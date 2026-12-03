@@ -24,7 +24,18 @@ type toolOrigin struct {
 	// Custom marks a freeform tool: the client expects a custom_tool_call item
 	// carrying freeform text, not JSON arguments.
 	Custom bool
+	// Internal marks a hosted tool the gateway executes itself: the model may call
+	// it, but the call never reaches the client.
+	Internal bool
 }
+
+// internalWebSearchTool is the flat function name the hosted web search
+// declaration is projected onto. Calls to it are answered by the gateway.
+const internalWebSearchTool = "web_search"
+
+// internalWebSearchDescription stands in when the client's hosted declaration
+// carries no description of its own.
+const internalWebSearchDescription = "Search the public web and return ranked results with titles, URLs, and snippets. Use it for facts, news, or documentation that may have changed after your training data."
 
 // projectedTool is one upstream function declaration together with the client
 // identity it was projected from.
@@ -127,9 +138,55 @@ func newResponsesToolPlan(tools []json.RawMessage) *responsesToolPlan {
 				// container or a hosted tool) cannot be executed by the caller once
 				// flattened, so it is left out.
 			}
+		case "web_search", "web_search_preview":
+			// A hosted declaration the gateway answers itself: the model calls it as
+			// a function, the loop that runs the turn executes the search, and the
+			// call never reaches a client that cannot execute it.
+			desc := strings.TrimSpace(toolDescription(decl))
+			if desc == "" {
+				desc = internalWebSearchDescription
+			}
+			add(internalWebSearchTool, desc, internalWebSearchParameters(), false, toolOrigin{Name: internalWebSearchTool, Internal: true})
 		}
 	}
 	return plan
+}
+
+// internalWebSearchParameters is the argument schema the model sees for the
+// gateway-executed web search.
+func internalWebSearchParameters() any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"query": map[string]any{
+				"type":        "string",
+				"description": "The search query. Operators site:, -site:, \"phrase\", lang:, after: and before: are supported.",
+			},
+		},
+		"required":             []any{"query"},
+		"additionalProperties": false,
+	}
+}
+
+// hasInternalTools reports whether the request declared a tool the gateway
+// executes itself, which is what starts the server-side tool loop.
+func (p *responsesToolPlan) hasInternalTools() bool {
+	if p == nil {
+		return false
+	}
+	for _, tool := range p.tools {
+		if tool.origin.Internal {
+			return true
+		}
+	}
+	return false
+}
+
+// isInternalToolName reports whether a flat function name belongs to a tool the
+// gateway executes itself.
+func (p *responsesToolPlan) isInternalToolName(name string) bool {
+	origin, ok := p.origin(name)
+	return ok && origin.Internal
 }
 
 // toolsFromResponsesRequest returns a request's tool declarations; a nil request
@@ -161,13 +218,18 @@ func (p *responsesToolPlan) chatTools() []any {
 	return out
 }
 
-// responsesTools renders the plan as native Responses function tools.
+// responsesTools renders the plan as native Responses function tools. A
+// gateway-executed tool is left out because this path has no loop to answer it,
+// and the caller that declared it cannot execute it either.
 func (p *responsesToolPlan) responsesTools() []any {
 	if p == nil || len(p.tools) == 0 {
 		return nil
 	}
 	out := make([]any, 0, len(p.tools))
 	for _, tool := range p.tools {
+		if tool.origin.Internal {
+			continue
+		}
 		item := map[string]any{
 			"type":       "function",
 			"name":       tool.flat,
@@ -252,9 +314,21 @@ func (p *responsesToolPlan) projectToolChoice(raw json.RawMessage, chat bool) an
 	}
 	switch kind {
 	case "function", "custom":
-		if _, ok := p.origin(flat); !ok {
+		origin, ok := p.origin(flat)
+		if !ok {
 			return "auto"
 		}
+		// A gateway-executed tool only exists on the path that runs the loop.
+		if !chat && origin.Internal {
+			return "auto"
+		}
+	case "web_search", "web_search_preview":
+		// A caller that forces the hosted search keeps it: the name it resolves to
+		// is the gateway-executed function, not the hosted declaration.
+		if !chat || !p.isInternalToolName(internalWebSearchTool) {
+			return "auto"
+		}
+		flat = internalWebSearchTool
 	default:
 		return "auto"
 	}
