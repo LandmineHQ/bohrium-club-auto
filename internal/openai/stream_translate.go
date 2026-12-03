@@ -62,11 +62,22 @@ func streamChatToResponsesSSE(ctx context.Context, w http.ResponseWriter, body i
 		itemID    string
 		callID    string
 		name      string
+		origin    toolOrigin
+		custom    bool
 		argsBuf   strings.Builder
 		closed    bool
 	}
 	toolCalls := make(map[int]*tcState)
 	var toolOrder []int
+	// The upstream answers with the flat projected tool name; the client declared
+	// namespace containers and freeform tools, so restore them on the way out.
+	plan := newResponsesToolPlan(toolsFromResponsesRequest(req))
+	openItemType := func(custom bool) string {
+		if custom {
+			return "custom_tool_call"
+		}
+		return "function_call"
+	}
 
 	closeReasoning := func(itemStatus string) {
 		if !reasoningOpen {
@@ -149,20 +160,55 @@ func streamChatToResponsesSSE(ctx context.Context, w http.ResponseWriter, body i
 			}
 			st.closed = true
 			args := st.argsBuf.String()
-			sendEv("response.function_call_arguments.done", map[string]any{
+			if st.custom {
+				// A freeform tool carries text, not a JSON argument object; the
+				// projection wrapped it in {"input": "..."} for the upstream.
+				input := customInputFromArguments(args)
+				sendEv("response.custom_tool_call_input.done", map[string]any{
+					"item_id":      st.itemID,
+					"output_index": st.outputIdx,
+					"input":        input,
+				})
+				item := map[string]any{
+					"id":      st.itemID,
+					"type":    "custom_tool_call",
+					"status":  itemStatus,
+					"call_id": st.callID,
+					"name":    st.origin.Name,
+					"input":   input,
+				}
+				if st.origin.Namespace != "" {
+					item["namespace"] = st.origin.Namespace
+				}
+				sendEv("response.output_item.done", map[string]any{
+					"output_index": st.outputIdx,
+					"item":         item,
+				})
+				completedOutputs = append(completedOutputs, item)
+				continue
+			}
+			name := st.name
+			argsDone := map[string]any{
 				"item_id":      st.itemID,
 				"output_index": st.outputIdx,
-				"name":         st.name,
+				"name":         name,
 				"arguments":    args,
-			})
+			}
 			item := map[string]any{
 				"id":        st.itemID,
 				"type":      "function_call",
 				"status":    itemStatus,
 				"call_id":   st.callID,
-				"name":      st.name,
+				"name":      name,
 				"arguments": args,
 			}
+			if st.origin.Namespace != "" {
+				argsDone["name"] = st.origin.Name
+				argsDone["namespace"] = st.origin.Namespace
+				item["name"] = st.origin.Name
+				item["namespace"] = st.origin.Namespace
+			}
+			sendEv("response.function_call_arguments.done", argsDone)
 			sendEv("response.output_item.done", map[string]any{
 				"output_index": st.outputIdx,
 				"item":         item,
@@ -297,25 +343,37 @@ func streamChatToResponsesSSE(ctx context.Context, w http.ResponseWriter, body i
 					if callID == "" {
 						callID = RandomID("call_")
 					}
+					origin, _ := plan.origin(tc.Function.Name)
 					st = &tcState{
 						outputIdx: nextOutputIdx,
 						itemID:    RandomID("fc_"),
 						callID:    callID,
 						name:      tc.Function.Name,
+						origin:    origin,
+						custom:    origin.Custom,
 					}
 					nextOutputIdx++
 					toolCalls[idx] = st
 					toolOrder = append(toolOrder, idx)
+					added := map[string]any{
+						"id":      st.itemID,
+						"type":    openItemType(st.custom),
+						"status":  "in_progress",
+						"call_id": st.callID,
+						"name":    st.name,
+					}
+					if st.origin.Namespace != "" {
+						added["name"] = st.origin.Name
+						added["namespace"] = st.origin.Namespace
+					}
+					if st.custom {
+						added["input"] = ""
+					} else {
+						added["arguments"] = ""
+					}
 					sendEv("response.output_item.added", map[string]any{
 						"output_index": st.outputIdx,
-						"item": map[string]any{
-							"id":        st.itemID,
-							"type":      "function_call",
-							"status":    "in_progress",
-							"call_id":   st.callID,
-							"name":      st.name,
-							"arguments": "",
-						},
+						"item":         added,
 					})
 				} else {
 					if tc.ID != "" && st.callID == "" {
@@ -323,15 +381,20 @@ func streamChatToResponsesSSE(ctx context.Context, w http.ResponseWriter, body i
 					}
 					if tc.Function.Name != "" && st.name == "" {
 						st.name = tc.Function.Name
+						if origin, ok := plan.origin(st.name); ok {
+							st.origin = origin
+						}
 					}
 				}
 				if tc.Function.Arguments != "" {
 					st.argsBuf.WriteString(tc.Function.Arguments)
-					sendEv("response.function_call_arguments.delta", map[string]any{
-						"item_id":      st.itemID,
-						"output_index": st.outputIdx,
-						"delta":        tc.Function.Arguments,
-					})
+					if !st.custom {
+						sendEv("response.function_call_arguments.delta", map[string]any{
+							"item_id":      st.itemID,
+							"output_index": st.outputIdx,
+							"delta":        tc.Function.Arguments,
+						})
+					}
 				}
 			}
 		}

@@ -86,7 +86,8 @@ func inputTextFromResponseItems(items []map[string]any) string {
 func toolResultsFromResponseItems(items []map[string]any) []ToolResult {
 	var out []ToolResult
 	for _, item := range items {
-		if item["type"] != "function_call_output" {
+		kind, _ := item["type"].(string)
+		if kind != "function_call_output" && kind != "custom_tool_call_output" {
 			continue
 		}
 		id, _ := item["call_id"].(string)
@@ -101,7 +102,8 @@ func toolResultsFromResponseItems(items []map[string]any) []ToolResult {
 func toolCallsFromResponseMap(resp map[string]any) []ToolCallRecord {
 	var out []ToolCallRecord
 	for _, item := range traceResponseItems(resp["output"]) {
-		if item["type"] != "function_call" {
+		kind, _ := item["type"].(string)
+		if kind != "function_call" && kind != "custom_tool_call" {
 			continue
 		}
 		id, _ := item["call_id"].(string)
@@ -110,6 +112,9 @@ func toolCallsFromResponseMap(resp map[string]any) []ToolCallRecord {
 		}
 		name, _ := item["name"].(string)
 		arguments, _ := item["arguments"].(string)
+		if kind == "custom_tool_call" {
+			arguments = customArgumentsFromInput(item["input"])
+		}
 		out = append(out, ToolCallRecord{ID: id, Name: name, Arguments: arguments})
 	}
 	return mergeToolCalls(out)

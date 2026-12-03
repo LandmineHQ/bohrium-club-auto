@@ -69,19 +69,24 @@ func ChatResponseToOpenAIResponse(chatResp *ChatCompletionResponse, req *Respons
 		}
 
 		// 3. Function call items
+		// The upstream answered with the flat projected name; the client declared
+		// namespace containers and freeform tools, so restore both.
+		plan := newResponsesToolPlan(toolsFromResponsesRequest(req))
 		for _, tc := range ch.Message.ToolCalls {
 			callID := tc.ID
 			if callID == "" {
 				callID = RandomID("call_")
 			}
-			output = append(output, map[string]any{
+			item := map[string]any{
 				"id":        RandomID("fc_"),
 				"type":      "function_call",
 				"status":    itemStatus,
 				"call_id":   callID,
 				"name":      tc.Function.Name,
 				"arguments": tc.Function.Arguments,
-			})
+			}
+			plan.restoreCallItem(item)
+			output = append(output, item)
 		}
 	}
 

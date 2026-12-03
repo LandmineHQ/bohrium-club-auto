@@ -108,6 +108,7 @@ func (g *Gateway) finishResponsesFromResponsesUpstream(ctx context.Context, w ht
 		return
 	}
 	patchClientResponseMeta(respMap, req)
+	newResponsesToolPlan(toolsFromResponsesRequest(req)).restoreResponseObject(respMap)
 	usage := usageFromResponseMap(respMap)
 	tel.OutputText = outputTextFromResponseMap(respMap)
 	tel.ToolCalls = toolCallsFromResponseMap(respMap)

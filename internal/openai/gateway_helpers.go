@@ -223,7 +223,7 @@ func isResponsesToolContinuation(turnItems []map[string]any) bool {
 		return false
 	}
 	typ, _ := turnItems[len(turnItems)-1]["type"].(string)
-	return typ == "function_call_output"
+	return typ == "function_call_output" || typ == "custom_tool_call_output"
 }
 
 // scixSessionNew records the session id and reports whether it is new to us.
@@ -321,10 +321,12 @@ func lastChatToolCallID(req *ChatCompletionRequest) string {
 
 func lastResponsesToolCallID(turnItems []map[string]any) string {
 	for i := len(turnItems) - 1; i >= 0; i-- {
-		if typ, _ := turnItems[i]["type"].(string); typ == "function_call_output" {
-			if cid, _ := turnItems[i]["call_id"].(string); cid != "" {
-				return cid
-			}
+		typ, _ := turnItems[i]["type"].(string)
+		if typ != "function_call_output" && typ != "custom_tool_call_output" {
+			continue
+		}
+		if cid, _ := turnItems[i]["call_id"].(string); cid != "" {
+			return cid
 		}
 	}
 	return ""

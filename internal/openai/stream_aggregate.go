@@ -183,6 +183,9 @@ func AggregateResponsesSSE(body io.Reader, req *ResponsesRequest, fallbackModel 
 	var createdResp map[string]any
 	var textBuf strings.Builder
 	var reasoningBuf strings.Builder
+	// The upstream answers with flat projected tool names; restore the client's
+	// namespace containers and freeform tools before anything reads the calls.
+	plan := newResponsesToolPlan(toolsFromResponsesRequest(req))
 
 	var dataLines []string
 	processFrame := func() {
@@ -237,6 +240,7 @@ func AggregateResponsesSSE(body io.Reader, req *ResponsesRequest, fallbackModel 
 
 	if terminalResp != nil {
 		patchClientResponseMeta(terminalResp, req)
+		plan.restoreResponseObject(terminalResp)
 		if errObj, hasErr := terminalResp["error"]; hasErr && errObj != nil {
 			sanitizedErr, _ := sanitizeStreamErrorDetailMap(errObj)
 			terminalResp["error"] = sanitizedErr

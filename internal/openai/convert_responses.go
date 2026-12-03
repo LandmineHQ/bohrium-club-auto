@@ -85,6 +85,9 @@ func NormalizeResponsesRequestForSciX(req *ResponsesRequest, model bohrium.SciXM
 	question := ""
 	hasImage := false
 	imagePartPath := ""
+	// Tools are forwarded under flat names, so replayed calls must carry the same
+	// flat names instead of the client's namespace pairing.
+	plan := newResponsesToolPlan(req.Tools)
 
 	for idx, item := range allInputItems {
 		typ, _ := item["type"].(string)
@@ -115,9 +118,8 @@ func NormalizeResponsesRequestForSciX(req *ResponsesRequest, model bohrium.SciXM
 				"content": parts,
 			})
 		default:
-			// function_call, function_call_output, reasoning, etc.
-			cp := cloneMap(item)
-			normalizedInput = append(normalizedInput, cp)
+			// function_call, function_call_output, custom_tool_call, reasoning, etc.
+			normalizedInput = append(normalizedInput, projectFunctionCallItem(cloneMap(item)))
 		}
 	}
 
@@ -177,10 +179,12 @@ func NormalizeResponsesRequestForSciX(req *ResponsesRequest, model bohrium.SciXM
 		payload["max_tool_calls"] = *req.MaxToolCalls
 	}
 	if len(req.Tools) > 0 {
-		payload["tools"] = normalizeResponsesTools(req.Tools)
+		payload["tools"] = plan.responsesTools()
 	}
 	if len(req.ToolChoice) > 0 && string(req.ToolChoice) != "null" {
-		payload["tool_choice"] = req.ToolChoice
+		if tc := plan.projectToolChoice(req.ToolChoice, false); tc != nil {
+			payload["tool_choice"] = tc
+		}
 	}
 	if req.Reasoning != nil {
 		rObj := map[string]any{}
@@ -239,6 +243,9 @@ func ResponsesToChatRequest(req *ResponsesRequest, model bohrium.SciXModel, allI
 	question := ""
 	hasImage := false
 	imagePartPath := ""
+	// Tools reach this upstream as flat functions, so replayed calls and tool
+	// choices are projected onto the same flat names.
+	plan := newResponsesToolPlan(req.Tools)
 
 	if effectiveInstructions != nil && *effectiveInstructions != "" {
 		messages = append(messages, map[string]any{
@@ -263,6 +270,17 @@ func ResponsesToChatRequest(req *ResponsesRequest, model bohrium.SciXModel, allI
 			if _, ok := item["role"]; ok {
 				typ = "message"
 			}
+		}
+		// A freeform call the client replays arrives as custom_tool_call; the
+		// upstream only knows the projected function call for the same tool.
+		if typ == "custom_tool_call" {
+			item = projectFunctionCallItem(item)
+			typ = "function_call"
+		} else if typ == "function_call" {
+			item = projectFunctionCallItem(item)
+		}
+		if typ == "custom_tool_call_output" {
+			typ = "function_call_output"
 		}
 
 		switch typ {
@@ -427,19 +445,19 @@ func ResponsesToChatRequest(req *ResponsesRequest, model bohrium.SciXModel, allI
 		payload["user"] = req.User
 	}
 
-	// Convert Responses tools -> Chat Completions tools
-	if len(req.Tools) > 0 {
-		chatTools := responsesToolsToChatTools(req.Tools)
-		if len(chatTools) > 0 {
-			payload["tools"] = chatTools
-		}
+	// Convert Responses tools -> Chat Completions tools. A declaration the plan
+	// cannot express (a hosted or nested container) is not forwarded at all, so
+	// the tool-dependent switches below follow the projected set, not the request.
+	chatTools := plan.chatTools()
+	if len(chatTools) > 0 {
+		payload["tools"] = chatTools
 	}
 	if len(req.ToolChoice) > 0 && string(req.ToolChoice) != "null" {
-		if tc := responsesToolChoiceToChatToolChoice(req.ToolChoice); tc != nil {
+		if tc := plan.projectToolChoice(req.ToolChoice, true); tc != nil {
 			payload["tool_choice"] = tc
 		}
 	}
-	if req.ParallelToolCalls != nil && len(req.Tools) > 0 {
+	if req.ParallelToolCalls != nil && len(chatTools) > 0 {
 		payload["parallel_tool_calls"] = *req.ParallelToolCalls
 	}
 

@@ -59,100 +59,6 @@ func normalizeChatToolChoice(toolChoice, legacyFuncCall json.RawMessage) any {
 	return nil
 }
 
-func normalizeResponsesTools(tools []json.RawMessage) []any {
-	out := make([]any, 0, len(tools))
-	for _, raw := range tools {
-		var m map[string]any
-		if json.Unmarshal(raw, &m) != nil || m == nil {
-			continue
-		}
-		// Flatten chat-completions style {type:"function", function:{name,...}} if passed to /v1/responses
-		if m["type"] == "function" {
-			if fn, ok := m["function"].(map[string]any); ok {
-				flat := map[string]any{"type": "function"}
-				for k, v := range fn {
-					flat[k] = v
-				}
-				if _, hasStrict := flat["strict"]; !hasStrict {
-					flat["strict"] = false
-				}
-				out = append(out, flat)
-				continue
-			}
-			if _, hasStrict := m["strict"]; !hasStrict {
-				m["strict"] = false
-			}
-		}
-		out = append(out, m)
-	}
-	return out
-}
-
-func responsesToolsToChatTools(tools []json.RawMessage) []any {
-	out := make([]any, 0, len(tools))
-	for _, raw := range tools {
-		var m map[string]any
-		if json.Unmarshal(raw, &m) != nil || m == nil {
-			continue
-		}
-		typ, _ := m["type"].(string)
-		if typ == "function" {
-			if fn, hasNested := m["function"].(map[string]any); hasNested {
-				if _, hasStrict := fn["strict"]; !hasStrict {
-					fn["strict"] = false
-				}
-				out = append(out, m)
-				continue
-			}
-			fn := map[string]any{}
-			if name, ok := m["name"]; ok {
-				fn["name"] = name
-			}
-			if desc, ok := m["description"]; ok {
-				fn["description"] = desc
-			}
-			if params, ok := m["parameters"]; ok {
-				fn["parameters"] = params
-			}
-			if strict, ok := m["strict"]; ok {
-				fn["strict"] = strict
-			} else {
-				fn["strict"] = false
-			}
-			out = append(out, map[string]any{
-				"type":     "function",
-				"function": fn,
-			})
-		} else {
-			out = append(out, m)
-		}
-	}
-	return out
-}
-
-func responsesToolChoiceToChatToolChoice(raw json.RawMessage) any {
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return s
-	}
-	var m map[string]any
-	if json.Unmarshal(raw, &m) != nil || m == nil {
-		return nil
-	}
-	if m["type"] == "function" {
-		if _, hasNested := m["function"].(map[string]any); hasNested {
-			return m
-		}
-		if name, ok := m["name"].(string); ok && name != "" {
-			return map[string]any{
-				"type":     "function",
-				"function": map[string]any{"name": name},
-			}
-		}
-	}
-	return m
-}
-
 func responsesTextFormatToChatResponseFormat(raw json.RawMessage) any {
 	var m map[string]any
 	if json.Unmarshal(raw, &m) != nil || m == nil {
@@ -188,15 +94,18 @@ func chatToolsToResponsesTools(tools, legacyFuncs []json.RawMessage) []any {
 		if !ok {
 			continue
 		}
-		if m["type"] == "function" {
-			if fn, ok := m["function"].(map[string]any); ok {
-				flat := map[string]any{"type": "function"}
-				for k, v := range fn {
-					flat[k] = v
-				}
-				out = append(out, flat)
-				continue
+		if m["type"] != "function" {
+			// Chat Completions defines function tools only, and a Responses
+			// upstream rejects every other declaration outright.
+			continue
+		}
+		if fn, ok := m["function"].(map[string]any); ok {
+			flat := map[string]any{"type": "function"}
+			for k, v := range fn {
+				flat[k] = v
 			}
+			out = append(out, flat)
+			continue
 		}
 		out = append(out, m)
 	}

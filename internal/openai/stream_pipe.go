@@ -92,6 +92,9 @@ func pipeResponsesSSE(ctx context.Context, w http.ResponseWriter, body io.Reader
 
 	var terminalResp map[string]any
 	var usage UsageMetrics
+	// Tools reach the upstream under flat projected names; restore the client's
+	// namespace containers and freeform tools on every frame that carries a call.
+	plan := newResponsesToolPlan(toolsFromResponsesRequest(req))
 
 	var curEvent string
 	var dataLines []string
@@ -119,23 +122,23 @@ func pipeResponsesSSE(ctx context.Context, w http.ResponseWriter, body io.Reader
 				}); err == nil {
 					payload = string(patched)
 				}
-			} else if respObj, ok := ev["response"].(map[string]any); ok {
-				// Patch client-facing previous_response_id & store flags onto response snapshots if present
-				patchClientResponseMeta(respObj, req)
-				if typ == "response.failed" && respObj["error"] != nil {
-					sanitizedErr, rawDetail := sanitizeStreamErrorDetailMap(respObj["error"])
-					respObj["error"] = sanitizedErr
-					if inbandFailure == "" {
-						inbandFailure = rawDetail
+			} else {
+				if respObj, ok := ev["response"].(map[string]any); ok {
+					// Patch client-facing previous_response_id & store flags onto response snapshots if present
+					patchClientResponseMeta(respObj, req)
+					if typ == "response.failed" && respObj["error"] != nil {
+						sanitizedErr, rawDetail := sanitizeStreamErrorDetailMap(respObj["error"])
+						respObj["error"] = sanitizedErr
+						if inbandFailure == "" {
+							inbandFailure = rawDetail
+						}
+					}
+					if typ == "response.completed" || typ == "response.incomplete" {
+						terminalResp = respObj
+						usage = usageFromResponseMap(respObj)
 					}
 				}
-				if typ == "error" && inbandFailure == "" {
-					inbandFailure = "upstream reported an error event"
-				}
-				if typ == "response.completed" || typ == "response.incomplete" {
-					terminalResp = respObj
-					usage = usageFromResponseMap(respObj)
-				}
+				plan.restoreEvent(ev)
 				// terminalResp stays canonical for settlement bookkeeping; only the frame the
 				// client receives carries the published alias.
 				if patched, err := json.Marshal(exposeResponseSnapshot(ev, clientModelID)); err == nil {
