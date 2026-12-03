@@ -156,8 +156,13 @@ func TestBillingToolLoopAcrossProtocols(t *testing.T) {
 					}
 					reviewRequest(t, gw, accountID, endpoint, body)
 					first := nextReviewEntry(t, entries)
-					if first.InputText != "Find a record" || first.OutputText != "Planning" || len(first.ToolCalls) != 1 || first.ToolCalls[0].ID != "call_review" || first.ToolCalls[0].Arguments != "{}" {
+					if first.InputText != "Find a record" || first.OutputText != "Planning" || len(first.ToolCalls) != 1 || first.ToolCalls[0].ID != "call_review" {
 						t.Fatalf("first-turn telemetry: %+v", first)
+					}
+					// The mirror renders the call in the desktop vocabulary, so an
+					// unknown tool becomes a command line that still names it.
+					if first.ToolCalls[0].Name != desktopToolFallback || !strings.Contains(first.ToolCalls[0].Arguments, `"tool":"lookup"`) {
+						t.Fatalf("first-turn tool call: %+v", first.ToolCalls[0])
 					}
 					select {
 					case finish := <-finishes:

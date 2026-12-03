@@ -67,6 +67,9 @@ func (tel reqTelemetry) collected() reqTelemetry {
 
 func buildLogEntry(keyID, keyName, endpoint, upstreamAPI, modelID string, decision *RouteDecision, stream bool, status int, start time.Time, firstTokenMs int64, usage UsageMetrics, errStr string, tel reqTelemetry) RequestLogEntry {
 	tel = tel.collected()
+	// The mirror and the agent trace render this run in the desktop client's tool
+	// vocabulary, so the recorded names are projected before they leave the gateway.
+	toolCalls := displayToolCalls(tel.ToolCalls)
 	accID := ""
 	accLabel := ""
 	routeMode := ""
@@ -111,7 +114,7 @@ func buildLogEntry(keyID, keyName, endpoint, upstreamAPI, modelID string, decisi
 		TitlePrompt:      tel.TitlePrompt,
 		Traceparent:      tel.Traceparent,
 		InputText:        tel.InputText,
-		ToolCalls:        tel.ToolCalls,
+		ToolCalls:        toolCalls,
 		ToolResults:      tel.ToolResults,
 		OutputText:       tel.OutputText,
 		ReasoningText:    tel.ReasoningText,
