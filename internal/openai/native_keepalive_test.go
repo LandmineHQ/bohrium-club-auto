@@ -393,6 +393,7 @@ func TestNativeClientDisconnectDuringKeepaliveStaysSilent(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 
 	done := make(chan struct{})
+	committed := make(chan struct{}, 1)
 	var received []byte
 	go func() {
 		defer close(done)
@@ -400,11 +401,17 @@ func TestNativeClientDisconnectDuringKeepaliveStaysSilent(t *testing.T) {
 		if err != nil {
 			return
 		}
+		// Response headers arrive once the keepalive commits; only then is a hang
+		// up meaningful.
+		committed <- struct{}{}
 		received, _ = io.ReadAll(io.LimitReader(resp.Body, 64))
 		_ = resp.Body.Close()
 	}()
-	// Let the keepalive commit, then hang up.
-	time.Sleep(300 * time.Millisecond)
+	select {
+	case <-committed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the keepalive never committed, so nothing was there to disconnect from")
+	}
 	cancel()
 	select {
 	case <-done:
