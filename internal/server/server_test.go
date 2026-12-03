@@ -78,6 +78,12 @@ func TestAdminPasswordProtectionAndHealthz(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Chrome/") {
 		t.Fatalf("unexpected /healthz: code=%d body=%s", rec.Code, rec.Body.String())
 	}
+	lowerBody := strings.ToLower(rec.Body.String())
+	for _, forbidden := range []string{"bohrium", "account", "service"} {
+		if strings.Contains(lowerBody, forbidden) {
+			t.Fatalf("public /healthz leaked %q: %s", forbidden, rec.Body.String())
+		}
+	}
 
 	// 2. Protected API rejects unauthenticated access
 	req2 := httptest.NewRequest(http.MethodGet, "/api/settings", nil)

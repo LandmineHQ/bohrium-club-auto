@@ -12,17 +12,11 @@ import (
 )
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	allAccs, _ := s.store.ListAccounts()
-	poolAccs, _ := s.store.ListPoolAccounts()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":               true,
-		"service":          "bohrium-club-auto",
-		"version":          s.version,
-		"uptimeSec":        int64(time.Since(s.startedAt).Seconds()),
-		"bohriumLoggedIn":  len(allAccs) > 0,
-		"accountCount":     len(allAccs),
-		"poolAccountCount": len(poolAccs),
-		"userAgent":        s.httpCli.UserAgent(),
+		"ok":        true,
+		"version":   s.version,
+		"uptimeSec": int64(time.Since(s.startedAt).Seconds()),
+		"userAgent": s.httpCli.UserAgent(),
 	})
 }
 
