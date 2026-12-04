@@ -356,6 +356,7 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 				payload:  payloadMap,
 				subPath:  subPath,
 				trace:    traceparent,
+				fetch:    g.mgr.WebHTTPClient(),
 				execution: bohrium.SciXExecOptions{
 					IncomingHeader:   r.Header.Get(bohrium.SciXExecutionHeader),
 					SessionID:        decision.SciXSessionID,

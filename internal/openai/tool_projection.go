@@ -37,6 +37,15 @@ const internalWebSearchTool = "web_search"
 // carries no description of its own.
 const internalWebSearchDescription = "Search the public web and return ranked results with titles, URLs, and snippets. Use it for facts, news, or documentation that may have changed after your training data."
 
+// internalWebFetchTool is the desktop client's page-reading tool. Its calls are
+// executed by club-auto's public-URL fetcher instead of being handed back to a
+// caller that has no local implementation of the desktop tool.
+const internalWebFetchTool = "web_fetch"
+
+// internalWebFetchDescription stands in when the client's desktop declaration
+// carries no description of its own.
+const internalWebFetchDescription = "Read specific public HTTP(S) URLs and return their titles and extracted text. Use it for pages or documents found with web_search or supplied by the user."
+
 // projectedTool is one upstream function declaration together with the client
 // identity it was projected from.
 type projectedTool struct {
@@ -106,6 +115,14 @@ func newResponsesToolPlan(tools []json.RawMessage) *responsesToolPlan {
 					fn = nested
 				}
 				name := strings.TrimSpace(toolName(fn))
+				if name == internalWebFetchTool && isInternalWebFetchDeclaration(fn) {
+					desc := strings.TrimSpace(toolDescription(fn))
+					if desc == "" {
+						desc = internalWebFetchDescription
+					}
+					add(internalWebFetchTool, desc, internalWebFetchParameters(), false, toolOrigin{Name: internalWebFetchTool, Internal: true})
+					continue
+				}
 				add(name, strings.TrimSpace(toolDescription(fn)), toolParameters(fn), toolStrict(fn), toolOrigin{Name: name})
 			case "custom":
 				name := strings.TrimSpace(toolName(decl))
@@ -175,6 +192,66 @@ func internalWebSearchParameters() any {
 		"required":             []any{"query"},
 		"additionalProperties": false,
 	}
+}
+
+// internalWebFetchParameters is the desktop tool's batch-URL contract. The
+// standalone DeepSeek-compatible endpoint keeps its singular `url` parameter;
+// that is a different interface and is deliberately unchanged.
+func internalWebFetchParameters() any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"urls": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "1–100 absolute HTTP(S) URLs without embedded credentials. Batch useful URLs together; duplicates are read once.",
+			},
+		},
+		"required":             []any{"urls"},
+		"additionalProperties": false,
+	}
+}
+
+// isInternalWebFetchDeclaration requires the complete batch-URL schema the
+// desktop tool ships (see internal/prompts/data/desktop_tools.json): an object
+// whose only property is a non-empty array of strings named `urls`, required and
+// closed to extra properties. A caller's own function that happens to be named
+// web_fetch, or that carries additional arguments, stays caller-owned.
+func isInternalWebFetchDeclaration(fn map[string]any) bool {
+	params, ok := toolParameters(fn).(map[string]any)
+	if !ok {
+		return false
+	}
+	if kind, _ := params["type"].(string); kind != "object" {
+		return false
+	}
+	if extra, ok := params["additionalProperties"].(bool); !ok || extra {
+		return false
+	}
+	properties, ok := params["properties"].(map[string]any)
+	if !ok || len(properties) != 1 {
+		return false
+	}
+	urls, ok := properties["urls"].(map[string]any)
+	if !ok {
+		return false
+	}
+	if kind, _ := urls["type"].(string); kind != "array" {
+		return false
+	}
+	items, ok := urls["items"].(map[string]any)
+	if !ok {
+		return false
+	}
+	if kind, _ := items["type"].(string); kind != "string" {
+		return false
+	}
+	required, ok := params["required"].([]any)
+	if !ok || len(required) != 1 {
+		return false
+	}
+	name, _ := required[0].(string)
+	return name == "urls"
 }
 
 // hasInternalTools reports whether the request declared a tool the gateway

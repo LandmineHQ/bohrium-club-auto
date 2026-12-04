@@ -188,6 +188,10 @@ var errRegistry = map[string]errSpec{
 	"fetch_target_forbidden":     {OriginUpstream, StageUpstreamResponse, http.StatusForbidden, typeUpstreamError, "The requested web page refused access (HTTP 403)."},
 	"fetch_target_rate_limited":  {OriginUpstream, StageUpstreamResponse, http.StatusTooManyRequests, typeUpstreamError, "The requested web page rate limit was exceeded (HTTP 429)."},
 	"fetch_target_http_error":    {OriginUpstream, StageUpstreamResponse, http.StatusBadGateway, typeUpstreamError, "The requested web page returned an error status."},
+	// A gateway-executed tool call is answered inside the turn, where the target
+	// was chosen by the model rather than by the caller, so a blocked address is
+	// reported as a page-level failure instead of a caller-side rejection.
+	"fetch_blocked_url": {OriginUpstream, StageUpstreamResponse, http.StatusBadGateway, typeUpstreamError, "The requested web page is not a public HTTP(S) address that the fetch service may open."},
 
 	// ---- upstream: broken responses and streams --------------------------------
 	"upstream_invalid_response": {OriginUpstream, StageStream, http.StatusBadGateway, typeUpstreamError, publicMsgInvalidUpstreamResp},
@@ -324,6 +328,10 @@ func (e *GatewayError) PublicMessage() string {
 	}
 	return "[" + e.Origin + "] " + msg
 }
+
+// Error lets a classified failure travel through the ordinary error plumbing
+// (a spliced stream, an aggregation step) without losing its registry row.
+func (e *GatewayError) Error() string { return e.DetailText() }
 
 // DetailText returns the internal detail, falling back to the public message.
 func (e *GatewayError) DetailText() string {

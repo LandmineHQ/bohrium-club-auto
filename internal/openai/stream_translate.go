@@ -425,7 +425,13 @@ func streamChatToResponsesSSE(ctx context.Context, w http.ResponseWriter, body i
 		return failTurn(newInbandUpstreamError(inband.DetailText()), inband.publicDetail())
 	}
 	if err := sc.Err(); err != nil {
-		return failTurn(err, ErrorDetail{Message: publicMsgStreamInterrupted, Type: "server_error", Code: "stream_error"})
+		// A failure the turn's own loop classified keeps its registry row; an
+		// unclassified read fault stays a generic interrupted stream.
+		detail := ErrorDetail{Message: publicMsgStreamInterrupted, Type: "server_error", Code: "stream_error"}
+		if e := classifiedFailure(err); e != nil {
+			detail = e.publicDetail()
+		}
+		return failTurn(err, detail)
 	}
 
 	status := "completed"

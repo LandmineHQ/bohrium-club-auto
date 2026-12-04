@@ -88,10 +88,25 @@ func committedOrFreshJSON(committed bool) failFormat {
 	return failJSON
 }
 
+// classifiedFailure returns the registry row a typed failure carries. A failure
+// raised deep inside a spliced stream travels as an error value, and only this
+// extraction keeps the caller's envelope, the usage row, and the process log on
+// the same origin, stage, and code.
+func classifiedFailure(err error) *GatewayError {
+	var e *GatewayError
+	if errors.As(err, &e) {
+		return e
+	}
+	return nil
+}
+
 // streamFailure classifies a mid-stream read/aggregation failure.
 func streamFailure(ctx context.Context, err error) *GatewayError {
 	if ctx != nil && ctx.Err() != nil {
 		return newGatewayError("client_disconnected").WithDetail(ctx.Err().Error())
+	}
+	if e := classifiedFailure(err); e != nil {
+		return e
 	}
 	var inband *inbandUpstreamError
 	if errors.As(err, &inband) {
@@ -110,6 +125,9 @@ func streamFailure(ctx context.Context, err error) *GatewayError {
 func responseFailure(ctx context.Context, code string, err error) *GatewayError {
 	if ctx != nil && ctx.Err() != nil {
 		return newGatewayError("client_disconnected").WithDetail(ctx.Err().Error())
+	}
+	if e := classifiedFailure(err); e != nil {
+		return e
 	}
 	var inband *inbandUpstreamError
 	if errors.As(err, &inband) {
