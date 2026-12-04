@@ -2,10 +2,12 @@ package webfetch
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -32,10 +34,16 @@ type ErrorKind string
 const (
 	ErrorBlockedURL      ErrorKind = "blocked_url"
 	ErrorHTTPStatus      ErrorKind = "http_status"
-	ErrorUnsupportedType ErrorKind = "unsupported_content_type"
 	ErrorSizeLimit       ErrorKind = "size_limit"
 	ErrorParse           ErrorKind = "parse"
 	ErrorTransport       ErrorKind = "transport"
+	ErrorDNS             ErrorKind = "dns"
+	ErrorDNSTimeout      ErrorKind = "dns_timeout"
+	ErrorConnect         ErrorKind = "connect"
+	ErrorConnectTimeout  ErrorKind = "connect_timeout"
+	ErrorTLS             ErrorKind = "tls"
+	ErrorTimeout         ErrorKind = "timeout"
+	ErrorResponseRead    ErrorKind = "response_read"
 	ErrorRedirect        ErrorKind = "redirect"
 	ErrorRedirectLimit   ErrorKind = "redirect_limit"
 	ErrorCanceled        ErrorKind = "canceled"
@@ -59,10 +67,16 @@ func (e *FetchError) Error() string {
 	if e == nil {
 		return "web fetch failed"
 	}
+	msg := "web fetch " + string(e.Kind)
 	if e.StatusCode != 0 {
-		return fmt.Sprintf("web fetch %s (HTTP %d)", e.Kind, e.StatusCode)
+		msg = fmt.Sprintf("web fetch %s (HTTP %d)", e.Kind, e.StatusCode)
 	}
-	return fmt.Sprintf("web fetch %s", e.Kind)
+	// The wrapped cause is what an operator needs in the log and the evidence
+	// row: the kind names the stage, the cause names the specific fault.
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg
 }
 
 func (e *FetchError) Unwrap() error {
@@ -127,13 +141,13 @@ func fetch(ctx context.Context, fetcher Fetcher, rawURL string, cfg fetchConfig)
 			if reqErr != nil {
 				return Page{}, fetchErr(ErrorBlockedURL, nil, 0, nil, nil, reqErr)
 			}
-			req.Header.Set("Accept", "text/html,application/xhtml+xml,text/markdown,text/plain;q=0.9,*/*;q=0.1")
+			req.Header.Set("Accept", "text/html,application/xhtml+xml,application/json,text/markdown,text/plain;q=0.9,*/*;q=0.5")
 			resp, requestErr := fetcher.DoPublicURL(req)
 			if requestErr != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return Page{}, fetchErr(ErrorCanceled, nil, 0, nil, nil, ctxErr)
 				}
-				kind := ErrorTransport
+				kind := ClassifyTransport(requestErr)
 				if errors.Is(requestErr, chromehttp.ErrPublicFetchBlocked) {
 					kind = ErrorBlockedURL
 				}
@@ -208,18 +222,14 @@ func fetch(ctx context.Context, fetcher Fetcher, rawURL string, cfg fetchConfig)
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return Page{}, fetchErr(ErrorCanceled, headers, status, evidencePrefix(body), nil, ctxErr)
 			}
-			return Page{}, fetchErr(ErrorTransport, headers, status, evidencePrefix(body), nil, readErr)
+			return Page{}, fetchErr(ClassifyTransport(readErr), headers, status, evidencePrefix(body), nil, readErr)
 		}
 		if int64(len(body)) > cfg.maxBytes {
 			return Page{}, fetchErr(ErrorSizeLimit, headers, status, evidencePrefix(body), nil, fmt.Errorf("response exceeds %d bytes", cfg.maxBytes))
 		}
 		page, parseErr := extract(body, contentType, current)
 		if parseErr != nil {
-			kind := ErrorParse
-			if errors.Is(parseErr, errUnsupportedContentType) {
-				kind = ErrorUnsupportedType
-			}
-			return Page{}, fetchErr(kind, headers, status, evidencePrefix(body), nil, parseErr)
+			return Page{}, fetchErr(ErrorParse, headers, status, evidencePrefix(body), nil, parseErr)
 		}
 		return page, nil
 	}
@@ -327,8 +337,6 @@ func fetchErr(kind ErrorKind, headers http.Header, status int, body []byte, _ ht
 	return &FetchError{Kind: kind, StatusCode: status, Headers: boundedHeaders(headers), Body: evidencePrefix(body), Err: cause}
 }
 
-var errUnsupportedContentType = errors.New("unsupported response content type")
-
 // parseMediaType keeps content-type decoding centralized for extractor helpers.
 func parseMediaType(value string) (string, map[string]string, error) {
 	if strings.TrimSpace(value) == "" {
@@ -336,7 +344,64 @@ func parseMediaType(value string) (string, map[string]string, error) {
 	}
 	mediaType, params, err := mime.ParseMediaType(value)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil
 	}
 	return strings.ToLower(mediaType), params, nil
+}
+
+// ClassifyTransport names the transmission step that failed, using the typed
+// error chain rather than message text. The returned kind only selects a fixed
+// caller-facing sentence; the original error stays attached as evidence.
+func ClassifyTransport(err error) ErrorKind {
+	if err == nil {
+		return ErrorTransport
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ErrorTimeout
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		if dnsErr.Timeout() || dnsErr.IsTimeout {
+			return ErrorDNSTimeout
+		}
+		return ErrorDNS
+	}
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return ErrorTLS
+	}
+	var recordErr tls.RecordHeaderError
+	if errors.As(err, &recordErr) {
+		return ErrorTLS
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		if opErr.Op == "dial" {
+			if opErr.Timeout() {
+				return ErrorConnectTimeout
+			}
+			if isTLSOpError(opErr) {
+				return ErrorTLS
+			}
+			return ErrorConnect
+		}
+		if opErr.Timeout() {
+			return ErrorTimeout
+		}
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return ErrorTimeout
+	}
+	return ErrorTransport
+}
+
+// isTLSOpError recognises a TLS handshake failure that the transport wrapped in
+// a dial operation, where the underlying error is not a verification error.
+func isTLSOpError(opErr *net.OpError) bool {
+	if opErr == nil || opErr.Err == nil {
+		return false
+	}
+	msg := strings.ToLower(opErr.Err.Error())
+	return strings.Contains(msg, "tls") || strings.Contains(msg, "handshake") || strings.Contains(msg, "certificate")
 }

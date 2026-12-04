@@ -2,6 +2,7 @@ package webfetch
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	stdhtml "html"
@@ -12,39 +13,43 @@ import (
 	"unicode/utf8"
 )
 
+// extract renders a fetched response as readable content. The response
+// Content-Type is advisory only: the fetch contract returns the body of the
+// page that was asked for, and a JSON API, an RSS or XML feed, a source file,
+// and a plain-text document are all legitimate targets. Nothing is rejected
+// because of its media type, so a caller never has to guess which types the
+// gateway happens to allow.
 func extract(body []byte, contentType string, base *url.URL) (Page, error) {
-	mediaType, params, err := parseMediaType(contentType)
-	if err != nil {
-		return Page{}, fmt.Errorf("parse content type: %w", err)
+	mediaType, params := "", map[string]string(nil)
+	if declared, declaredParams, err := parseMediaType(contentType); err == nil {
+		mediaType, params = declared, declaredParams
 	}
 	if mediaType == "" {
-		detected := http.DetectContentType(bodyPrefix(body, 512))
-		mediaType, params, err = parseMediaType(detected)
-		if err != nil {
-			return Page{}, fmt.Errorf("sniff content type: %w", err)
-		}
-		// Content-Type-less responses are accepted only when the standard
-		// sniffer identifies ordinary HTML or plain text.
-		if mediaType != "text/html" && mediaType != "text/plain" {
-			return Page{}, errUnsupportedContentType
+		// Sniff only when the origin sent no usable type, and only to keep real
+		// HTML on the markup path.
+		if detected, detectedParams, err := parseMediaType(http.DetectContentType(bodyPrefix(body, 512))); err == nil {
+			mediaType, params = detected, detectedParams
 		}
 	}
-	if mediaType != "text/html" && mediaType != "application/xhtml+xml" && mediaType != "text/plain" && mediaType != "text/markdown" && mediaType != "text/x-markdown" && mediaType != "application/markdown" {
-		return Page{}, errUnsupportedContentType
-	}
-	decoded, err := decodeCharset(body, params["charset"])
-	if err != nil {
-		return Page{}, fmt.Errorf("decode response charset: %w", err)
-	}
-	switch mediaType {
-	case "text/html", "application/xhtml+xml":
+	decoded := decodeCharset(body, params["charset"])
+	switch {
+	case isHTMLMediaType(mediaType):
 		return htmlToMarkdown(decoded, base), nil
-	case "text/plain":
-		return Page{Content: normalizePlainText(decoded)}, nil
+	case isJSONMediaType(mediaType):
+		return Page{Title: markdownTitle(decoded), Content: normalizeJSON(decoded)}, nil
 	default:
 		content := normalizeMarkdown(decoded)
 		return Page{Title: markdownTitle(content), Content: content}, nil
 	}
+}
+
+func isHTMLMediaType(mediaType string) bool {
+	return mediaType == "text/html" || mediaType == "application/xhtml+xml"
+}
+
+func isJSONMediaType(mediaType string) bool {
+	return mediaType == "application/json" || mediaType == "text/json" ||
+		strings.HasSuffix(mediaType, "+json")
 }
 
 func bodyPrefix(body []byte, n int) []byte {
@@ -54,20 +59,34 @@ func bodyPrefix(body []byte, n int) []byte {
 	return body
 }
 
-func decodeCharset(body []byte, charset string) (string, error) {
+// decodeCharset converts the body to UTF-8. An unsupported or absent charset
+// must not fail a fetch that already received content, so undecodable bytes are
+// replaced instead of rejected.
+func decodeCharset(body []byte, charset string) string {
 	switch strings.ToLower(strings.TrimSpace(charset)) {
 	case "", "utf-8", "utf8":
-		return strings.ToValidUTF8(string(body), "�"), nil
-	case "us-ascii", "ascii":
-		for _, b := range body {
-			if b > 0x7f {
-				return "", errors.New("non-ASCII byte in US-ASCII response")
-			}
-		}
-		return string(body), nil
+		return strings.ToValidUTF8(string(body), "�")
 	default:
-		return "", fmt.Errorf("unsupported charset %q", charset)
+		return strings.ToValidUTF8(string(body), "�")
 	}
+}
+
+// normalizeJSON keeps a JSON document readable in Markdown output by indenting
+// it. The document is left untouched when it is not valid JSON, so a truncated
+// or streaming payload still reaches the caller verbatim.
+func normalizeJSON(s string) string {
+	s = normalizeMarkdown(s)
+	if s == "" || len(s) > 1<<20 {
+		return s
+	}
+	var indented bytes.Buffer
+	if err := json.Indent(&indented, []byte(s), "", "  "); err != nil {
+		return s
+	}
+	if indented.Len() > maxMarkdownOutputBytes {
+		return s
+	}
+	return strings.TrimSpace(indented.String())
 }
 
 func normalizePlainText(s string) string {

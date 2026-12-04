@@ -372,22 +372,19 @@ func (g *Gateway) handleDeepSeekFetch(w http.ResponseWriter, r *http.Request) {
 	fetchCtx, cancel := context.WithTimeout(ctx, webFetchTimeout)
 	defer cancel()
 	// A page fetch sends nothing until the whole document is parsed, so the
-	// caller and every intermediary would see a silent connection; keep it alive
-	// exactly as the image and search paths do.
-	preKA := startPreHeaderKeepalive(fetchCtx, w, false, "", g.preHeaderKeepaliveDelay(), g.keepaliveInterval())
+	// caller and every intermediary would see a silent connection. A 1xx
+	// informational response keeps that connection alive without committing
+	// the final status, so a DNS, connection, TLS, or timeout failure can still
+	// be reported with its own status instead of inside a 200 body.
+	preKA := startFetchKeepalive(fetchCtx, w, g.preHeaderKeepaliveDelay(), g.keepaliveInterval())
 	// A recovered panic in the fetch must not leave the keepalive writing while
 	// the recovery handler writes its own response.
 	defer preKA.Stop()
 	page, status, err := webPageFetchFunc(fetchCtx, g.mgr.WebHTTPClient(), input.URL)
-	headersCommitted := preKA.Stop()
-	if headersCommitted {
-		if sc := scopeFrom(ctx); sc != nil {
-			sc.markKeepaliveCommitted()
-		}
-	}
+	preKA.Stop()
 	if err != nil {
 		if ctx.Err() != nil {
-			g.fail(w, ctx, newGatewayError("client_disconnected").WithDetail(ctx.Err().Error()), failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
+			g.fail(w, ctx, newGatewayError("client_disconnected").WithDetail(ctx.Err().Error()), failOptions{})
 			return
 		}
 		var httpErr *webFetchHTTPError
@@ -396,31 +393,14 @@ func (g *Gateway) handleDeepSeekFetch(w http.ResponseWriter, r *http.Request) {
 			if sc := scopeFrom(ctx); sc != nil {
 				sc.captureUpstreamResponse(response, httpErr.Body)
 			}
-			if !headersCommitted {
-				copyNativeResponseHeaders(w, httpErr.Header)
-			}
-			g.fail(w, ctx, classifyWebFetchHTTPError(httpErr), failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
-			return
+			copyNativeResponseHeaders(w, httpErr.Header)
 		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			g.fail(w, ctx, newGatewayError("upstream_timeout").WithDetail(err.Error()), failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
-			return
-		}
-		var fetchErr *GatewayError
-		switch webfetch.ErrorKindOf(err) {
-		case webfetch.ErrorBlockedURL:
-			fetchErr = newGatewayError("search_invalid_request").WithParam("url").WithDetail(err.Error())
-		case webfetch.ErrorUnsupportedType, webfetch.ErrorSizeLimit, webfetch.ErrorParse, webfetch.ErrorRedirect, webfetch.ErrorRedirectLimit:
-			fetchErr = newGatewayError("invalid_upstream_response").WithDetail(err.Error())
-		default:
-			fetchErr = classifyTransportError(err)
-		}
-		g.fail(w, ctx, fetchErr, failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
+		g.fail(w, ctx, fetchErrorFor(err), failOptions{})
 		return
 	}
 	body, err := json.Marshal(page)
 	if err != nil {
-		g.fail(w, ctx, newGatewayError("marshal_error").WithDetail(err.Error()), failOptions{Format: nativeFailureFormat(ctx, headersCommitted)})
+		g.fail(w, ctx, newGatewayError("marshal_error").WithDetail(err.Error()), failOptions{})
 		return
 	}
 	keyID, keyName := apiKeyIdentityFromCtx(ctx)
@@ -429,44 +409,11 @@ func (g *Gateway) handleDeepSeekFetch(w http.ResponseWriter, r *http.Request) {
 		tel = sc.tel
 	}
 	g.record(scopeFrom(ctx), buildLogEntry(keyID, keyName, "/v1/tools/fetch", "tools/fetch", model, nil, false, status, requestStart(ctx), 0, UsageMetrics{}, "", tel))
-	if headersCommitted {
-		// The keepalive already sent 200 and the JSON content type; the body
-		// continues the same document after its leading whitespace.
-		_, _ = w.Write(body)
-		flushWriter(w)
-		return
-	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
-}
-
-func classifyWebFetchHTTPError(fetchErr *webFetchHTTPError) *GatewayError {
-	if fetchErr == nil {
-		return newGatewayError("search_failed")
-	}
-	upstream := UpstreamFailure{Status: fetchErr.Status, RequestID: safeUpstreamRequestID(fetchErr.Header.Get("x-request-id"))}
-	var e *GatewayError
-	switch {
-	case fetchErr.Status == http.StatusNotFound || fetchErr.Status == http.StatusGone:
-		e = newGatewayError("not_found")
-	case fetchErr.Status == http.StatusRequestTimeout || fetchErr.Status == http.StatusGatewayTimeout:
-		e = newGatewayError("upstream_timeout")
-	case fetchErr.Status == http.StatusTooManyRequests:
-		e = newGatewayError("upstream_rate_limited")
-	case fetchErr.Status >= 500 && fetchErr.Status <= 599:
-		e = newGatewayError("upstream_error")
-	default:
-		// A target page's 401/402/403/other 4xx is not an API-key, account,
-		// model, or billing failure for this gateway. Keep it as a generic
-		// fetch-service error while retaining its status for diagnostics.
-		e = newGatewayError("search_failed")
-	}
-	if e.Upstream == nil {
-		e.WithUpstream(upstream)
-	}
-	return e
+	flushWriter(w)
 }
 
 type requestBodyReadError struct{ err error }

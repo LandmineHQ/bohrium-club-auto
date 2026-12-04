@@ -168,6 +168,27 @@ var errRegistry = map[string]errSpec{
 	"search_provider_error":      {OriginUpstream, StageUpstreamResponse, http.StatusBadGateway, typeUpstreamError, "Search provider is temporarily unavailable; please retry shortly."},
 	"search_failed":              {OriginUpstream, StageUpstreamResponse, http.StatusBadGateway, typeUpstreamError, "Search request failed; please retry shortly."},
 
+	// ---- upstream: web fetch (POST /v1/tools/fetch) ---------------------------
+	// These name the transport step that failed so a caller can tell a DNS
+	// problem from a dead host, a TLS fault, or a slow page. Each message is a
+	// fixed sentence: the original error carries the target host and never
+	// reaches the caller.
+	"fetch_dns_failed":           {OriginUpstream, StageTransport, http.StatusBadGateway, typeUpstreamError, "Could not resolve the host of the requested web page."},
+	"fetch_dns_timeout":          {OriginUpstream, StageTransport, http.StatusGatewayTimeout, typeUpstreamError, "Timed out while resolving the host of the requested web page."},
+	"fetch_connect_failed":       {OriginUpstream, StageTransport, http.StatusBadGateway, typeUpstreamError, "Could not connect to the requested web page."},
+	"fetch_connect_timeout":      {OriginUpstream, StageTransport, http.StatusGatewayTimeout, typeUpstreamError, "Timed out while connecting to the requested web page."},
+	"fetch_tls_failed":           {OriginUpstream, StageTransport, http.StatusBadGateway, typeUpstreamError, "TLS handshake with the requested web page failed."},
+	"fetch_timeout":              {OriginUpstream, StageTransport, http.StatusGatewayTimeout, typeUpstreamError, "The requested web page did not respond in time."},
+	"fetch_response_read_failed": {OriginUpstream, StageTransport, http.StatusBadGateway, typeUpstreamError, "Reading the response of the requested web page failed."},
+	"fetch_response_too_large":   {OriginUpstream, StageUpstreamResponse, http.StatusBadGateway, typeUpstreamError, "The requested web page response exceeded the 4 MiB fetch limit."},
+	"fetch_unreadable_response":  {OriginUpstream, StageUpstreamResponse, http.StatusBadGateway, typeUpstreamError, "The requested web page response could not be read as text or Markdown."},
+	"fetch_invalid_redirect":     {OriginUpstream, StageUpstreamResponse, http.StatusBadGateway, typeUpstreamError, "The requested web page redirected to an invalid or unsupported location."},
+	"fetch_redirect_limit":       {OriginUpstream, StageUpstreamResponse, http.StatusBadGateway, typeUpstreamError, "The requested web page redirected too many times."},
+	"fetch_target_not_found":     {OriginUpstream, StageUpstreamResponse, http.StatusNotFound, typeUpstreamError, "The requested web page was not found (HTTP 404)."},
+	"fetch_target_forbidden":     {OriginUpstream, StageUpstreamResponse, http.StatusForbidden, typeUpstreamError, "The requested web page refused access (HTTP 403)."},
+	"fetch_target_rate_limited":  {OriginUpstream, StageUpstreamResponse, http.StatusTooManyRequests, typeUpstreamError, "The requested web page rate limit was exceeded (HTTP 429)."},
+	"fetch_target_http_error":    {OriginUpstream, StageUpstreamResponse, http.StatusBadGateway, typeUpstreamError, "The requested web page returned an error status."},
+
 	// ---- upstream: broken responses and streams --------------------------------
 	"upstream_invalid_response": {OriginUpstream, StageStream, http.StatusBadGateway, typeUpstreamError, publicMsgInvalidUpstreamResp},
 	"invalid_upstream_response": {OriginUpstream, StageStream, http.StatusBadGateway, typeUpstreamError, publicMsgInvalidUpstreamResp},

@@ -71,9 +71,9 @@ func TestClassifyWebFetchHTTPErrorDoesNotTreatTarget402AsBilling(t *testing.T) {
 		status int
 		code   string
 	}{
-		{http.StatusPaymentRequired, "search_failed"},
-		{http.StatusNotFound, "not_found"},
-		{http.StatusTooManyRequests, "upstream_rate_limited"},
+		{http.StatusPaymentRequired, "fetch_target_http_error"},
+		{http.StatusNotFound, "fetch_target_not_found"},
+		{http.StatusTooManyRequests, "fetch_target_rate_limited"},
 	} {
 		t.Run(http.StatusText(tc.status), func(t *testing.T) {
 			err := classifyWebFetchHTTPError(&webFetchHTTPError{Status: tc.status, Header: make(http.Header)})
@@ -107,8 +107,14 @@ func TestClassifyWebFetchHTTPErrorDoesNotTreatTargetBodyAsGatewayError(t *testin
 		Body:   []byte(`{"error":{"code":"insufficient_balance","message":"rate_limit"}}`),
 	}
 	got := classifyWebFetchHTTPError(fetchErr)
-	if got.Code != "upstream_error" || got.Status != http.StatusBadGateway || got.UpstreamStatus() != http.StatusInternalServerError {
+	if got.Code != "fetch_target_http_error" || got.Status != http.StatusBadGateway || got.UpstreamStatus() != http.StatusInternalServerError {
 		t.Fatalf("third-party status/body misclassified: %+v", got)
+	}
+	if got.Message != "The requested web page returned HTTP 500." {
+		t.Fatalf("message = %q", got.Message)
+	}
+	if strings.Contains(got.Message, "insufficient_balance") || strings.Contains(got.Message, "rate_limit") {
+		t.Fatalf("target body leaked into the message: %q", got.Message)
 	}
 }
 

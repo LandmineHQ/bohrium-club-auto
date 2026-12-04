@@ -164,21 +164,76 @@ func TestFetchBoundsRedirectsAndValidatesTargets(t *testing.T) {
 	}
 }
 
-func TestFetchSizeAndUnsupportedContentTypeErrors(t *testing.T) {
-	fetcher := &fakeFetcher{t: t, responses: []responseSpec{{status: http.StatusOK, header: http.Header{"Content-Type": {"text/plain"}}, body: "12345"}}}
-	_, err := fetch(context.Background(), fetcher, "https://example.test/", testConfig(4, 1))
-	if err == nil || ErrorKindOf(err) != ErrorSizeLimit {
-		t.Fatalf("size error = %v", err)
+func TestFetchAcceptsAnyContentType(t *testing.T) {
+	cases := []struct {
+		name        string
+		contentType string
+		body        string
+		wantTitle   string
+		wantContent []string
+	}{
+		{"json api", "application/json", `{"results":[{"doi":"10.1017/jog.2025.10056"}]}`, "", []string{"\"results\"", "10.1017/jog.2025.10056"}},
+		{"json with charset", "application/json; charset=utf-8", `{"title":"nested"}`, "", []string{"\"title\"", "nested"}},
+		{"json error document", "application/problem+json", `{"error":{"code":"rate_limited"}}`, "", []string{"\"error\"", "rate_limited"}},
+		{"rss feed", "application/rss+xml", `<?xml version="1.0"?><rss><channel><title>Feed</title></channel></rss>`, "", []string{"<rss>", "Feed"}},
+		{"xml", "text/xml", `<?xml version="1.0"?><works><title>Paper</title></works>`, "", []string{"<works>", "Paper"}},
+		{"source file", "application/x-rust", "pub fn main() {}\npub fn other() {}", "", []string{"pub fn main()"}},
+		{"octet stream", "application/octet-stream", "plain payload", "", []string{"plain payload"}},
+		{"docx container", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "PK\x03\x04zip-ish", "", []string{"PK"}},
+		{"missing content type text", "", "just text", "", []string{"just text"}},
 	}
-	var sizeErr *FetchError
-	if !errors.As(err, &sizeErr) || len(sizeErr.Body) > maxEvidenceBodyBytes {
-		t.Fatalf("size evidence not bounded: %#v", sizeErr)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := make(http.Header)
+			if tc.contentType != "" {
+				headers.Set("Content-Type", tc.contentType)
+			}
+			fetcher := &fakeFetcher{t: t, responses: []responseSpec{{status: http.StatusOK, header: headers, body: tc.body}}}
+			page, err := fetch(context.Background(), fetcher, "https://example.test/page", testConfig(1<<20, 1))
+			if err != nil {
+				t.Fatalf("fetch: %v", err)
+			}
+			if page.Title != tc.wantTitle {
+				t.Fatalf("title = %q, want %q", page.Title, tc.wantTitle)
+			}
+			for _, want := range tc.wantContent {
+				if !strings.Contains(page.Content, want) {
+					t.Fatalf("content %q missing %q", page.Content, want)
+				}
+			}
+		})
+	}
+}
+
+func TestFetchAcceptsHTMLAndJSONTitle(t *testing.T) {
+	html := `<!doctype html><html><head><title>Article</title></head><body><article><h1>Heading</h1><p>Body text.</p></article></body></html>`
+	fetcher := &fakeFetcher{t: t, responses: []responseSpec{{status: http.StatusOK, header: http.Header{"Content-Type": {"text/html"}}, body: html}}}
+	page, err := fetch(context.Background(), fetcher, "https://example.test/page", testConfig(1<<20, 1))
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if page.Title != "Article" || !strings.Contains(page.Content, "# Heading") || !strings.Contains(page.Content, "Body text.") {
+		t.Fatalf("page = %#v", page)
 	}
 
-	fetcher = &fakeFetcher{t: t, responses: []responseSpec{{status: http.StatusOK, header: http.Header{"Content-Type": {"application/json"}}, body: `{"private":true}`}}}
-	_, err = fetch(context.Background(), fetcher, "https://example.test/", testConfig(100, 1))
-	if err == nil || ErrorKindOf(err) != ErrorUnsupportedType {
-		t.Fatalf("unsupported type error = %v", err)
+	fetcher = &fakeFetcher{t: t, responses: []responseSpec{{status: http.StatusOK, header: http.Header{"Content-Type": {"application/json"}}, body: `{"title":"API title","content":"body"}`}}}
+	page, err = fetch(context.Background(), fetcher, "https://example.test/api", testConfig(1<<20, 1))
+	if err != nil {
+		t.Fatalf("json fetch: %v", err)
+	}
+	if !strings.Contains(page.Content, "\"title\"") || !strings.Contains(page.Content, "API title") || page.Content == "" {
+		t.Fatalf("json page = %#v", page)
+	}
+}
+
+func TestFetchKeepsInvalidUTF8Safe(t *testing.T) {
+	fetcher := &fakeFetcher{t: t, responses: []responseSpec{{status: http.StatusOK, header: http.Header{"Content-Type": {"application/octet-stream"}}, body: "caf\xe9"}}}
+	page, err := fetch(context.Background(), fetcher, "https://example.test/binary", testConfig(1<<20, 1))
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if !strings.Contains(page.Content, "caf") {
+		t.Fatalf("page = %#v", page)
 	}
 }
 
@@ -234,9 +289,14 @@ func mustURL(t *testing.T, raw string) *url.URL {
 	return u
 }
 
-func TestExtractRejectsUnsupportedCharsetAsParseError(t *testing.T) {
-	page, err := extract([]byte("hello"), "text/plain; charset=windows-1252", nil)
-	if err == nil || ErrorKindOf(err) != "" || page.Content != "" {
-		t.Fatalf("extract = %#v, %v", page, err)
+func TestFetchBoundsResponseSize(t *testing.T) {
+	fetcher := &fakeFetcher{t: t, responses: []responseSpec{{status: http.StatusOK, header: http.Header{"Content-Type": {"text/plain"}}, body: "12345"}}}
+	_, err := fetch(context.Background(), fetcher, "https://example.test/", testConfig(4, 1))
+	if err == nil || ErrorKindOf(err) != ErrorSizeLimit {
+		t.Fatalf("size error = %v", err)
+	}
+	var sizeErr *FetchError
+	if !errors.As(err, &sizeErr) || len(sizeErr.Body) > maxEvidenceBodyBytes {
+		t.Fatalf("size evidence not bounded: %#v", sizeErr)
 	}
 }
