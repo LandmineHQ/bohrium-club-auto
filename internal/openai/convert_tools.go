@@ -2,7 +2,99 @@ package openai
 
 import (
 	"encoding/json"
+	"math"
 )
+
+// schemaTypeNames maps the compact numeric type tags some clients put in a tool
+// schema onto the JSON Schema type names the upstream validates. The tags follow
+// the client's internal schema enum (1 string, 2 number, 3 integer, 4 boolean,
+// 5 array, 6 object); forwarding one verbatim makes the upstream reject the
+// whole request with `... /properties/<field>/type: 3 is not valid`.
+var schemaTypeNames = map[int64]string{
+	1: "string",
+	2: "number",
+	3: "integer",
+	4: "boolean",
+	5: "array",
+	6: "object",
+}
+
+// normalizeToolSchema rewrites a tool parameter schema into the JSON Schema
+// dialect the upstream validates. Only `type` values carrying a numeric enum tag
+// are rewritten; standard type names, union type arrays, and every other keyword
+// are preserved. The input is never modified: maps and slices are copied because
+// a request's decoded tools are also read by the caller-side projection.
+func normalizeToolSchema(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, item := range v {
+			if k == "type" {
+				if name, ok := schemaTypeName(item); ok {
+					out[k] = name
+					continue
+				}
+				// A union type carries its members as bare values, so each one
+				// is translated without needing its own `type` key.
+				if members, ok := item.([]any); ok {
+					out[k] = normalizeSchemaTypeUnion(members)
+					continue
+				}
+			}
+			out[k] = normalizeToolSchema(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = normalizeToolSchema(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+// normalizeSchemaTypeUnion translates the members of a union `type` array while
+// leaving every member the enum does not name untouched.
+func normalizeSchemaTypeUnion(members []any) []any {
+	out := make([]any, len(members))
+	for i, member := range members {
+		if name, ok := schemaTypeName(member); ok {
+			out[i] = name
+			continue
+		}
+		out[i] = normalizeToolSchema(member)
+	}
+	return out
+}
+
+// schemaTypeName resolves one numeric enum tag, accepting only integral values
+// that name a known JSON Schema type.
+func schemaTypeName(value any) (string, bool) {
+	var tag int64
+	switch t := value.(type) {
+	case float64:
+		if math.IsNaN(t) || math.IsInf(t, 0) || t != math.Trunc(t) || t < math.MinInt64 || t > math.MaxInt64 {
+			return "", false
+		}
+		tag = int64(t)
+	case int:
+		tag = int64(t)
+	case int64:
+		tag = t
+	case json.Number:
+		parsed, err := t.Int64()
+		if err != nil {
+			return "", false
+		}
+		tag = parsed
+	default:
+		return "", false
+	}
+	name, ok := schemaTypeNames[tag]
+	return name, ok
+}
 
 func normalizeChatTools(tools []json.RawMessage, legacyFuncs []json.RawMessage) []any {
 	out := make([]any, 0, len(tools)+len(legacyFuncs))
@@ -18,6 +110,9 @@ func normalizeChatTools(tools []json.RawMessage, legacyFuncs []json.RawMessage) 
 				if _, hasStrict := fn["strict"]; !hasStrict {
 					fn["strict"] = false // Mirrors brain.mjs convertTools$2 default strict: false
 				}
+				if params, hasParams := fn["parameters"]; hasParams && params != nil {
+					fn["parameters"] = normalizeToolSchema(params)
+				}
 			}
 			out = append(out, m)
 		}
@@ -27,6 +122,9 @@ func normalizeChatTools(tools []json.RawMessage, legacyFuncs []json.RawMessage) 
 		if json.Unmarshal(raw, &fn) == nil && fn != nil {
 			if _, hasStrict := fn["strict"]; !hasStrict {
 				fn["strict"] = false
+			}
+			if params, hasParams := fn["parameters"]; hasParams && params != nil {
+				fn["parameters"] = normalizeToolSchema(params)
 			}
 			out = append(out, map[string]any{
 				"type":     "function",

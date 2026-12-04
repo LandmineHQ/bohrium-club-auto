@@ -443,7 +443,7 @@ func toolDescription(obj map[string]any) string {
 
 func toolParameters(obj map[string]any) any {
 	if params, ok := obj["parameters"]; ok && params != nil {
-		return params
+		return normalizeToolSchema(params)
 	}
 	return map[string]any{"type": "object", "properties": map[string]any{}}
 }
