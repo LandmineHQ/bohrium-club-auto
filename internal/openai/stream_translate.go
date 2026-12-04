@@ -220,6 +220,10 @@ func streamChatToResponsesSSE(ctx context.Context, w http.ResponseWriter, body i
 	var usage UsageMetrics
 	var respUsage *ResponsesUsage
 	finishReason := "stop"
+	// inband records a failure the upstream reported inside its 200 stream. Such a
+	// turn must fail; completing it would hand the caller an empty answer as if the
+	// model had finished.
+	var inband *GatewayError
 
 	sc := newSSEScanner(body)
 	for sc.Scan() {
@@ -240,6 +244,12 @@ func streamChatToResponsesSSE(ctx context.Context, w http.ResponseWriter, body i
 			respUsage = responsesUsageFromChat(chunk.Usage)
 		}
 		if len(chunk.Choices) == 0 {
+			// A chunk without choices is either usage-only or an error object the
+			// upstream could only report in band.
+			if classified, isErr := parseInlineChatError(data); isErr {
+				inband = classified
+				break
+			}
 			continue
 		}
 		ch := chunk.Choices[0]
@@ -400,12 +410,22 @@ func streamChatToResponsesSSE(ctx context.Context, w http.ResponseWriter, body i
 		}
 	}
 
-	if err := sc.Err(); err != nil {
+	// failTurn reports the terminal failure event and hands the cause back so the
+	// caller records the same failure instead of a completed turn.
+	failTurn := func(cause error, detail ErrorDetail) (*ResponseObject, UsageMetrics, error) {
 		failedAt := time.Now().UTC().Unix()
 		failedResp := buildResponseEnvelope(respID, modelID, now, &failedAt, "failed", nil, completedOutputs, respUsage, req)
-		failedResp.Error = &ErrorDetail{Message: publicMsgStreamInterrupted, Type: "server_error", Code: "stream_error"}
+		failedResp.Error = &detail
 		sendEv("response.failed", map[string]any{"response": failedResp})
-		return failedResp, usage, err
+		return failedResp, usage, cause
+	}
+
+	if inband != nil {
+		// The upstream answered 200 and then reported the failure in band.
+		return failTurn(newInbandUpstreamError(inband.DetailText()), inband.publicDetail())
+	}
+	if err := sc.Err(); err != nil {
+		return failTurn(err, ErrorDetail{Message: publicMsgStreamInterrupted, Type: "server_error", Code: "stream_error"})
 	}
 
 	status := "completed"
