@@ -65,11 +65,11 @@
 
 - **参数错误自描述（search / fetch / 生图 / 编辑）**：这四类非文本服务的字段契约固定，因此结构性参数被拒时除 `param` 与 `code` 外，`message` 会给出**合法取值或替代方案**，使调用方（含大模型）无需查阅文档即可改正后重试。约定如下：
   - `code = "invalid_request_parameter"`：字段存在但取值/类型/范围/格式不合法，消息给出范围与示例，例如 `"count" must be an integer from 1 to 50 (received 99); the search backend returns at most 10 results per call.`
-  - `code = "unsupported_parameter"`：该端点不接受此字段或不支持该取值，消息给出替代方案，例如 `"size" must be "auto": this deployment always renders at the model's default size. Describe the desired aspect ratio in "prompt" instead of a pixel size.`
+  - `code = "unsupported_parameter"`：该端点不接受此字段或不支持该取值，消息给出替代方案，例如 `"background" must be "auto" or "opaque": transparent output needs an alpha-capable encoder this deployment does not run.`
   - `code = "missing_required_parameter"`：必填字段缺失（键不存在），消息给出最小可用形状，例如 `"images" is required for image edits: an array of 1-5 objects shaped {"image_url":"data:image/png;base64,..."}.`
   - 未知字段会整体列出该端点接受的参数集合，例如 `Unsupported parameter "seed" for /v1/tools/search; accepted parameters: query, count, need_content, localization, ori_question. Remove it or replace it with an accepted one.`
   - 回显的字段名与取值长度受限（≤64 / 32 字符并去除控制字符），单个请求无法用超长参数名放大响应或日志。
-  - 各字段的合法取值见下文「搜索与网页抓取」「同步图像生成」「同步图像编辑」小节。图像端点仅在该请求的字段集合、类型与 JSON 形状都合法时，才按 `prompt → model → n → size → quality → background → output_format → response_format` 报告首个取值错误；未知字段、类型错误与 `null` 会先于取值校验返回。工具端点的顺序为未知字段（字典序）→ 类型错误 → 必填 → `query → count → localization → ori_question`。
+  - 各字段的合法取值见下文「搜索与网页抓取」「同步图像生成」「同步图像编辑」小节。图像端点仅在该请求的字段集合、类型与 JSON 形状都合法时，才按 `prompt → model → n → size → quality → complexity → background → output_format → response_format → input_fidelity → moderation → output_compression → partial_images` 报告首个取值错误；未知字段、类型错误与 `null` 会先于取值校验返回。工具端点的顺序为未知字段（字典序）→ 类型错误 → 必填 → `query → count → localization → ori_question`。
   - 该自描述只覆盖**结构性**参数错误；抓取目标的公网限制（SSRF 拦截）、multipart 体破损、字段超长等运行时限制仍返回固定文案。
 - **脱敏边界不变**：上游 URL、主机、IP、端口、服务品牌词与原始报文仍不会出现在对客响应中；上游 4xx 也一律使用固定文案，原始原因只写入服务端用量记录。
 - **失败取证**：失败请求按 `gateway.errorCapture` 策略留存证据（默认 `full`），包含入站请求结构摘要与脱敏后的请求体、发往上游的载荷摘要、上游响应原文（截断 16 KiB）、以及多次故障转移的完整失败链路；单次失败的证据总量受 `gateway.errorCaptureMaxBytes`（默认 256 KiB）约束，图片与内联二进制（data URI、`b64_json`、`file_data`、`source.data` 等）会被替换为 `[image: <mime> <bytes>]` / `[binary: <bytes>]` 摘要，查询串中的凭据参数同样被替换，`Authorization` 永不落库。记录保存在 SQLite `gateway_error_events` 表（最多 20000 行），按 `gateway.errorCaptureRetentionDays`（默认 14 天）清理，可通过控制台「详细使用记录」详情面板或 `GET /api/gateway/analytics/error/{requestId}` 查看。
@@ -120,8 +120,8 @@ Bohrium 上游对不同模型限定了原生端点：
 | `GET` | `/v1/user/balance` | CC Switch 通用余额接口；Token 限额下以 `TOKEN` 为单位返回累计与当日额度取小后的有效剩余，光子限额与未设限额的 Key 默认返回 `PHOTON`，设置 `gateway.balanceCurrency: "CNY"` 后返回折算余额（默认 100 光子 = 1 元），光子明细仍由 `photon_limit`/`photon_used`/`photon_remaining` 给出 |
 | `POST` | `/v1/chat/completions` | 完整 Chat Completions（SSE/非流式、工具调用、`reasoning_effort`、多模态图像、`response_format`） |
 | `POST` | `/v1/responses` | 完整 Responses API（SSE/非流式、`instructions`、`input` 项数组、工具调用、推理、视觉、`previous_response_id`） |
-| `POST` | `/v1/images/generations` | 同步 Base64 生图（`gpt-image-2.5-flare` / `gpt-image-2.5-sunburst`，`n=1`、`size=auto`，不含 URL 托管） |
-| `POST` | `/v1/images/edits` | 同步 Base64 图像编辑（OpenAI `multipart/form-data` 或桌面客户端 JSON `images[].image_url`，1–5 张参考图） |
+| `POST` | `/v1/images/generations` | 同步 Base64 生图（`gpt-image-2.5-flare` / `gpt-image-2.5-sunburst`；完整 OpenAI 字段归一化，`n=1`，`response_format:url` 返回内联 data URL） |
+| `POST` | `/v1/images/edits` | 同步 Base64 图像编辑（OpenAI `multipart/form-data` 或 JSON，兼容 `image`/`images`/`mask`，1–5 张参考图） |
 | `POST` | `/v1/tools/search` | DeepSeek 风格 JSON 网页搜索，支持查询操作符与可选正文抓取 |
 | `POST` | `/v1/tools/fetch` | 抓取单个公网网页并返回标题与 Markdown 正文 |
 | `GET` | `/v1/responses/{id}` | 获取已存储的响应对象 |
@@ -143,16 +143,25 @@ curl http://127.0.0.1:8788/v1/images/generations \
 
 返回 `{created, data:[{b64_json,...}], ...}`；Base64 解码后由调用方保存，网关不在服务端落盘或合成水印。
 
-| 参数 | 范围 / 默认值 |
-| --- | --- |
-| `prompt` | 必填非空字符串，画幅比例可在提示词中描述 |
-| `model` | 默认 `gpt-image-2.5-flare`；精细档 `gpt-image-2.5-sunburst`；兼容别名 `standard` / `fine` |
-| `n` / `size` / `background` | 仅支持 `1` / `auto` / `auto`，其它取值返回 `400` |
-| `quality` | `low` / `medium`（默认）/ `high` / `auto`；兼容旧值 `standard`→`medium`、`hd`→`high` |
-| `output_format` | `png`（默认）/ `jpeg` |
-| `response_format` | 仅支持 `b64_json`（默认）；`url` 返回 `400` |
+| 参数 | 范围 / 默认值 | 处理方式 |
+| --- | --- | --- |
+| `prompt` | 必填非空字符串，≤ 32000 字符 | 上行；合成指令追加在其后 |
+| `model` | 默认 `gpt-image-2.5-flare`；精细档 `gpt-image-2.5-sunburst` | 上行；兼容 `standard`/`fine`/`gpt-image-2` 与 `-2026-09-08` 快照 |
+| `n` | 仅 `1`（默认） | 上行；`n>1` 返回 `unsupported_parameter` |
+| `quality` | `low` / `medium`（默认）/ `high` / `auto`；别名 `standard`→`medium`、`hd`→`high` | 上行；`xhigh`/`max` 返回 `invalid_image_request` |
+| `size` | `auto`（默认）或 `WIDTHxHEIGHT` | **提示词引导**：16 的倍数、宽 1024–3840、高 512–3840、面积 1024×1024–3840×2160、比例 1:3–3:1；上行仍为 `auto` |
+| `complexity` | `low` / `medium`（默认）/ `high` / `auto` | **提示词引导**：`low`/`high` 追加 `Composition:` 段，不欺骗为上游原生参数 |
+| `background` | `auto`（默认）/ `opaque` | 上行恒为 `auto`；`transparent` 返回 `unsupported_parameter` |
+| `output_format` | `png`（默认）/ `jpeg` | 上行；`webp`/`gif`/`svg` 返回 `unsupported_parameter`；响应中的 `output_format` 由返回字节的魔数派生，绝不声明与图片不符的格式 |
+| `response_format` | `b64_json`（默认）/ `url` | `url` 返回 `data:image/<嗅探类型>;base64,` 内联 URL，不提供托管链接 |
+| `input_fidelity` | `low`（默认）/ `high` | **仅编辑**：`high` 追加保留源图身份与细节的指令；不上行 |
+| `moderation` | `auto`（默认）/ `low` | 接受但无副作用：不改变上游审核，也不转发 |
+| `output_compression` | 0–100（默认 0） | 接受但无副作用：本部署不做本地重编码或压缩 |
+| `partial_images` | 仅 `0`（默认） | `>0` 返回 `unsupported_parameter`：响应为单次同步 JSON，无增量帧 |
+| `stream` | 仅 `false`（默认） | `true` 返回 `unsupported_parameter` |
+| `user` / `safety_identifier` | 分别 ≤ 256 / 64 字符 | 接受但不转发；超长返回 `invalid_image_request` |
 
-未知字段与显式 `null` 返回 `400`；`n` 在 1–10 之外返回 `invalid_image_request`，`n=2–10`、自定义像素尺寸、`background` 非 `auto`、`output_format` 为 `webp`/`gif`、`response_format=url`、`stream=true` 与 `mask`/`markup` 等当前无法兑现的取值返回 `400`（`unsupported_parameter`），不做静默降级。`stream=false`、`user`、`safety_identifier` 可被接受但不产生副作用。该接口遵循独立 JSON Images 协议，不从文本模型目录校验，也不调用文本模型的 `preflight`。整体超时 300 秒，不跟随重定向。
+未知字段与显式 `null` 返回 `400`，同一对象内重复出现同一键也返回 `400`（不采用「后者覆盖前者」）。生成端点特有的 `style`、`reference`、`mask`、`markup`、`frame_count`、`frame_duration_ms`、`svg` 与 `file_id` 均返回 `unsupported_parameter` 并说明替代方式：`style` 是已退役的 DALL·E 参数、帧参数只适用于 GIF、本部署只输出单张 PNG/JPEG、没有 Files API。`size` 与 `complexity` 不会改变上游像素或渲染引擎，只把构图要求写进提示词；响应里的 `size` / `quality` **只在向上游报告时输出**，未报告时省略该字段——`size` 根本不随上行（原生载荷固定为 `auto`），回显请求值等于陈述未被验证的渲染事实。响应必须是单张 PNG/JPEG：`data` 多于一条、字节不是 PNG/JPEG、或声明的 `output_format` 与字节不符，均按上游解码失败返回 `502`。`stream=false`、`moderation`、`output_compression`、`user`、`safety_identifier` 可被接受但不产生副作用。该接口遵循独立 JSON Images 协议，不从文本模型目录校验，也不调用文本模型的 `preflight`。整体超时 300 秒，不跟随重定向。
 
 ### 同步图像编辑（`POST /v1/images/edits`）
 
@@ -169,25 +178,27 @@ curl http://127.0.0.1:8788/v1/images/edits \
   -F quality=high
 ```
 
-**桌面客户端 JSON**（`images[].image_url` 为 Base64 data URL）：
+**桌面客户端 JSON**（`images` 为 Base64 data URL，可传数组、单对象或裸字符串）：
 
 ```bash
 curl http://127.0.0.1:8788/v1/images/edits \
   -H "Authorization: Bearer sk-brm-YOUR_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"gpt-image-2.5-flare","prompt":"把背景换成深色","images":[{"image_url":"data:image/png;base64,iVBORw0KGgo…"}]}'
+  -d '{"model":"gpt-image-2.5-flare","prompt":"把背景换成深色，保留人物","images":[{"image_url":"data:image/png;base64,iVBORw0KGgo…"}],"size":"1024x1536","quality":"high","input_fidelity":"high","mask":"data:image/png;base64,iVBORw0KGgo…"}'
 ```
 
 | 参数 | 范围 / 默认值 |
 | --- | --- |
-| `image` / `images` | 必填，1–5 张。multipart 用 `image` 文件部件（也接受 `image[]` 与文本 data URL），JSON 用 `images[].image_url` |
+| `image` / `images` | 必填，1–5 张；二者只能出现一个。JSON 接受 `[{"image_url":"data:…"}]`、`["data:…"]`、单个对象/字符串、`{"image_url":{"url":"data:…"}}`；multipart 接受 `image`、`image[]`、`image[N]`、`images`、`images[]`、`images[N]`，两种命名不得混用 |
 | 图片格式 | PNG / JPEG / WebP / GIF，按字节魔数识别；声明类型与字节不符时以字节为准 |
 | 单图 / 整包大小 | 单图 ≤ 20 MiB，整个请求 ≤ 32 MiB |
 | `prompt` | 必填非空，≤ 32000 字符 |
 | `model` / `quality` / `output_format` / `response_format` | 与生图一致 |
-| `mask` / `markup` | 不支持，返回 `400`；远端图片 URL 也不会代取 |
+| `size` / `complexity` / `input_fidelity` | 与生图一致的提示词引导；`input_fidelity:"high"` 追加保留源图身份与细节的指令 |
+| `mask` | 可选。必须是 PNG data URL 或 PNG part，≤ 20 MiB，且与第一张源图同尺寸；仅作**区域化编辑引导**（追加 `Region edit:` 指令），蒙版字节不上行，不是像素级蒙版 |
+| `markup` / `file_id` | 不支持，返回 400；远端图片 URL 也不会代取 |
 
-编辑与生成共用账号池、Key 策略、光子结算与失败计次口径；`n` 固定为 `1`，需要多张结果时请并发发起多次请求。
+编辑与生成共用账号池、Key 策略、光子结算与失败计次口径；`n` 固定为 `1`，需要多张结果时请并发发起多次请求。两端点均为单次同步上游调用，不在本地转码、不落盘、不生成外链；`size` 只是构图引导，不保证输出像素与请求一致。
 
 ### 搜索与网页抓取（`POST /v1/tools/search`、`POST /v1/tools/fetch`）
 

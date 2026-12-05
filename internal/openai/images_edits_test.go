@@ -153,10 +153,21 @@ func TestImageEditsMultipartForwardsNativePayload(t *testing.T) {
 		t.Fatalf("unexpected fields in native edit payload: %v", body)
 	}
 
-	if body["model"] != "gpt-image-2.5-flare" || body["prompt"] != "add a watermark to the corner" ||
+	if body["model"] != "gpt-image-2.5-flare" ||
 		body["n"] != float64(1) || body["size"] != "auto" || body["background"] != "auto" ||
 		body["quality"] != "high" || body["output_format"] != "png" {
 		t.Fatalf("unexpected native edit payload: %v", body)
+	}
+	// The caller's prompt stays at the front; the edit directives are appended.
+	prompt, _ := body["prompt"].(string)
+	if !strings.HasPrefix(prompt, "add a watermark to the corner\n\n") ||
+		!strings.Contains(prompt, "Render quality:") ||
+		!strings.Contains(prompt, "Edit the provided source image(s)") ||
+		strings.Contains(prompt, "Generate an image from this description.") {
+		t.Fatalf("unexpected native edit prompt: %q", prompt)
+	}
+	if strings.Contains(prompt, "Region edit:") {
+		t.Fatalf("a mask directive appeared without a mask: %q", prompt)
 	}
 	images, ok := body["images"].([]any)
 	if !ok || len(images) != 2 {
@@ -226,17 +237,18 @@ func TestImageEditsRejectInvalidRequests(t *testing.T) {
 		{"not base64", `{"prompt":"x","images":[{"image_url":"data:image/png,abc"}]}`, "invalid_image_request"},
 		{"empty payload", `{"prompt":"x","images":[{"image_url":"data:image/png;base64,"}]}`, "invalid_image_request"},
 		{"not an image", `{"prompt":"x","images":[{"image_url":"data:image/png;base64,bm90IGFuIGltYWdl"}]}`, "invalid_image_request"},
-		{"scalar data URL", `{"prompt":"x","images":["` + valid + `"]}`, "invalid_image_request"},
 		{"unknown item field", `{"prompt":"x","images":[{"image_url":"` + valid + `","mask":true}]}`, "invalid_image_request"},
 		{"unknown parameter", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"seed":1}`, "unsupported_parameter"},
-		{"mask parameter", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"mask":"m"}`, "unsupported_parameter"},
+		{"mask parameter shape", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"mask":"m"}`, "invalid_image_request"},
+		{"mask media type", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"mask":"data:image/jpeg;base64,` + testGeneratedPNG + `"}`, "invalid_image_request"},
+		{"mask remote URL", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"mask":"https://example.invalid/m.png"}`, "unsupported_parameter"},
 		{"markup parameter", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"markup":"m"}`, "unsupported_parameter"},
-		{"explicit size", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"size":"1024x1024"}`, "unsupported_parameter"},
+		{"file identifier", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"file_id":"file-1"}`, "unsupported_parameter"},
+		{"image and images", `{"prompt":"x","image":"` + valid + `","images":[{"image_url":"` + valid + `"}]}`, "invalid_image_request"},
 		{"multiple images requested", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"n":2}`, "unsupported_parameter"},
 		{"streaming", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"stream":true}`, "unsupported_parameter"},
 		{"transparent background", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"background":"transparent"}`, "unsupported_parameter"},
 		{"webp output", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"output_format":"webp"}`, "unsupported_parameter"},
-		{"URL response", `{"prompt":"x","images":[{"image_url":"` + valid + `"}],"response_format":"url"}`, "unsupported_parameter"},
 		{"blank prompt", `{"prompt":"  ","images":[{"image_url":"` + valid + `"}]}`, "invalid_image_request"},
 	}
 	var calls atomic.Int32
@@ -297,8 +309,8 @@ func TestImageEditsMultipartRejections(t *testing.T) {
 		{"no image", "x", nil, nil},
 		{"six images", "x", [][]byte{png, png, png, png, png, png}, nil},
 		{"unknown field", "x", [][]byte{png}, map[string]string{"seed": "1"}},
-		{"explicit size", "x", [][]byte{png}, map[string]string{"size": "1024x1024"}},
 		{"streaming", "x", [][]byte{png}, map[string]string{"stream": "true"}},
+		{"markup field", "x", [][]byte{png}, map[string]string{"markup": "x"}},
 	}
 	var calls atomic.Int32
 	_, gwSrv, _, _, apiKey, _ := setupTestGatewayEnv(t, true, func(w http.ResponseWriter, r *http.Request) {
@@ -316,14 +328,16 @@ func TestImageEditsMultipartRejections(t *testing.T) {
 			}
 		})
 	}
-	t.Run("mask part", func(t *testing.T) {
+	t.Run("mask part with wrong framing", func(t *testing.T) {
 		var buf bytes.Buffer
 		mw := multipart.NewWriter(&buf)
 		_ = mw.WriteField("prompt", "x")
 		fw, _ := mw.CreateFormFile("image", "ref.png")
 		_, _ = fw.Write(png)
 		mw2, _ := mw.CreateFormFile("mask", "mask.png")
-		_, _ = mw2.Write(png)
+		// A JPEG byte stream is not a usable mask: its framing cannot be mapped
+		// onto the source image.
+		_, _ = mw2.Write([]byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01})
 		_ = mw.Close()
 		req, _ := http.NewRequest(http.MethodPost, gwSrv.URL+"/v1/images/edits", &buf)
 		req.Header.Set("Content-Type", mw.FormDataContentType())
@@ -333,11 +347,8 @@ func TestImageEditsMultipartRejections(t *testing.T) {
 			t.Fatal(err)
 		}
 		raw := readAll(t, resp)
-		if resp.StatusCode != http.StatusBadRequest {
-			t.Fatalf("status=%d want 400", resp.StatusCode)
-		}
-		if code := errorCode(t, raw); code != "unsupported_parameter" {
-			t.Fatalf("mask error code = %q, want unsupported_parameter (%s)", code, raw)
+		if resp.StatusCode != http.StatusBadRequest || errorCode(t, raw) != "invalid_image_request" {
+			t.Fatalf("non-PNG mask not rejected: status=%d body=%s", resp.StatusCode, raw)
 		}
 	})
 	t.Run("duplicate prompt", func(t *testing.T) {
@@ -580,6 +591,12 @@ func TestImageEditsAcceptsPartNameVariants(t *testing.T) {
 		{"image", []multipartImagePart{{field: "image", filename: "ref.png", data: png}}},
 		{"image[]", []multipartImagePart{{field: "image[]", filename: "ref.png", data: png}}},
 		{"image[0]", []multipartImagePart{{field: "image[0]", filename: "ref.png", data: png}}},
+		{"images", []multipartImagePart{{field: "images", filename: "ref.png", data: png}}},
+		{"images[]", []multipartImagePart{{field: "images[]", filename: "ref.png", data: png}}},
+		{"image with mask", []multipartImagePart{
+			{field: "image", filename: "ref.png", data: png},
+			{field: "mask", filename: "mask.png", data: png},
+		}},
 		{"text data URL", []multipartImagePart{{field: "image", data: dataURL}}},
 		{"empty filename bytes", []multipartImagePart{{field: "image", data: png}}},
 	}

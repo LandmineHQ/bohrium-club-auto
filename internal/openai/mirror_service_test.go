@@ -57,7 +57,7 @@ func TestImageServiceRunsAreSettledWithoutSessionMirror(t *testing.T) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/images/edits"):
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"data":[{"b64_json":"AAAA"}],"size":"1024x1024","output_format":"png"}`)
+			_, _ = io.WriteString(w, `{"data":[{"b64_json":"`+internalTestPNG+`"}],"size":"1024x1024","output_format":"png"}`)
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, "data: {\"id\":\"mirror-svc\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")

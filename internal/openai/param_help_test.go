@@ -103,16 +103,16 @@ func TestParameterRejectionsTeachAcceptedValues(t *testing.T) {
 			mustMention: []string{"prompt", "model", "size", "quality", "output_format", "safety_identifier"},
 		},
 		{
-			name: "image generation size must be auto",
-			path: "/v1/images/generations", body: generationBody(`,"size":"1024x1024"`),
-			wantCode: "unsupported_parameter", wantParam: "size",
-			mustMention: []string{"auto", "aspect ratio"},
+			name: "image generation size shape is explained",
+			path: "/v1/images/generations", body: generationBody(`,"size":"square"`),
+			wantCode: "invalid_image_request", wantParam: "size",
+			mustMention: []string{"WIDTHxHEIGHT", "1024x1024"},
 		},
 		{
 			name: "image generation output format options",
 			path: "/v1/images/generations", body: generationBody(`,"output_format":"webp"`),
 			wantCode: "unsupported_parameter", wantParam: "output_format",
-			mustMention: []string{"png", "jpeg", "webp is not supported"},
+			mustMention: []string{"png", "jpeg", "webp, gif and svg are not supported"},
 		},
 		{
 			name: "image generation n must be one",
@@ -133,22 +133,28 @@ func TestParameterRejectionsTeachAcceptedValues(t *testing.T) {
 			mustMention: []string{"standard", "fine", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"},
 		},
 		{
+			name: "image generation complexity enumerates levels",
+			path: "/v1/images/generations", body: generationBody(`,"complexity":"ultra"`),
+			wantCode: "invalid_image_request", wantParam: "complexity",
+			mustMention: []string{"low, medium, high"},
+		},
+		{
 			name: "image edit requires an images array",
 			path: "/v1/images/edits", body: `{"prompt":"make it blue"}`,
 			wantCode: "missing_required_parameter", wantParam: "images",
 			mustMention: []string{"1-5", "image_url"},
 		},
 		{
-			name: "image edit mask is unsupported with a reason",
+			name: "image edit mask shape is explained",
 			path: "/v1/images/edits", body: editBody(`,"mask":"m"`),
-			wantCode: "unsupported_parameter", wantParam: "mask",
-			mustMention: []string{"not supported", "prompt"},
+			wantCode: "invalid_image_request", wantParam: "mask",
+			mustMention: []string{"image/png;base64"},
 		},
 		{
 			name:     "image edit data URL shape is explained",
 			path:     "/v1/images/edits",
 			body:     `{"prompt":"make it blue","images":[{"image_url":"https://example.org/a.png"}]}`,
-			wantCode: "invalid_image_request", wantParam: "images[0].image_url",
+			wantCode: "invalid_image_request", wantParam: "images[0]",
 			mustMention: []string{"data:image/png;base64", "png, jpeg, webp, gif"},
 		},
 		{
@@ -275,7 +281,7 @@ func TestParameterRejectionEdgeCases(t *testing.T) {
 		resp, raw := postNative(t, srv.URL, "/v1/images/generations", key,
 			`{"prompt":"x","size":"aaaaaaaaaaaaaaaaaaaaaa世bbbbbbbbbbbbbbbbbbbb"}`)
 		got := decodeRejection(t, []byte(raw))
-		if resp.StatusCode != http.StatusBadRequest || got.Code != "unsupported_parameter" {
+		if resp.StatusCode != http.StatusBadRequest || got.Code != "invalid_image_request" {
 			t.Fatalf("status=%d code=%q (%s)", resp.StatusCode, got.Code, raw)
 		}
 		if !strings.Contains(got.Message, "世") || strings.Contains(got.Message, `\xe4`) {
@@ -289,13 +295,13 @@ func TestParameterRejectionEdgeCases(t *testing.T) {
 			t.Fatalf("status=%d body=%s", resp.StatusCode, raw)
 		}
 		got := decodeRejection(t, raw)
-		if got.Code != "unsupported_parameter" || got.Param != "mask" {
+		if got.Code != "invalid_image_request" || got.Param != "mask" {
 			t.Fatalf("code=%q param=%q (%s)", got.Code, got.Param, raw)
 		}
 		if strings.Contains(got.Message, `""mask""`) || strings.Contains(got.Message, `""`) {
 			t.Fatalf("doubled quotes: %q", got.Message)
 		}
-		if !strings.Contains(got.Message, `"mask" is not supported`) {
+		if !strings.Contains(got.Message, `"mask" must be a PNG file part`) {
 			t.Fatalf("message = %q", got.Message)
 		}
 	})

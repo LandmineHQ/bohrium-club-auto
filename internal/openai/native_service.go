@@ -264,7 +264,15 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 		}
 		body, usage, decodeErr := call.Decode(raw)
 		if decodeErr != nil {
-			g.fail(w, ctx, newGatewayError("invalid_upstream_response").WithDetail(decodeErr.Error()), failOptions{Format: nativeFailureFormat(ctx, committed)})
+			// A 2xx whose body does not decode is still evidence: keep the status,
+			// request id and a redacted excerpt so the failure row proves what the
+			// upstream actually sent instead of only naming a decode error.
+			if sc != nil {
+				sc.captureUpstreamResponse(resp, raw)
+			}
+			e := newGatewayError("invalid_upstream_response").WithDetail(decodeErr.Error())
+			e.WithUpstream(UpstreamFailure{Status: resp.StatusCode, RequestID: tel.RequestID})
+			g.fail(w, ctx, e, failOptions{Format: nativeFailureFormat(ctx, committed)})
 			return
 		}
 		keyID, keyName := apiKeyIdentityFromCtx(ctx)
