@@ -250,7 +250,7 @@ func (c *Client) SendVerifyCode(ctx context.Context, kind, target, countryCode s
 		endpoint = "/api/account/code/send_by_phone_v3"
 		payload = map[string]any{
 			"phone":          phone,
-			"channel":        DesktopLoginChannel,
+			"channel":        WebLoginChannel,
 			"sceneType":      2,
 			"tokenKey":       "",
 			"Version":        "v2",
@@ -261,7 +261,7 @@ func (c *Client) SendVerifyCode(ctx context.Context, kind, target, countryCode s
 		endpoint = "/api/account/code/send_by_email_v3"
 		payload = map[string]any{
 			"email":        target,
-			"channel":      DesktopLoginChannel,
+			"channel":      WebLoginChannel,
 			"sceneType":    2,
 			"tokenKey":     "",
 			"businessLine": "bohrium",
@@ -333,7 +333,7 @@ func (c *Client) LoginWithCode(ctx context.Context, kind, target, countryCode, c
 			"businessLine": "bohrium",
 			"refer":        map[string]any{},
 			"autoRegist":   true,
-			"channel":      DesktopLoginChannel,
+			"channel":      WebLoginChannel,
 			"device":       c.deviceInfoB64(),
 		}
 	case "email":
@@ -345,7 +345,7 @@ func (c *Client) LoginWithCode(ctx context.Context, kind, target, countryCode, c
 			"ext":          platformAESExt,
 			"businessLine": "bohrium",
 			"refer":        map[string]any{},
-			"channel":      DesktopLoginChannel,
+			"channel":      WebLoginChannel,
 			"device":       c.deviceInfoB64(),
 		}
 	default:
@@ -412,7 +412,7 @@ func (c *Client) LoginWithPassword(ctx context.Context, account, password string
 		"ext":          platformAESExt,
 		"businessLine": "bohrium",
 		"refer":        map[string]any{},
-		"channel":      DesktopLoginChannel,
+		"channel":      WebLoginChannel,
 		"device":       c.deviceInfoB64(),
 	}
 	applyCaptchaProof(payload, captcha)

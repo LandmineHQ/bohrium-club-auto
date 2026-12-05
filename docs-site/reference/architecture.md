@@ -30,6 +30,6 @@ cmd/bohrium-club-auto/main.go   CLI 入口（serve / recon pull / recon diff / v
 | 上游域名 | 用途 | 关键校验说明 |
 | --- | --- | --- |
 | `club.bohrium.com` | 每日任务列表 `/api/plaza/tasks`、领取 `/api/plaza/tasks/claim`、社区会话 `/api/platform/session` 与 `/api/enroll` | 携带 `Cookie: brmToken=...`、`Origin`、`Referer` 与 `X-Plaza-Daily-Task-Gateway: production` |
-| `platform.bohrium.com` | 微信扫码、OAuth 授权、验证码与密码登录 | `/api/account/wechat/*`、`/api/account/oauth_url`、`/api/oauth/verify` 等；控制台的官方登录入口为 `/login?business=Bohrium&channel=scix-desktop&lang=zh-cn（或 en-us）&client_capabilities=edu_org_login,carsi_login`，`client_capabilities` 缺失时登录页会退化为非桌面通道；桌面客户端专用的 `parent_origin`、`redirect`、`insLogoUrl` 等参数在浏览器标签页中无意义，不应发送 |
+| `platform.bohrium.com` | 微信扫码、OAuth 授权、验证码与密码登录 | `/api/account/wechat/*`、`/api/account/oauth_url`、`/api/oauth/verify` 等；微信扫码（含手机号绑定）与第三方 OAuth 保持桌面渠道 `channel=scix-desktop`，验证码与密码登录使用 Web 渠道 `channel=pc`，其 `Referer` 为不带查询参数的 `/login`；控制台的官方登录入口为 `/login?lang=en-us`，仅指定登录页语言，不附加 `business`、`channel`、`client_capabilities` 等渠道与埋点参数；桌面客户端专用的 `parent_origin`、`redirect`、`insLogoUrl` 等参数在浏览器标签页中无意义，不应发送 |
 | `www.bohrium.com` | 账号资料、光子与配额查询、文献上传、`refresh_token` 及 SciX LLM/生图/搜索接口 | Web 接口使用浏览器 UA；`/scix/llm/*` 使用桌面端原生头 `x-scix-runtime: scix_local` 与 `x-scix-execution`；`/scix/search/*` 使用五字段 `x-scix-service-execution` |
 | `sb-cloud.dp.tech` | Reader 登记、Web 端聊天、任务事件上报 `query-events` 与工作流取消 `/cancel` | `Authorization: Bearer <brmToken>` |

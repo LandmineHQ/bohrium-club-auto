@@ -95,7 +95,7 @@ func (c *Client) SendWeChatBindingCode(ctx context.Context, target, countryCode 
 	if !applyCaptchaProof(payload, proof) {
 		return fmt.Errorf("请先完成人机图形验证后再发送绑定验证码")
 	}
-	resp, err := c.http.DoJSON(ctx, http.MethodPost, c.endpoints.PlatformBase+"/api/account/code/send_by_phone_v3", payload, c.platformHeaders(false))
+	resp, err := c.http.DoJSON(ctx, http.MethodPost, c.endpoints.PlatformBase+"/api/account/code/send_by_phone_v3", payload, c.desktopPlatformHeaders(false))
 	if err != nil {
 		return fmt.Errorf("发送微信绑定验证码失败: %w", err)
 	}
@@ -136,7 +136,7 @@ func (c *Client) BindWeChatPhone(ctx context.Context, identity WeChatBindingIden
 		"businessLine": "bohrium",
 		"device":       c.deviceInfoB64(),
 	}
-	resp, err := c.http.DoJSON(ctx, http.MethodPut, c.endpoints.PlatformBase+"/api/account/wechat/regist_and_bind", payload, c.platformHeaders(false))
+	resp, err := c.http.DoJSON(ctx, http.MethodPut, c.endpoints.PlatformBase+"/api/account/wechat/regist_and_bind", payload, c.desktopPlatformHeaders(false))
 	if err != nil {
 		return nil, fmt.Errorf("绑定微信手机号失败: %w", err)
 	}

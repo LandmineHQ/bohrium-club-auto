@@ -23,7 +23,10 @@ const (
 	DefaultAgentBaseURL           = "https://agent.bohrium.com"
 	DefaultSigmaLLMBaseURL        = "https://www.bohrium.com/bohrapi/v1/sigma-search/api/v1/scix/llm"
 
+	// DesktopLoginChannel stays on the WeChat QR and third-party OAuth flows.
+	// WebLoginChannel is the browser login channel used by OTP and password login.
 	DesktopLoginChannel = "scix-desktop"
+	WebLoginChannel     = "pc"
 
 	SciXModelCatalogTag   = "shrimp-brain-v2"
 	SciXExecutionScenario = "local_agent"

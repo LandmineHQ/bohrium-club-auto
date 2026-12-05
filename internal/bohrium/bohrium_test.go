@@ -1012,6 +1012,8 @@ func TestPrepareCaptchaAndLoginWithProof(t *testing.T) {
 		skipUser        bool
 		lastSendPayload map[string]any
 		lastSendLang    string
+		lastSendReferer string
+		lastPwReferer   string
 		lastPwPayload   map[string]any
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1037,11 +1039,13 @@ func TestPrepareCaptchaAndLoginWithProof(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&b)
 			lastSendPayload = b
 			lastSendLang = r.Header.Get("Content-Language")
+			lastSendReferer = r.Header.Get("Referer")
 			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
 		case "/api/account/v3/login":
 			var b map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&b)
 			lastPwPayload = b
+			lastPwReferer = r.Header.Get("Referer")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 0,
 				"data": map[string]any{"token": tok},
@@ -1078,7 +1082,7 @@ func TestPrepareCaptchaAndLoginWithProof(t *testing.T) {
 		t.Fatalf("expected skip=true for exempt account, got %+v err=%v", prepSkip, err)
 	}
 
-	// 3. SendVerifyCode forwards user-completed Tencent Captcha proof, Content-Language, channel="scix-desktop"
+	// 3. SendVerifyCode forwards user-completed Tencent Captcha proof, Content-Language, and the Web login channel
 	proof := &CaptchaProof{Ticket: "t03-user-ticket", RandStr: "@ab12", CaptchaAppID: DefaultTencentCaptchaAppID}
 	if err := cli.SendVerifyCode(context.Background(), "email", "user@example.org", "", true, proof); err != nil {
 		t.Fatalf("SendVerifyCode(email): %v", err)
@@ -1086,9 +1090,13 @@ func TestPrepareCaptchaAndLoginWithProof(t *testing.T) {
 	mu.Lock()
 	gotSend := lastSendPayload
 	gotLang := lastSendLang
+	gotSendReferer := lastSendReferer
 	mu.Unlock()
-	if asString(gotSend["ticket"]) != "t03-user-ticket" || asString(gotSend["randStr"]) != "@ab12" || asInt64(gotSend["captchaAppId"]) != DefaultTencentCaptchaAppID || asString(gotSend["channel"]) != DesktopLoginChannel || !asBool(gotSend["isOversea"]) || gotLang != "en-us" {
+	if asString(gotSend["ticket"]) != "t03-user-ticket" || asString(gotSend["randStr"]) != "@ab12" || asInt64(gotSend["captchaAppId"]) != DefaultTencentCaptchaAppID || asString(gotSend["channel"]) != WebLoginChannel || !asBool(gotSend["isOversea"]) || gotLang != "en-us" {
 		t.Fatalf("SendVerifyCode did not forward expected fields: payload=%+v lang=%q", gotSend, gotLang)
+	}
+	if gotSendReferer != srv.URL+"/login" {
+		t.Fatalf("SendVerifyCode Referer=%q want the plain Web login origin", gotSendReferer)
 	}
 
 	// 4. SendVerifyCode MUST detect Aliyun WAF HTML 200 responses and return a clean user-facing error (no raw HTML leak)
@@ -1120,9 +1128,13 @@ func TestPrepareCaptchaAndLoginWithProof(t *testing.T) {
 	}
 	mu.Lock()
 	gotPw := lastPwPayload
+	gotPwReferer := lastPwReferer
 	mu.Unlock()
-	if asString(gotPw["ticket"]) != "t03-user-ticket" || asString(gotPw["randStr"]) != "@ab12" || asInt64(gotPw["captchaAppId"]) != DefaultTencentCaptchaAppID {
-		t.Fatalf("LoginWithPassword did not forward captcha proof: %+v", gotPw)
+	if asString(gotPw["ticket"]) != "t03-user-ticket" || asString(gotPw["randStr"]) != "@ab12" || asInt64(gotPw["captchaAppId"]) != DefaultTencentCaptchaAppID || asString(gotPw["channel"]) != WebLoginChannel {
+		t.Fatalf("LoginWithPassword did not send the Web login channel with captcha proof: %+v", gotPw)
+	}
+	if gotPwReferer != srv.URL+"/login" {
+		t.Fatalf("LoginWithPassword Referer=%q want the plain Web login origin", gotPwReferer)
 	}
 }
 
@@ -1412,7 +1424,7 @@ func makeTypedTestJWT(userID, orgID int64, userType string, exp time.Time) strin
 	return hdr + "." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"
 }
 
-func TestDesktopChannelLoginStrictRequestSchemas(t *testing.T) {
+func TestLoginChannelRoutingStrictRequestSchemas(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("BOHRIUM_DATA_DIR", tmp)
 	cfgMgr, _ := config.Load()
@@ -1521,6 +1533,9 @@ func TestDesktopChannelLoginStrictRequestSchemas(t *testing.T) {
 	if qrReq.Query.Get("channel") != DesktopLoginChannel || qrReq.Query.Get("sceneId") != "scene-xyz" {
 		t.Fatalf("PollWeChatQR unexpected query values: %v", qrReq.Query)
 	}
+	if ref := qrReq.Headers.Get("Referer"); ref != srv.URL+"/login?business=Bohrium&channel="+DesktopLoginChannel {
+		t.Fatalf("PollWeChatQR Referer=%q want the desktop login origin", ref)
+	}
 	devRaw, err := base64.StdEncoding.DecodeString(qrReq.Query.Get("device"))
 	if err != nil {
 		t.Fatalf("decode PollWeChatQR device param: %v", err)
@@ -1544,11 +1559,14 @@ func TestDesktopChannelLoginStrictRequestSchemas(t *testing.T) {
 	assertExactJSONKeys(t, "PrepareCaptcha check_user", chkReq.Body, []string{"account"})
 	encReq := lastByPath("/api/captcha/encrypt_appid")
 	assertExactJSONKeys(t, "PrepareCaptcha encrypt_appid", encReq.Body, []string{"captchaAppId"})
+	if ref := encReq.Headers.Get("Referer"); ref != srv.URL+"/login" {
+		t.Fatalf("PrepareCaptcha Referer=%q want the plain Web login origin", ref)
+	}
 	mu.Lock()
 	skipUser = true
 	mu.Unlock()
 
-	// 3. OAuth Verify: strict JSON fields & channel="scix-desktop"
+	// 3. OAuth Verify: strict JSON fields & desktop login channel
 	if _, err := cli.VerifyOAuthCallback(ctx, "google", "https://login.bohrium.com/?code=abc&state=st1"); err != nil {
 		t.Fatalf("VerifyOAuthCallback: %v", err)
 	}
@@ -1560,6 +1578,9 @@ func TestDesktopChannelLoginStrictRequestSchemas(t *testing.T) {
 	if asString(oauthReq.Body["channel"]) != DesktopLoginChannel {
 		t.Fatalf("VerifyOAuthCallback channel=%q want %q", asString(oauthReq.Body["channel"]), DesktopLoginChannel)
 	}
+	if ref := oauthReq.Headers.Get("Referer"); ref != srv.URL+"/login?business=Bohrium&channel="+DesktopLoginChannel {
+		t.Fatalf("VerifyOAuthCallback Referer=%q want the desktop login origin", ref)
+	}
 
 	// 4. SendVerifyCode (phone, without & with captcha proof)
 	if err := cli.SendVerifyCode(ctx, "phone", "13800138000", "86", false, nil); err != nil {
@@ -1569,8 +1590,11 @@ func TestDesktopChannelLoginStrictRequestSchemas(t *testing.T) {
 	assertExactJSONKeys(t, "SendVerifyCode(phone)", sendPhone.Body, []string{
 		"Version", "businessLine", "captchaSceneId", "channel", "phone", "sceneType", "tokenKey",
 	})
-	if asString(sendPhone.Body["channel"]) != DesktopLoginChannel || asString(sendPhone.Body["phone"]) != "+8613800138000" {
+	if asString(sendPhone.Body["channel"]) != WebLoginChannel || asString(sendPhone.Body["phone"]) != "+8613800138000" {
 		t.Fatalf("unexpected sendPhone payload: %+v", sendPhone.Body)
+	}
+	if ref := sendPhone.Headers.Get("Referer"); ref != srv.URL+"/login" {
+		t.Fatalf("SendVerifyCode(phone) Referer=%q want the plain Web login origin", ref)
 	}
 	proof := &CaptchaProof{Ticket: "t-1", RandStr: "@r-1", CaptchaAppID: DefaultTencentCaptchaAppID}
 	if err := cli.SendVerifyCode(ctx, "phone", "13800138000", "86", false, proof); err != nil {
@@ -1589,7 +1613,7 @@ func TestDesktopChannelLoginStrictRequestSchemas(t *testing.T) {
 	assertExactJSONKeys(t, "SendVerifyCode(email)", sendEmail.Body, []string{
 		"businessLine", "channel", "email", "isOversea", "sceneType", "tokenKey",
 	})
-	if asString(sendEmail.Body["channel"]) != DesktopLoginChannel {
+	if asString(sendEmail.Body["channel"]) != WebLoginChannel {
 		t.Fatalf("unexpected sendEmail channel: %+v", sendEmail.Body)
 	}
 	if err := cli.SendVerifyCode(ctx, "email", "a@example.com", "", true, proof); err != nil {
@@ -1608,8 +1632,11 @@ func TestDesktopChannelLoginStrictRequestSchemas(t *testing.T) {
 	assertExactJSONKeys(t, "LoginWithCode(phone)", phoneLogin.Body, []string{
 		"autoRegist", "businessLine", "channel", "device", "phone", "phoneCode", "refer",
 	})
-	if asString(phoneLogin.Body["channel"]) != DesktopLoginChannel || !asBool(phoneLogin.Body["autoRegist"]) {
+	if asString(phoneLogin.Body["channel"]) != WebLoginChannel || !asBool(phoneLogin.Body["autoRegist"]) {
 		t.Fatalf("unexpected phoneLogin payload: %+v", phoneLogin.Body)
+	}
+	if ref := phoneLogin.Headers.Get("Referer"); ref != srv.URL+"/login" {
+		t.Fatalf("LoginWithCode(phone) Referer=%q want the plain Web login origin", ref)
 	}
 
 	// 7. LoginWithCode (email): exact 7 fields (with ext, no autoRegist/sceneType/isOversea)
@@ -1620,7 +1647,7 @@ func TestDesktopChannelLoginStrictRequestSchemas(t *testing.T) {
 	assertExactJSONKeys(t, "LoginWithCode(email)", emailLogin.Body, []string{
 		"businessLine", "channel", "code", "device", "email", "ext", "refer",
 	})
-	if asString(emailLogin.Body["channel"]) != DesktopLoginChannel || asString(emailLogin.Body["ext"]) != platformAESExt {
+	if asString(emailLogin.Body["channel"]) != WebLoginChannel || asString(emailLogin.Body["ext"]) != platformAESExt {
 		t.Fatalf("unexpected emailLogin payload: %+v", emailLogin.Body)
 	}
 
@@ -1632,7 +1659,7 @@ func TestDesktopChannelLoginStrictRequestSchemas(t *testing.T) {
 	assertExactJSONKeys(t, "LoginWithPassword(no proof)", pwNoProof.Body, []string{
 		"account", "businessLine", "channel", "device", "ext", "password", "refer",
 	})
-	if asString(pwNoProof.Body["channel"]) != DesktopLoginChannel || asString(pwNoProof.Body["ext"]) != platformAESExt {
+	if asString(pwNoProof.Body["channel"]) != WebLoginChannel || asString(pwNoProof.Body["ext"]) != platformAESExt {
 		t.Fatalf("unexpected pwNoProof payload: %+v", pwNoProof.Body)
 	}
 

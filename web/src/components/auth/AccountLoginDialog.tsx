@@ -4,6 +4,7 @@ import { ExternalLink, QrCode } from "lucide-react"
 import { ApiError, apiRequest } from "@/lib/api"
 import { startWeChatPolling, WeChatLoginSession, type WeChatLoginRun } from "./wechatLoginSession"
 import { WeChatPhoneBindingForm } from "./WeChatPhoneBindingForm"
+import { OFFICIAL_LOGIN_URL } from "./officialLoginUrl"
 import {
   runTencentCaptcha,
   TencentCaptchaCancelledError,
@@ -39,21 +40,9 @@ interface AccountLoginDialogProps {
   onSuccess: (accountId?: string) => Promise<void>
 }
 
-// Official login entry. The upstream login card only enables its desktop-channel
-// capabilities when it receives `channel=scix-desktop` together with the matching
-// `client_capabilities` list; `lang` is matched against the platform enum `zh-cn` /
-// `en-us`, and the entry pins `en-us` so the card opens in its English variant.
-// Desktop-webview-only parameters (`parent_origin`, `redirect`, `insLogoUrl` and the
-// `hide*`/`hls`/`hol`/`hel` UI flags) are deliberately absent: they target the embedded
-// desktop webview host and a third-party CDN asset, and are inert in a top-level browser tab.
-// Keep this list aligned with the contract note in AGENTS.md §4.
-const OFFICIAL_LOGIN_URL =
-  "https://platform.bohrium.com/login" +
-  "?business=Bohrium" +
-  "&channel=scix-desktop" +
-  "&lang=en-us" +
-  "&client_capabilities=edu_org_login%2Ccarsi_login"
-
+// Official login entry: one shared URL for the OTP, password and token tabs.
+// It selects the login card's language only and carries no tracking parameters.
+// Keep this aligned with the contract note in AGENTS.md §4.
 function OfficialLoginLink({
   href,
   title,

@@ -120,6 +120,9 @@ func TestWeChatBindingSMSContract(t *testing.T) {
 		if !reflect.DeepEqual(payload, want) {
 			t.Errorf("binding SMS differs from recon contract: got %#v want %#v", payload, want)
 		}
+		if ref := r.Header.Get("Referer"); !strings.Contains(ref, "channel="+DesktopLoginChannel) {
+			t.Errorf("binding SMS must keep the desktop login origin, got Referer=%q", ref)
+		}
 		// The official sender does not require response.data.
 		_, _ = w.Write([]byte(`{"code":0}`))
 	})
@@ -156,6 +159,9 @@ func TestWeChatPhoneBindingNativeContractAndPersistence(t *testing.T) {
 			assertExactJSONKeys(t, "wechat binding", payload, []string{"openId", "unionId", "nickName", "phone", "phoneCode", "channel", "refer", "businessLine", "device"})
 			if payload["openId"] != "fixture-open" || payload["unionId"] != "fixture-union-1234" || payload["nickName"] != "微信用户1234" || payload["phone"] != "+8613800000000" || payload["phoneCode"] != "123456" || payload["channel"] != DesktopLoginChannel || payload["businessLine"] != "bohrium" {
 				t.Errorf("unexpected binding contract: %#v", payload)
+			}
+			if ref := r.Header.Get("Referer"); !strings.Contains(ref, "channel="+DesktopLoginChannel) {
+				t.Errorf("wechat binding must keep the desktop login origin, got Referer=%q", ref)
 			}
 			device, err := base64.StdEncoding.DecodeString(asString(payload["device"]))
 			if err != nil {

@@ -128,6 +128,8 @@ func (c *Client) deviceInfoB64() string {
 	return base64.StdEncoding.EncodeToString(devJSON)
 }
 
+// platformHeaders builds the Web login headers shared by OTP, password, captcha
+// preparation, and the WeChat phone-binding form.
 func (c *Client) platformHeaders(isOversea bool) map[string]string {
 	lang := "zh-cn"
 	if isOversea {
@@ -135,9 +137,17 @@ func (c *Client) platformHeaders(isOversea bool) map[string]string {
 	}
 	return map[string]string{
 		"Origin":           c.endpoints.PlatformBase,
-		"Referer":          c.endpoints.PlatformBase + "/login?business=Bohrium&channel=" + DesktopLoginChannel,
+		"Referer":          c.endpoints.PlatformBase + "/login",
 		"Content-Language": lang,
 	}
+}
+
+// desktopPlatformHeaders keeps the WeChat QR and phone-binding requests on the
+// desktop login origin; OTP and password login use platformHeaders instead.
+func (c *Client) desktopPlatformHeaders(isOversea bool) map[string]string {
+	headers := c.platformHeaders(isOversea)
+	headers["Referer"] = c.endpoints.PlatformBase + "/login?business=Bohrium&channel=" + DesktopLoginChannel
+	return headers
 }
 
 func maskLoginTarget(target string) string {
