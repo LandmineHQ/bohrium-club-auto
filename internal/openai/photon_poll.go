@@ -10,6 +10,15 @@ import (
 	"bohrium-club-auto/internal/store"
 )
 
+// pollContext is the tracker's cancellation context, never nil: a detached tracker
+// in a test must still bound its per-batch timeout.
+func pollContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // claimFinish reports whether this process should close the given run, and marks
 // it so duplicate requests for the same run do not re-settle it.
 func (p *photonTracker) claimFinish(runID string) bool {
@@ -67,11 +76,17 @@ func (p *photonTracker) pollDue() {
 		items     []*photonPending
 	}
 	batches := make(map[string]*accountBatch)
+	// Expired rows are collected in the same pass and under the same lock, so the
+	// set is consistent with the batches it is resolved against.
+	expired := make([]*photonPending, 0)
 	p.mu.Lock()
 	for id, item := range p.pending {
 		if item.Done {
 			delete(p.pending, id)
 			continue
+		}
+		if now.After(item.Deadline) {
+			expired = append(expired, item)
 		}
 		if now.Before(item.NextAt) {
 			continue
@@ -85,6 +100,12 @@ func (p *photonTracker) pollDue() {
 	}
 	p.mu.Unlock()
 
+	// Resolve every expired row once, before the per-account polling pass, so an
+	// expired row is answered by one batched lookup instead of by a single-run
+	// call from each of the per-row retry paths below.
+	settled := p.finalRoundLookup(expired, now)
+
+	baseCtx := pollContext(p.ctx)
 	for _, batch := range batches {
 		if batch.accountID == "" {
 			p.markUnknown(batch.items, "missing_account")
@@ -98,11 +119,11 @@ func (p *photonTracker) pollDue() {
 			for _, item := range chunk {
 				runIDs = append(runIDs, item.RunID)
 			}
-			ctx, cancel := context.WithTimeout(p.ctx, 15*time.Second)
+			ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
 			rounds, err := client.GetSciXBillingRounds(ctx, runIDs)
 			cancel()
 			if err != nil {
-				p.scheduleRetry(chunk, now)
+				p.scheduleRetryWith(chunk, now, settled)
 				continue
 			}
 			byRun := make(map[string]bohrium.SciXBillingRound, len(rounds))
@@ -112,24 +133,24 @@ func (p *photonTracker) pollDue() {
 			for _, item := range chunk {
 				round, ok := byRun[item.RunID]
 				if !ok || round.SceneType != bohrium.SciXBillingSceneTypeRound {
-					p.scheduleRetry([]*photonPending{item}, now)
+					p.scheduleRetryWith([]*photonPending{item}, now, settled)
 					continue
 				}
-				p.apply(item, round)
+				p.apply(item, round, settled)
 			}
 		}
 	}
 }
 
-func (p *photonTracker) apply(item *photonPending, round bohrium.SciXBillingRound) {
+func (p *photonTracker) apply(item *photonPending, round bohrium.SciXBillingRound, settled map[string]settledCost) {
 	cost, state := photonCostFromRound(round)
 	if state == "" {
-		p.scheduleRetry([]*photonPending{item}, time.Now().UTC())
+		p.scheduleRetryWith([]*photonPending{item}, time.Now().UTC(), settled)
 		return
 	}
 	if state == store.PhotonStateSettled {
 		if !p.finish(item, state, cost) {
-			p.scheduleRetry([]*photonPending{item}, time.Now().UTC())
+			p.scheduleRetryWith([]*photonPending{item}, time.Now().UTC(), settled)
 		}
 		return
 	}
@@ -140,7 +161,7 @@ func (p *photonTracker) apply(item *photonPending, round bohrium.SciXBillingRoun
 			item.LastState = state
 		}
 	}
-	p.scheduleRetry([]*photonPending{item}, time.Now().UTC())
+	p.scheduleRetryWith([]*photonPending{item}, time.Now().UTC(), settled)
 }
 
 func (p *photonTracker) finish(item *photonPending, state string, cost float64) bool {
@@ -167,17 +188,36 @@ func (p *photonTracker) markUnknown(items []*photonPending, reason string) {
 }
 
 func (p *photonTracker) scheduleRetry(items []*photonPending, now time.Time) {
+	p.scheduleRetryWith(items, now, nil)
+}
+
+// scheduleRetryWith re-schedules items, reusing an expired-row lookup that the
+// caller already made this tick. Passing nil makes the lookup here.
+func (p *photonTracker) scheduleRetryWith(items []*photonPending, now time.Time, known map[string]settledCost) {
+	// Resolve every expired row in this batch in one lookup per account. A
+	// per-row lookup here would multiply a single upstream failure into one slow
+	// request per row at the exact moment the upstream is already unhealthy, so
+	// the expired set is collected first and asked for once.
+	settled := known
+	if settled == nil {
+		settled = p.finalRoundLookup(items, now)
+	}
 	for _, item := range items {
 		if now.After(item.Deadline) {
 			// Give up polling, but keep whatever we learned: a priced estimate is
 			// still meaningful and must not degrade to "unknown". Only rows with no
 			// pricing at all become unknown.
+			if round, ok := settled[item.RunID]; ok {
+				if p.finish(item, round.state, round.cost) {
+					continue
+				}
+			}
 			state := store.PhotonStateUnknown
 			if item.LastState == store.PhotonStatePriced || item.LastCost > 0 {
 				state = store.PhotonStatePriced
 			}
 			if !p.finish(item, state, item.LastCost) {
-				item.NextAt = now.Add(photonPollBackoff[0])
+				p.backoffPersist(item, now)
 			}
 			continue
 		}
@@ -185,6 +225,92 @@ func (p *photonTracker) scheduleRetry(items []*photonPending, now time.Time) {
 		item.Attempt++
 		item.NextAt = now.Add(delay)
 	}
+}
+
+// backoffPersist re-schedules a row whose terminal write failed. Without a cap the
+// same row would re-enter the deadline lookup every tick and repeat a 15s upstream
+// call forever, so the retry interval grows and stops at the last backoff step.
+func (p *photonTracker) backoffPersist(item *photonPending, now time.Time) {
+	item.PersistFailures++
+	idx := min(item.PersistFailures, len(photonPollBackoff)-1)
+	item.NextAt = now.Add(photonPollBackoff[idx])
+}
+
+// settledCost is a confirmed zero-or-greater charge read from the upstream ledger.
+type settledCost struct {
+	cost  float64
+	state string
+}
+
+// finalRoundLookup makes one last authoritative attempt for every past-deadline row
+// before it is written as unknown. A round that was still absent from
+// billing/sessions while the deadline ran out usually appears moments later, and a
+// cancelled round is frequently settled at zero: recording "unknown" for it reports
+// missing billing where the upstream in fact confirmed a zero charge. Only a settled
+// round is trusted here; anything else keeps the previous conservative state.
+// Rows are grouped by account and queried in one batch each, since the endpoint
+// accepts a run-ID batch and one round trip per settled row would be wasteful.
+func (p *photonTracker) finalRoundLookup(items []*photonPending, now time.Time) map[string]settledCost {
+	out := make(map[string]settledCost)
+	if p == nil || p.mgr == nil {
+		return out
+	}
+	if p.ctx != nil {
+		if err := p.ctx.Err(); err != nil {
+			return out
+		}
+	}
+	// Every account's batch gets its own timeout, but a cancelled tracker must not
+	// start new ones: shutdown would otherwise wait out one timeout per account.
+	baseCtx := pollContext(p.ctx)
+	byAccount := make(map[string][]string)
+	for _, item := range items {
+		if item == nil || item.AccountID == "" || !now.After(item.Deadline) {
+			continue
+		}
+		runID := strings.TrimSpace(item.RunID)
+		if runID == "" {
+			continue
+		}
+		byAccount[item.AccountID] = append(byAccount[item.AccountID], runID)
+	}
+	for accountID, runIDs := range byAccount {
+		if p.ctx != nil {
+			if err := p.ctx.Err(); err != nil {
+				return out
+			}
+		}
+		client := p.mgr.ForAccount(accountID)
+		if client == nil {
+			continue
+		}
+		for start := 0; start < len(runIDs); start += bohrium.SciXBillingMaxBatch {
+			end := min(start+bohrium.SciXBillingMaxBatch, len(runIDs))
+			ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+			rounds, err := client.GetSciXBillingRounds(ctx, runIDs[start:end])
+			cancel()
+			if err != nil {
+				// A batch failure is logged once: a silent lookup leaves an operator
+				// staring at a table of "unknown" with no evidence of why.
+				log.Printf("[billing] deadline lookup failed for %d run(s) on account %s: %v", len(runIDs[start:end]), accountID, err)
+				continue
+			}
+			for _, round := range rounds {
+				if round.SceneType != bohrium.SciXBillingSceneTypeRound {
+					continue
+				}
+				cost, state := photonCostFromRound(round)
+				if state != store.PhotonStateSettled {
+					continue
+				}
+				if _, seen := out[round.RootRunID]; seen {
+					continue
+				}
+				out[round.RootRunID] = settledCost{cost: cost, state: state}
+			}
+		}
+	}
+	return out
 }
 
 // photonCostFromRound converts a billing round into a persisted cost. Settled

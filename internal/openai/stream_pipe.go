@@ -27,6 +27,7 @@ func pipeChatSSE(ctx context.Context, w http.ResponseWriter, body io.Reader, kee
 	if !headersCommitted {
 		setSSEHeaders(w)
 		flushWriter(w)
+		markCallerByteFromCtx(ctx)
 	}
 	sw := newSyncKeepaliveWriter(w)
 	stopKA := startKeepalive(ctx, sw, keepaliveInterval, ": keepalive\n\n")
@@ -65,6 +66,9 @@ func pipeChatSSE(ctx context.Context, w http.ResponseWriter, body io.Reader, kee
 			}
 		}
 		_ = sw.writeString("data: " + string(rewriteChatChunkModel([]byte(data), clientModelID)) + "\n\n")
+		// The first real chunk is the first content byte: SSE headers alone only
+		// prove the gateway answered, not that the upstream produced anything.
+		markPayloadFromCtx(ctx)
 	}
 	if err := sc.Err(); err != nil {
 		return usage, err
@@ -85,6 +89,7 @@ func pipeResponsesSSE(ctx context.Context, w http.ResponseWriter, body io.Reader
 	if !headersCommitted {
 		setSSEHeaders(w)
 		flushWriter(w)
+		markCallerByteFromCtx(ctx)
 	}
 	sw := newSyncKeepaliveWriter(w)
 	stopKA := startKeepalive(ctx, sw, keepaliveInterval, ": keepalive\n\n")
@@ -147,6 +152,7 @@ func pipeResponsesSSE(ctx context.Context, w http.ResponseWriter, body io.Reader
 			}
 		}
 		_ = sw.writeString(formatSSEEvent(curEvent, []byte(payload)))
+		markPayloadFromCtx(ctx)
 		curEvent = ""
 		dataLines = dataLines[:0]
 	}

@@ -94,6 +94,7 @@ func (g *Gateway) finishResponsesFromResponsesUpstream(ctx context.Context, w ht
 		exposeResponseMapModel(respMap, echoModel)
 		_ = json.NewEncoder(w).Encode(respMap)
 		flushWriter(w)
+		sc.markSingleShotResponse()
 		g.record(sc, buildLogEntry(keyID, keyName, "/v1/responses", "responses", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
 		return
 	}
@@ -138,6 +139,7 @@ func (g *Gateway) finishResponsesFromResponsesUpstream(ctx context.Context, w ht
 	} else {
 		WriteJSON(w, http.StatusOK, respMap)
 	}
+	sc.markSingleShotResponse()
 
 	g.record(sc, buildLogEntry(keyID, keyName, "/v1/responses", "responses", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
 }
@@ -261,6 +263,7 @@ func (g *Gateway) finishResponsesFromChatUpstream(ctx context.Context, w http.Re
 	} else {
 		WriteJSON(w, http.StatusOK, openAIResp)
 	}
+	sc.markSingleShotResponse()
 
 	g.record(sc, buildLogEntry(keyID, keyName, "/v1/responses", "chat_completions", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
 }

@@ -380,7 +380,17 @@ func (g *Gateway) handleDeepSeekFetch(w http.ResponseWriter, r *http.Request) {
 	// A recovered panic in the fetch must not leave the keepalive writing while
 	// the recovery handler writes its own response.
 	defer preKA.Stop()
+	// This endpoint bypasses native_service.go, so it needs its own marks: without
+	// them its rows would carry no split and an operator could not tell a slow
+	// page fetch from a gateway stall.
+	sc := scopeFrom(ctx)
+	if sc != nil {
+		sc.markUpstreamStart()
+	}
 	page, status, err := webPageFetchFunc(fetchCtx, g.mgr.WebHTTPClient(), input.URL)
+	if sc != nil && err == nil {
+		sc.markUpstreamHeader()
+	}
 	preKA.Stop()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -408,12 +418,17 @@ func (g *Gateway) handleDeepSeekFetch(w http.ResponseWriter, r *http.Request) {
 	if sc := scopeFrom(ctx); sc != nil {
 		tel = sc.tel
 	}
-	g.record(scopeFrom(ctx), buildLogEntry(keyID, keyName, "/v1/tools/fetch", "tools/fetch", model, nil, false, status, requestStart(ctx), 0, UsageMetrics{}, "", tel))
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
 	flushWriter(w)
+	// Stamp the split only after the caller has the body: a fetch that never
+	// wrote would otherwise be indistinguishable from one that delivered it.
+	if sc := scopeFrom(ctx); sc != nil {
+		sc.markSingleShotResponse()
+	}
+	g.record(scopeFrom(ctx), buildLogEntry(keyID, keyName, "/v1/tools/fetch", "tools/fetch", model, nil, false, status, requestStart(ctx), 0, UsageMetrics{}, "", tel))
 }
 
 type requestBodyReadError struct{ err error }

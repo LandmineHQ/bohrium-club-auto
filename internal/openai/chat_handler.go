@@ -19,6 +19,9 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	// The caller's upload is not gateway work: stamp its end so a large or
+	// slow-uploaded body is not attributed to the gateway's own stage.
+	sc.markBodyRead()
 	if err != nil {
 		g.fail(w, r.Context(), newGatewayError("read_error").WithDetail(err.Error()), failOptions{})
 		return
@@ -239,7 +242,19 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		}
 
 		preKA := startPreHeaderKeepalive(ctx, w, req.Stream, decision.Mode, g.preHeaderKeepaliveDelay(), g.keepaliveInterval())
+		// Everything before this point is gateway-side work: decode, routing,
+		// preflight admission and payload assembly. The wait that follows belongs
+		// to the upstream until it returns headers.
+		if sc != nil {
+			sc.markUpstreamStart()
+		}
 		upResp, err := decision.Client.DoSciXLLM(ctx, subPath, payloadBytes, true, execHdr, traceparent)
+		// A transport error means no response headers ever arrived, so the
+		// upstream wait stays unmarked: the timing split must not claim the
+		// upstream answered when it never did.
+		if sc != nil && err == nil {
+			sc.markUpstreamHeader()
+		}
 		headersCommitted := preKA.Stop()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -361,6 +376,7 @@ func (g *Gateway) finishChatFromChatUpstream(ctx context.Context, w http.Respons
 		}
 		_ = json.NewEncoder(w).Encode(parsed)
 		flushWriter(w)
+		sc.markSingleShotResponse()
 		g.record(sc, buildLogEntry(keyID, keyName, "/v1/chat/completions", "chat_completions", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
 		return
 	}
@@ -394,6 +410,7 @@ func (g *Gateway) finishChatFromChatUpstream(ctx context.Context, w http.Respons
 	} else {
 		WriteJSON(w, http.StatusOK, parsed)
 	}
+	sc.markSingleShotResponse()
 
 	g.record(sc, buildLogEntry(keyID, keyName, "/v1/chat/completions", "chat_completions", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
 }
@@ -443,6 +460,7 @@ func (g *Gateway) finishChatFromResponsesUpstream(ctx context.Context, w http.Re
 		exposeParsedChatModel(chatResp, echoModel)
 		_ = json.NewEncoder(w).Encode(chatResp)
 		flushWriter(w)
+		sc.markSingleShotResponse()
 		g.record(sc, buildLogEntry(keyID, keyName, "/v1/chat/completions", "responses", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
 		return
 	}
@@ -469,6 +487,7 @@ func (g *Gateway) finishChatFromResponsesUpstream(ctx context.Context, w http.Re
 	} else {
 		WriteJSON(w, http.StatusOK, chatResp)
 	}
+	sc.markSingleShotResponse()
 
 	g.record(sc, buildLogEntry(keyID, keyName, "/v1/chat/completions", "responses", model.ID, decision, false, http.StatusOK, start, ttft.FirstTokenMs(start), usage, "", tel))
 }

@@ -6,12 +6,38 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"bohrium-club-auto/internal/store"
 )
 
 const ctxKeyRequestScope ctxKey = "bohrium_request_scope"
+
+// Delay causes attribute a request's latency to the stage that produced it. They
+// are persisted so the console can separate an upstream stall from gateway work
+// and from a caller that hung up, without re-deriving it from the status code.
+const (
+	// delayCauseUpstreamSlow means upstream had not produced response headers when
+	// the request ended: the wait was upstream's.
+	delayCauseUpstreamSlow = "upstream_slow"
+	// delayCauseUpstreamBodySlow means upstream answered headers but the caller
+	// still received no byte, so the body never became readable.
+	delayCauseUpstreamBodySlow = "upstream_body_slow"
+	// delayCauseSlowClient means the caller received bytes and then stopped
+	// reading before the response completed.
+	delayCauseSlowClient = "client_abort"
+	// delayCauseGatewaySlow means the gateway's own pre-upstream work dominated.
+	delayCauseGatewaySlow = "gateway_slow"
+	// delayCauseGenerationSlow means upstream streamed tokens for the bulk of the
+	// request, so the duration is token generation rather than a stall.
+	delayCauseGenerationSlow = "generation_slow"
+	// delayCauseClientUploadSlow means the caller's own request body took most of
+	// the request. It is attributed separately because the gateway cannot speed
+	// up an upload, and calling it gateway work would send an operator after a
+	// stall that does not exist.
+	delayCauseClientUploadSlow = "client_upload_slow"
+)
 
 // failFormat selects how a classified failure is written back to the caller.
 type failFormat int
@@ -66,6 +92,39 @@ type requestScope struct {
 	tel      reqTelemetry
 	attempts []attemptRecord
 	failed   bool
+	// Timing marks attribute latency to a stage: upstreamStart ends the gateway's
+	// own work (decode, routing, admission preflight); upstreamHeader is when the
+	// upstream returned headers; firstByte is when the gateway first wrote to the
+	// caller. A zero mark means that stage never completed.
+	//
+	// These marks are written by keepalive goroutines as well as by the handler,
+	// so they are guarded: the stream keepalive writes firstByte while the
+	// handler is still running, and the race detector treats an unguarded
+	// check-then-set as a real race.
+	timingMu       sync.Mutex
+	upstreamStart  time.Time
+	upstreamHeader time.Time
+	firstByte      time.Time
+	// upstreamCalled distinguishes "the gateway had not called upstream yet" from
+	// "it called upstream less than a millisecond after the request started".
+	upstreamCalled bool
+	// firstUpstreamStart is written once, when the first attempt reaches the
+	// upstream. The gateway stage is measured to it rather than to the current
+	// attempt's start, because a failover overwrites upstreamStart and would
+	// otherwise charge the first attempt's upstream wait to the gateway.
+	firstUpstreamStart time.Time
+	// upstreamWaitTotal sums each attempt's wait up to its own headers, so a
+	// request that failed over reports all the time it spent waiting instead of
+	// only the last attempt's.
+	upstreamWaitTotal time.Duration
+	// bodyReadAt ends the caller's own upload. Stage lengths are measured from it,
+	// so a slow request body is not reported as gateway work.
+	bodyReadAt time.Time
+	// firstPayload is the first byte of actual response content. firstByte is set
+	// as soon as the gateway flushes response headers, which for SSE happens
+	// before any token exists; the distinction is what lets a body stall be told
+	// apart from a caller that stopped reading mid-stream.
+	firstPayload time.Time
 	// usage and firstTokenMs carry what a stream observed before it broke, so a
 	// failed row still meters the tokens the upstream already produced.
 	usage        UsageMetrics
@@ -314,7 +373,283 @@ func (sc *requestScope) noteAttempt(e *GatewayError, started time.Time) {
 // rawErrorCode is a small helper for building ad-hoc classification.
 func upstreamErrorFrom(status int, body []byte) *GatewayError {
 	return classifyUpstreamError(status, body)
-} // fail is the single writer for every /v1/* failure. It labels the response,
+}
+
+// markUpstreamStart records that the gateway finished its own work and is about to
+// call upstream, so the wait that follows belongs to the upstream, not the gateway.
+// It also clears the previous attempt's header mark: after a failover, the wait
+// that follows belongs to the new attempt, and inheriting an earlier header would
+// report the new attempt as answered when it never answered.
+func (sc *requestScope) markUpstreamStart() {
+	sc.markUpstreamStartAt(time.Now())
+}
+
+// markUpstreamStartAt is markUpstreamStart with an explicit clock, so a test can
+// reproduce a failover without sleeping through it.
+func (sc *requestScope) markUpstreamStartAt(now time.Time) {
+	if sc == nil {
+		return
+	}
+	sc.timingMu.Lock()
+	sc.upstreamStart = now
+	if sc.firstUpstreamStart.IsZero() {
+		sc.firstUpstreamStart = now
+	}
+	sc.upstreamCalled = true
+	sc.upstreamHeader = time.Time{}
+	sc.timingMu.Unlock()
+}
+
+// markUpstreamHeader records when the upstream response headers arrived, which is
+// the first moment the gateway could know whether upstream accepted the request.
+func (sc *requestScope) markUpstreamHeader() {
+	sc.markUpstreamHeaderAt(time.Now())
+}
+
+// markUpstreamHeaderAt is markUpstreamHeader with an explicit clock.
+func (sc *requestScope) markUpstreamHeaderAt(now time.Time) {
+	if sc == nil {
+		return
+	}
+	sc.timingMu.Lock()
+	// Accumulate this attempt's wait before moving the mark, so a failover keeps
+	// the time the earlier attempts spent waiting for an upstream that never
+	// answered.
+	if !sc.upstreamStart.IsZero() && now.After(sc.upstreamStart) {
+		sc.upstreamWaitTotal += now.Sub(sc.upstreamStart)
+	}
+	sc.upstreamHeader = now
+	sc.timingMu.Unlock()
+}
+
+// markBodyRead records that the caller's request body has been fully read. The
+// gateway's own work starts here, not when the connection opened: a large upload
+// on a slow link would otherwise be reported as a gateway stall.
+func (sc *requestScope) markBodyRead() {
+	sc.markBodyReadAt(time.Now())
+}
+
+// markBodyReadAt is markBodyRead with an explicit clock.
+func (sc *requestScope) markBodyReadAt(now time.Time) {
+	if sc == nil {
+		return
+	}
+	sc.timingMu.Lock()
+	if sc.bodyReadAt.IsZero() {
+		sc.bodyReadAt = now
+	}
+	sc.timingMu.Unlock()
+}
+
+// markBodyReadFromCtx records the end of the caller's upload for the request
+// owning ctx, so handlers do not have to thread the scope through.
+func markBodyReadFromCtx(ctx context.Context) {
+	if sc := scopeFrom(ctx); sc != nil {
+		sc.markBodyRead()
+	}
+}
+
+// markFirstByte records the first byte the gateway wrote to the caller. A failure
+// with no first byte never reached the caller at all. The check and the set share
+// one critical section because several keepalive goroutines can reach it at once.
+func (sc *requestScope) markFirstByte() {
+	sc.markFirstByteAt(time.Now())
+}
+
+// markFirstByteAt is markFirstByte with an explicit clock.
+func (sc *requestScope) markFirstByteAt(now time.Time) {
+	if sc == nil {
+		return
+	}
+	sc.timingMu.Lock()
+	if sc.firstByte.IsZero() {
+		sc.firstByte = now
+	}
+	sc.timingMu.Unlock()
+}
+
+// markCallerByteFromCtx records the first caller byte for the request owning ctx.
+// Keepalive and stream writers call it so the timing split does not need the
+// scope threaded through every write path.
+func markCallerByteFromCtx(ctx context.Context) {
+	if sc := scopeFrom(ctx); sc != nil {
+		sc.markFirstByte()
+	}
+}
+
+// markPayload records the first byte of response content. It is separate from the
+// first byte because an SSE response sends its headers long before the upstream
+// produces a token.
+func (sc *requestScope) markPayload() {
+	sc.markPayloadAt(time.Now())
+}
+
+// markPayloadAt is markPayload with an explicit clock.
+func (sc *requestScope) markPayloadAt(now time.Time) {
+	if sc == nil {
+		return
+	}
+	sc.timingMu.Lock()
+	if sc.firstPayload.IsZero() {
+		sc.firstPayload = now
+	}
+	sc.timingMu.Unlock()
+}
+
+// markPayloadFromCtx records the first content byte for the request owning ctx.
+func markPayloadFromCtx(ctx context.Context) {
+	if sc := scopeFrom(ctx); sc != nil {
+		sc.markPayload()
+	}
+}
+
+// markSingleShotResponse records a response the gateway is about to write in one
+// piece. Buffer-and-write paths have no stream to observe, so without this their
+// rows would report that the caller never received a byte.
+func (sc *requestScope) markSingleShotResponse() {
+	if sc == nil {
+		return
+	}
+	sc.markFirstByte()
+	sc.markPayload()
+}
+
+// timingSnapshot is one consistent read of the marks. Callers must not read the
+// fields directly: keepalive goroutines write them while the handler runs.
+type timingSnapshot struct {
+	called         bool
+	anchor         time.Time
+	upstreamStart  time.Time
+	upstreamHeader time.Time
+	firstByte      time.Time
+	firstPayload   time.Time
+	upstreamWait   time.Duration
+}
+
+// timingSnapshot takes the marks under one lock so a verdict cannot be derived from
+// a half-updated set.
+func (sc *requestScope) snapshot() timingSnapshot {
+	if sc == nil {
+		return timingSnapshot{}
+	}
+	sc.timingMu.Lock()
+	defer sc.timingMu.Unlock()
+	snap := timingSnapshot{
+		called:         sc.upstreamCalled,
+		anchor:         sc.start,
+		upstreamStart:  sc.firstUpstreamStart,
+		upstreamHeader: sc.upstreamHeader,
+		firstByte:      sc.firstByte,
+		firstPayload:   sc.firstPayload,
+		upstreamWait:   sc.upstreamWaitTotal,
+	}
+	// The caller's upload is not gateway work, so every stage is measured from the
+	// moment the body was read rather than from connection open.
+	if !sc.bodyReadAt.IsZero() {
+		snap.anchor = sc.bodyReadAt
+	}
+	return snap
+}
+
+// timingSplit projects the marks onto a persisted record. routerMs and
+// upstreamWaitMs are stage lengths; firstByteMs is an absolute time-to-first-byte
+// from the request start. Each is reported only when the stage was reached, so a
+// zero upstream wait means the upstream never answered rather than "answered
+// instantly".
+func (sc *requestScope) timingSplit() (routerMs, upstreamWaitMs, firstByteMs int64) {
+	snap := sc.snapshot()
+	if !snap.upstreamStart.IsZero() && snap.upstreamStart.After(snap.anchor) {
+		routerMs = snap.upstreamStart.Sub(snap.anchor).Milliseconds()
+	}
+	upstreamWaitMs = snap.upstreamWait.Milliseconds()
+	if !snap.firstByte.IsZero() && sc != nil {
+		firstByteMs = snap.firstByte.Sub(sc.start).Milliseconds()
+	}
+	return
+}
+
+// delayCauseMinDurationMs is the floor below which a request is simply fast and no
+// stage is worth naming. Attribution answers "why was this slow", not "where did
+// 200ms go".
+const delayCauseMinDurationMs = 1000
+
+// delayCause names the stage that consumed the request's latency, so the console
+// can separate "the upstream was slow" from "the gateway was slow" and from "the
+// caller gave up". It is derived, never guessed from the status code.
+func delayCause(sc *requestScope, status int, durationMs int64) string {
+	if sc == nil {
+		return ""
+	}
+	snap := sc.snapshot()
+	// Stage lengths, not cumulative marks: gateway work that finished early is
+	// already over when upstream is called, so it cannot be charged to it, and a
+	// failover's later attempt cannot charge the first attempt's wait to the
+	// gateway.
+	uploadMs := int64(0)
+	if sc != nil {
+		if !snap.anchor.Equal(sc.start) {
+			uploadMs = snap.anchor.Sub(sc.start).Milliseconds()
+		}
+	}
+	gatewayMs := int64(0)
+	if !snap.upstreamStart.IsZero() && snap.upstreamStart.After(snap.anchor) {
+		gatewayMs = snap.upstreamStart.Sub(snap.anchor).Milliseconds()
+	}
+	upstreamMs := snap.upstreamWait.Milliseconds()
+	postMs := durationMs - uploadMs - gatewayMs - upstreamMs
+	if postMs < 0 {
+		postMs = 0
+	}
+	if status == statusClientClosedRequest {
+		switch {
+		case !snap.called:
+			// The caller gave up before the gateway ever called upstream. Name the
+			// stage that was actually running, and stay silent when the request was
+			// short enough that no stage is worth blaming.
+			if durationMs < delayCauseMinDurationMs {
+				return ""
+			}
+			// Only a measured upload can be named; with no body mark the upload
+			// stage is simply not part of this request, not a zero-length winner.
+			if uploadMs > 0 && uploadMs >= gatewayMs {
+				return delayCauseClientUploadSlow
+			}
+			return delayCauseGatewaySlow
+		case snap.upstreamHeader.IsZero():
+			// Still waiting for headers when the caller left: the wait was upstream's
+			// regardless of how long the caller's own upload took.
+			return delayCauseUpstreamSlow
+		case snap.firstPayload.IsZero():
+			// Headers arrived, but no content byte ever did, so the body never became
+			// readable and the caller's departure is not the cause.
+			return delayCauseUpstreamBodySlow
+		default:
+			return delayCauseSlowClient
+		}
+	}
+	if status < 200 || status >= 300 {
+		return ""
+	}
+	if durationMs < delayCauseMinDurationMs {
+		return ""
+	}
+	if !snap.called || snap.upstreamHeader.IsZero() {
+		return ""
+	}
+	// Name the longest stage, so a four-way split still yields a verdict.
+	switch {
+	case uploadMs > 0 && uploadMs >= gatewayMs && uploadMs >= upstreamMs && uploadMs >= postMs:
+		return delayCauseClientUploadSlow
+	case gatewayMs >= upstreamMs && gatewayMs >= postMs:
+		return delayCauseGatewaySlow
+	case upstreamMs >= postMs:
+		return delayCauseUpstreamSlow
+	default:
+		return delayCauseGenerationSlow
+	}
+}
+
+// fail is the single writer for every /v1/* failure. It labels the response,
 // persists the usage row and the evidence event, and emits one process log line.
 func (g *Gateway) fail(w http.ResponseWriter, ctx context.Context, e *GatewayError, opts failOptions) {
 	if e == nil {
@@ -379,6 +714,7 @@ func (g *Gateway) record(sc *requestScope, entry RequestLogEntry) {
 	}
 	if sc != nil {
 		sc.stamp(&entry)
+		sc.applyTimingSplit(&entry)
 	}
 	g.respDir.RecordRequest(entry)
 }
@@ -443,6 +779,9 @@ func (g *Gateway) recordFailureScope(ctx context.Context, sc *requestScope, e *G
 
 	entry := buildLogEntry(keyID, keyName, endpoint, upstreamAPI, model, nil, stream, e.Status, start, firstTokenMs, usage, e.DetailText(), tel)
 	entry.ID = requestID
+	if sc != nil {
+		sc.applyTimingSplit(&entry)
+	}
 	entry.RequestGroup = requestID
 	entry.AccountID = accountID
 	entry.AccountLabel = accountLbl

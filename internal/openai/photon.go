@@ -61,8 +61,11 @@ type photonPending struct {
 	Done          bool
 	LastCost      float64
 	LastState     string
-	HoldsOpenRun  bool
-	NewRun        bool
+	// PersistFailures counts failed terminal writes so their retry backs off
+	// instead of repeating a deadline lookup every tick.
+	PersistFailures int
+	HoldsOpenRun    bool
+	NewRun          bool
 	// SkipMirror marks runs that have no session to mirror. The client's mirror
 	// outbox, sessions and image resources are all keyed by a chat session, so a
 	// standalone image/search service call is settled but never mirrored.

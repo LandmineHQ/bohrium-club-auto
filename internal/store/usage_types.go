@@ -56,6 +56,22 @@ type GatewayUsageRecord struct {
 	// Uncounted marks rejections decided before routing, which must not inflate
 	// per-key request totals. The zero value counts the row.
 	Uncounted bool `json:"uncounted,omitempty"`
+	// The timing split attributes latency to the stage that produced it:
+	// RouterMs is gateway-side work before the upstream call (routing, admission
+	// preflight, payload build); UpstreamWaitMs ends when the upstream response
+	// headers arrive, so 0 means the upstream never responded at all; FirstByteMs
+	// ends when the gateway first wrote to the caller, so 0 means the caller never
+	// received a byte; DelayCause is the derived verdict shown in the console.
+	//
+	// omitempty is intentional and load-bearing on the wire: only a row written
+	// before this split existed lacks these fields entirely, while a measured
+	// zero still ships as 0. The console uses exactly that distinction to decide
+	// whether the card applies to a row, so do not add omitempty-trimming magic
+	// to "tidy" the payload.
+	RouterMs       int64  `json:"routerMs,omitempty"`
+	UpstreamWaitMs int64  `json:"upstreamWaitMs,omitempty"`
+	FirstByteMs    int64  `json:"firstByteMs,omitempty"`
+	DelayCause     string `json:"delayCause,omitempty"`
 }
 
 // Failure origin values persisted in gateway_usage_logs.error_origin.

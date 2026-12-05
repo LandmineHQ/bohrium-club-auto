@@ -1,0 +1,10 @@
+{
+  "rootRunId": "run-zero",
+  "sceneType": 12,
+  "orderState": "finished",
+  "calls": [],
+  "amount": {
+    "status": 2,
+    "totalAmount": 0
+  }
+}
