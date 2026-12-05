@@ -126,6 +126,19 @@ func buildLogEntry(keyID, keyName, endpoint, upstreamAPI, modelID string, decisi
 	}
 }
 
+// applyTimingSplit stamps the stage timings and their derived verdict onto a row
+// during the failure path, where the scope still holds the marks.
+func (sc *requestScope) applyTimingSplit(entry *RequestLogEntry) {
+	if sc == nil || entry == nil {
+		return
+	}
+	routerMs, upstreamWaitMs, firstByteMs := sc.timingSplit()
+	entry.RouterMs = routerMs
+	entry.UpstreamWaitMs = upstreamWaitMs
+	entry.FirstByteMs = firstByteMs
+	entry.DelayCause = delayCause(sc, entry.Status, entry.DurationMs)
+}
+
 // photonStateForTelemetry marks generation rows as awaiting cost resolution, so
 // "pending" is distinguishable from "unknown" and from a genuine zero.
 func photonStateForTelemetry(runID string) string {

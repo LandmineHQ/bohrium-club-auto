@@ -96,6 +96,7 @@ func startPreHeaderKeepalive(ctx context.Context, w http.ResponseWriter, stream 
 		}
 		_, _ = io.WriteString(w, payload)
 		flushWriter(w)
+		markCallerByteFromCtx(ctx)
 		p.committed = true
 		p.mu.Unlock()
 
@@ -120,6 +121,7 @@ func startPreHeaderKeepalive(ctx context.Context, w http.ResponseWriter, stream 
 				}
 				_, _ = io.WriteString(w, payload)
 				flushWriter(w)
+				markCallerByteFromCtx(ctx)
 				p.mu.Unlock()
 			}
 		}
@@ -214,6 +216,7 @@ func beginNonStreamJSONKeepalive(ctx context.Context, w http.ResponseWriter, int
 	if !headersCommitted {
 		setNonStreamKeepaliveHeaders(w)
 		flushWriter(w)
+		markCallerByteFromCtx(ctx)
 	}
 	return startKeepalive(ctx, newSyncKeepaliveWriter(w), interval, " ")
 }

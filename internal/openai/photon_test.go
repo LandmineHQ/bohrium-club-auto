@@ -276,7 +276,7 @@ func TestPhotonTrackerWaitsForFinalImageOrder(t *testing.T) {
 	if !item.Done || len(logs) != 1 || logs[0].PhotonState != store.PhotonStateSettled || logs[0].PhotonCost != 8 {
 		t.Fatalf("final bill not persisted: done=%v logs=%+v", item.Done, logs)
 	}
-	gw.photon.apply(item, bohrium.SciXBillingRound{OrderState: "finished", ActualAmount: func() *int64 { v := int64(8); return &v }(), Amount: &bohrium.SciXBillingAmount{Status: 2, TotalAmount: 8}})
+	gw.photon.apply(item, bohrium.SciXBillingRound{OrderState: "finished", ActualAmount: func() *int64 { v := int64(8); return &v }(), Amount: &bohrium.SciXBillingAmount{Status: 2, TotalAmount: 8}}, nil)
 	used, err := st.GatewayKeyPhotonUsageForAdmission(entry.APIKeyID)
 	if err != nil || used != 8 {
 		t.Fatalf("key total=%v err=%v; want exactly 8", used, err)

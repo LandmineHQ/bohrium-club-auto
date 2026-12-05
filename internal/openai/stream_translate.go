@@ -21,6 +21,7 @@ func streamChatToResponsesSSE(ctx context.Context, w http.ResponseWriter, body i
 	if !headersCommitted {
 		setSSEHeaders(w)
 		flushWriter(w)
+		markCallerByteFromCtx(ctx)
 	}
 	sw := newSyncKeepaliveWriter(w)
 	stopKA := startKeepalive(ctx, sw, keepaliveInterval, ": keepalive\n\n")
@@ -34,6 +35,7 @@ func streamChatToResponsesSSE(ctx context.Context, w http.ResponseWriter, body i
 		seq++
 		b, _ := json.Marshal(body)
 		_ = sw.writeString(formatSSEEvent(evType, b))
+		markPayloadFromCtx(ctx)
 	}
 
 	// Emit response.created & response.in_progress

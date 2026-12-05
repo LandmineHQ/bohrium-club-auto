@@ -160,7 +160,16 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 		// A recovered panic in Invoke must not leave this goroutine writing while
 		// the recovery handler writes its own response.
 		defer preKA.Stop()
+		// Native service calls (image generation, search, fetch) share the same
+		// attribution vocabulary: mark the upstream call and, once Invoke returns
+		// headers, the header arrival, so their rows are not left unexplained.
+		if sc != nil {
+			sc.markUpstreamStart()
+		}
 		resp, err := call.Invoke(reqCtx, decision.Client, execution, trace)
+		if sc != nil && err == nil {
+			sc.markUpstreamHeader()
+		}
 		committed := noteCommitted(preKA.Stop())
 		if err != nil {
 			if resp != nil && resp.Body != nil {
@@ -268,20 +277,23 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 			return
 		}
 		keyID, keyName := apiKeyIdentityFromCtx(ctx)
-		g.record(sc, buildLogEntry(keyID, keyName, r.URL.Path, call.UpstreamAPI, call.Model, decision, false, http.StatusOK, start, 0, usage, "", tel))
 		if committed {
 			// The status line and JSON content type were sent with the keepalive;
 			// the body continues the same document after the leading whitespace.
 			_, _ = w.Write(body)
 			flushWriter(w)
-			return
+		} else {
+			copyNativeResponseHeaders(w, resp.Header)
+			w.Header().Set("X-Bohrium-Routing-Mode", decision.Mode)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
 		}
-		copyNativeResponseHeaders(w, resp.Header)
-		w.Header().Set("X-Bohrium-Routing-Mode", decision.Mode)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(body)
+		// The split must be stamped after the write, otherwise durationMs stops at
+		// the upstream body and the row claims the caller never received a byte.
+		sc.markSingleShotResponse()
+		g.record(sc, buildLogEntry(keyID, keyName, r.URL.Path, call.UpstreamAPI, call.Model, decision, false, http.StatusOK, start, 0, usage, "", tel))
 		return
 	}
 	if lastErr == nil {

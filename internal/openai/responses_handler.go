@@ -19,6 +19,9 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 	}
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	// The caller's upload is not gateway work: stamp its end so a large or
+	// slow-uploaded body is not attributed to the gateway's own stage.
+	sc.markBodyRead()
 	if err != nil {
 		g.fail(w, r.Context(), newGatewayError("read_error").WithDetail(err.Error()), failOptions{})
 		return
@@ -290,7 +293,19 @@ func (g *Gateway) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 		}
 
 		preKA := startPreHeaderKeepalive(ctx, w, req.Stream, decision.Mode, g.preHeaderKeepaliveDelay(), g.keepaliveInterval())
+		// Everything before this point is gateway-side work: decode, routing,
+		// preflight admission and payload assembly. The wait that follows belongs
+		// to the upstream until it returns headers.
+		if sc != nil {
+			sc.markUpstreamStart()
+		}
 		upResp, err := decision.Client.DoSciXLLM(ctx, subPath, payloadBytes, true, execHdr, traceparent)
+		// A transport error means no response headers ever arrived, so the
+		// upstream wait stays unmarked: the timing split must not claim the
+		// upstream answered when it never did.
+		if sc != nil && err == nil {
+			sc.markUpstreamHeader()
+		}
 		headersCommitted := preKA.Stop()
 		if err != nil {
 			if ctx.Err() != nil {

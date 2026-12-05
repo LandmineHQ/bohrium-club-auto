@@ -77,6 +77,16 @@ type RequestLogEntry struct {
 	// Uncounted marks a rejection decided before routing so it does not
 	// contribute to per-key usage totals.
 	Uncounted bool `json:"uncounted,omitempty"`
+	// The timing split attributes latency to the stage that produced it:
+	// RouterMs is gateway-side work before the upstream call (routing, admission
+	// preflight, payload build); UpstreamWaitMs ends when the upstream response
+	// headers arrive, so 0 means the upstream never responded; FirstByteMs ends
+	// when the gateway first wrote to the caller, so 0 means a silent abort;
+	// DelayCause is the derived verdict naming the stage that consumed the time.
+	RouterMs       int64  `json:"routerMs,omitempty"`
+	UpstreamWaitMs int64  `json:"upstreamWaitMs,omitempty"`
+	FirstByteMs    int64  `json:"firstByteMs,omitempty"`
+	DelayCause     string `json:"delayCause,omitempty"`
 }
 
 // StatsSnapshot summarizes gateway traffic since server boot.
@@ -146,6 +156,10 @@ func OpenResponseStore(st *store.Store) *ResponseStore {
 				Status:           rec.Status,
 				FirstTokenMs:     rec.FirstTokenMs,
 				DurationMs:       rec.DurationMs,
+				RouterMs:         rec.RouterMs,
+				UpstreamWaitMs:   rec.UpstreamWaitMs,
+				FirstByteMs:      rec.FirstByteMs,
+				DelayCause:       rec.DelayCause,
 				PromptTokens:     rec.PromptTokens,
 				CompletionTokens: rec.CompletionTokens,
 				ReasoningTokens:  rec.ReasoningTokens,
@@ -269,6 +283,10 @@ func (rs *ResponseStore) RecordRequest(entry RequestLogEntry) {
 			Status:           entry.Status,
 			FirstTokenMs:     entry.FirstTokenMs,
 			DurationMs:       entry.DurationMs,
+			RouterMs:         entry.RouterMs,
+			UpstreamWaitMs:   entry.UpstreamWaitMs,
+			FirstByteMs:      entry.FirstByteMs,
+			DelayCause:       entry.DelayCause,
 			PromptTokens:     entry.PromptTokens,
 			CompletionTokens: entry.CompletionTokens,
 			ReasoningTokens:  entry.ReasoningTokens,

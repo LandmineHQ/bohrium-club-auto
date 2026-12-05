@@ -109,6 +109,37 @@ function formatMultiplier(m: number): string {
   return Number.isInteger(v) ? `${v}×` : `${Number(v.toFixed(2))}×`
 }
 
+/** 把服务端推导的耗时归因翻成可读结论，说明时间花在了哪一侧。 */
+function delayCauseLabel(cause: string): { label: string; variant: "ok" | "info" | "warn" | "muted" } {
+  switch (cause) {
+    case "upstream_slow":
+      return { label: "上游未响应（上游慢）", variant: "warn" }
+    case "upstream_body_slow":
+      return { label: "上游返回头但正文未就绪", variant: "warn" }
+    case "client_abort":
+      return { label: "调用方收到数据后中断", variant: "info" }
+    case "gateway_slow":
+      return { label: "网关前置耗时占主导", variant: "warn" }
+    case "client_upload_slow":
+      return { label: "调用方上传请求体占主导", variant: "info" }
+    case "generation_slow":
+      return { label: "上游持续生成（正常长耗时）", variant: "ok" }
+    default:
+      return { label: cause, variant: "muted" }
+  }
+}
+
+/**
+ * 把“该阶段耗时”渲染成文字：0 值不是同一个意思。对失败或中断的请求，0 表示
+ * 该阶段尚未到达（上游没返回响应头 / 还没写出字节）；对已成功返回的请求，0 多半
+ * 是亚毫秒的正数下取整，不能一律标成“未响应”，否则会把正常请求说成故障。
+ */
+function stageText(ms: number | undefined, status: number, failedZeroLabel: string): string {
+  if (ms === undefined) return "-"
+  if (ms > 0) return `${formatNum(ms)}ms`
+  return status >= 200 && status < 300 ? "<1ms" : failedZeroLabel
+}
+
 function tokensPerSecond(completionTokens: number, durationMs: number): string | null {
   if (completionTokens <= 0 || durationMs <= 0) return null
   const tps = completionTokens / (durationMs / 1000)
@@ -950,6 +981,47 @@ export function UsageLogsTable({
                     </div>
                   </div>
                 </div>
+
+                {/* 耗时拆分：把总耗时归因到调用方上传、网关、上游与生成，避免把 499 一律看成故障 */}
+                {selected.upstreamWaitMs === undefined && selected.routerMs === undefined ? (
+                  <div className="rounded-md border border-dashed p-3 text-[11px] text-muted-foreground">
+                    该记录早于耗时拆分上线，无分段数据。
+                  </div>
+                ) : (
+                  <div className="rounded-md border p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-[10px] text-muted-foreground">耗时拆分</div>
+                      {selected.delayCause && (
+                        <Badge variant={delayCauseLabel(selected.delayCause).variant}>
+                          {delayCauseLabel(selected.delayCause).label}
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      <div>
+                        <div className="text-[10px] text-muted-foreground">网关前置</div>
+                        <div className="mt-0.5 text-sm font-semibold tabular-nums">
+                          {stageText(selected.routerMs, selected.status, "未请求")}
+                        </div>
+                        <div className="text-[10px] text-muted-foreground">解码 / 路由 / 准入预检</div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-muted-foreground">上游等待响应头</div>
+                        <div className="mt-0.5 text-sm font-semibold tabular-nums">
+                          {stageText(selected.upstreamWaitMs, selected.status, "未响应")}
+                        </div>
+                        <div className="text-[10px] text-muted-foreground">排队 + Prefill（含失败重试）</div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-muted-foreground">首字节写回</div>
+                        <div className="mt-0.5 text-sm font-semibold tabular-nums">
+                          {stageText(selected.firstByteMs, selected.status, "未发出")}
+                        </div>
+                        <div className="text-[10px] text-muted-foreground">调用方首次收到数据</div>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {/* Metadata key-value grid */}
                 <div className="grid grid-cols-1 gap-x-4 gap-y-2.5 rounded-md border p-3.5 sm:grid-cols-2">

@@ -46,6 +46,10 @@ func (s *Store) ensureUsageColumns() error {
 		{"usage_multiplier", "REAL NOT NULL DEFAULT 0"},
 		{"weighted_tokens", "REAL NOT NULL DEFAULT 0"},
 		{"first_token_ms", "INTEGER NOT NULL DEFAULT 0"},
+		{"upstream_wait_ms", "INTEGER NOT NULL DEFAULT 0"},
+		{"first_byte_ms", "INTEGER NOT NULL DEFAULT 0"},
+		{"router_ms", "INTEGER NOT NULL DEFAULT 0"},
+		{"delay_cause", "TEXT NOT NULL DEFAULT ''"},
 		{"run_id", "TEXT NOT NULL DEFAULT ''"},
 		{"photon_cost", "REAL"},
 		{"photon_state", "TEXT NOT NULL DEFAULT ''"},
@@ -81,12 +85,16 @@ func (s *Store) ensureUsageColumns() error {
 	return nil
 }
 
+// usageSelectColumns lists every column in the exact order scanUsageRecord
+// expects. Changing one without the other silently shifts fields into the wrong
+// struct members, so keep the two lists side by side when editing either.
 const usageSelectColumns = `
 	id, created_at, api_key_id, api_key_name, account_id, account_label,
 	model, requested_model, reasoning_effort, endpoint, upstream_api, bridged,
 	routing_mode, session_hash, request_id, client_ip, user_agent,
 	stream, has_tools, has_vision, preflight_mode, sci_master_prompt,
 	usage_multiplier, weighted_tokens, status, first_token_ms, duration_ms,
+	upstream_wait_ms, first_byte_ms, router_ms, delay_cause,
 	prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens, total_tokens, error,
 	run_id, COALESCE(photon_cost, -1), photon_state, photon_currency,
 	error_origin, error_stage, error_code, upstream_status, upstream_code,
@@ -106,6 +114,7 @@ func scanUsageRecord(scanner interface{ Scan(dest ...any) error }) (GatewayUsage
 		&r.RoutingMode, &r.SessionHash, &r.RequestID, &r.ClientIP, &r.UserAgent,
 		&stream, &hasTools, &hasVision, &r.PreflightMode, &sciMasterPromptInt,
 		&r.UsageMultiplier, &r.WeightedTokens, &r.Status, &r.FirstTokenMs, &r.DurationMs,
+		&r.UpstreamWaitMs, &r.FirstByteMs, &r.RouterMs, &r.DelayCause,
 		&r.PromptTokens, &r.CompletionTokens, &r.ReasoningTokens, &r.CachedTokens, &r.TotalTokens, &r.Error,
 		&r.RunID, &r.PhotonCost, &r.PhotonState, &r.PhotonCurrency,
 		&r.ErrorOrigin, &r.ErrorStage, &r.ErrorCode, &r.UpstreamStatus, &r.UpstreamCode,
@@ -203,8 +212,8 @@ func (s *Store) RecordGatewayUsage(rec GatewayUsageRecord) error {
 			prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens, total_tokens, error,
 			run_id, photon_cost, photon_state, photon_currency,
 			error_origin, error_stage, error_code, upstream_status, upstream_code,
-			request_group, attempt_index, counted
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			request_group, attempt_index, counted, upstream_wait_ms, first_byte_ms, router_ms, delay_cause
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		rec.ID, rec.CreatedAt.UTC().Unix(), rec.APIKeyID, rec.APIKeyName, rec.AccountID, rec.AccountLabel,
 		rec.Model, rec.RequestedModel, rec.ReasoningEffort, rec.Endpoint, rec.UpstreamAPI, boolToInt(rec.Bridged),
@@ -215,6 +224,7 @@ func (s *Store) RecordGatewayUsage(rec GatewayUsageRecord) error {
 		rec.RunID, rec.photonCostArg(), rec.PhotonState, rec.PhotonCurrency,
 		rec.ErrorOrigin, rec.ErrorStage, rec.ErrorCode, rec.UpstreamStatus, rec.UpstreamCode,
 		rec.RequestGroup, rec.AttemptIndex, boolToInt(!rec.Uncounted),
+		rec.UpstreamWaitMs, rec.FirstByteMs, rec.RouterMs, rec.DelayCause,
 	)
 	if err != nil {
 		return err

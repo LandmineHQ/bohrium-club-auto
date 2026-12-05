@@ -559,6 +559,27 @@ export interface GatewayUsageLogItem {
   weightedTokens: number
   status: number
   firstTokenMs: number
+  /**
+   * 耗时拆分（ms），用于区分“上游慢”“网关慢”“调用方中断”。
+   * 该功能上线前写入的历史行没有这些字段：服务端对 0 与空值都做了
+   * omitempty，因此 `undefined` 只出现在旧行，`0` 一定是真实测量值。
+   * routerMs 为网关自身前置开销（解码、路由、准入预检、负载组装），
+   * 不含调用方上传请求体的时间；
+   * upstreamWaitMs 为各次尝试到上游响应头到达为止的等待之和，0 表示上游从未响应；
+   * firstByteMs 为从请求开始到网关首次向调用方写出字节的时长，0 表示一个字节都没写出。
+   */
+  routerMs?: number
+  upstreamWaitMs?: number
+  firstByteMs?: number
+  /** 服务端根据上述时刻推导的耗时归因。 */
+  delayCause?:
+    | "upstream_slow"
+    | "upstream_body_slow"
+    | "client_abort"
+    | "gateway_slow"
+    | "client_upload_slow"
+    | "generation_slow"
+    | ""
   durationMs: number
   promptTokens: number
   completionTokens: number

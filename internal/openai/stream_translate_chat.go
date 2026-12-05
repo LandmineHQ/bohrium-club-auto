@@ -20,6 +20,7 @@ func streamResponsesToChatSSE(ctx context.Context, w http.ResponseWriter, body i
 	if !headersCommitted {
 		setSSEHeaders(w)
 		flushWriter(w)
+		markCallerByteFromCtx(ctx)
 	}
 	sw := newSyncKeepaliveWriter(w)
 	stopKA := startKeepalive(ctx, sw, keepaliveInterval, ": keepalive\n\n")
@@ -51,6 +52,7 @@ func streamResponsesToChatSSE(ctx context.Context, w http.ResponseWriter, body i
 		}
 		b, _ := json.Marshal(chunk)
 		_ = sw.writeString("data: " + string(b) + "\n\n")
+		markPayloadFromCtx(ctx)
 	}
 
 	ensureRole := func() {
