@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"bohrium-club-auto/internal/bohrium"
+	"bohrium-club-auto/internal/store"
 )
 
 // RunAccountManual triggers all 3 Web tasks manually for a specific account.
@@ -75,15 +76,82 @@ func (s *Scheduler) RunAllAccountsManual(ctx context.Context) ([]AccountRunResul
 	if err != nil {
 		return nil, err
 	}
-	results := make([]AccountRunResult, 0, len(accounts))
-	for i, acc := range accounts {
-		if ctx.Err() != nil {
-			break
+	return s.runAccountsManual(ctx, accounts, false)
+}
+
+// RunAccountsManual executes daily Web tasks for exactly the selected account IDs, in input order.
+// Selected accounts that are paused or missing credentials are reported as skipped so the caller
+// can distinguish them from accounts that actually failed.
+func (s *Scheduler) RunAccountsManual(ctx context.Context, accountIDs []string) ([]AccountRunResult, error) {
+	accounts, err := s.accountsInOrder(accountIDs)
+	if err != nil {
+		return nil, err
+	}
+	return s.runAccountsManual(ctx, accounts, true)
+}
+
+// accountsInOrder resolves account IDs while preserving the caller's selection order and rejecting
+// unknown IDs instead of silently widening the batch.
+func (s *Scheduler) accountsInOrder(accountIDs []string) ([]store.Account, error) {
+	ids := normalizeAccountIDs(accountIDs)
+	out := make([]store.Account, 0, len(ids))
+	for _, id := range ids {
+		acc, ok, err := s.store.GetAccount(id)
+		if err != nil {
+			return nil, err
 		}
-		if !acc.CheckinEnabled || strings.TrimSpace(acc.Token) == "" {
+		if !ok || acc == nil {
+			return nil, fmt.Errorf("账号不存在: %s", id)
+		}
+		out = append(out, *acc)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("请至少选择一个账号")
+	}
+	return out, nil
+}
+
+// normalizeAccountIDs trims, drops empty entries, and de-duplicates while preserving order.
+func normalizeAccountIDs(accountIDs []string) []string {
+	seen := make(map[string]bool, len(accountIDs))
+	out := make([]string, 0, len(accountIDs))
+	for _, rawID := range accountIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" || seen[id] {
 			continue
 		}
-		if i > 0 {
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+// runAccountsManual is the shared execution loop for all-account and selected-account batches.
+// When reportSkipped is false, paused or credential-less accounts are omitted as before; when true,
+// they are returned with Skipped=true so a partial selection never looks like a silent success.
+func (s *Scheduler) runAccountsManual(ctx context.Context, accounts []store.Account, reportSkipped bool) ([]AccountRunResult, error) {
+	results := make([]AccountRunResult, 0, len(accounts))
+	executed := 0
+	for _, acc := range accounts {
+		if err := ctx.Err(); err != nil {
+			return results, err
+		}
+		if !acc.CheckinEnabled || strings.TrimSpace(acc.Token) == "" {
+			if reportSkipped {
+				reason := "未启用每日随机签到"
+				if strings.TrimSpace(acc.Token) == "" {
+					reason = "缺少登录凭据"
+				}
+				results = append(results, AccountRunResult{
+					AccountID:   acc.ID,
+					DisplayName: acc.DisplayName(),
+					Skipped:     true,
+					Error:       reason,
+				})
+			}
+			continue
+		}
+		if executed > 0 {
 			select {
 			case <-ctx.Done():
 				return results, ctx.Err()
@@ -102,6 +170,7 @@ func (s *Scheduler) RunAllAccountsManual(ctx context.Context) ([]AccountRunResul
 			item.Success = res.AllWebDone
 		}
 		results = append(results, item)
+		executed++
 	}
 	return results, nil
 }

@@ -87,6 +87,13 @@ func (s *Server) routes() {
 			routeGet(r, "/", s.handleListAccounts)
 			r.Post("/refresh-balances", s.handleRefreshAllBalances)
 			r.Post("/run-all", s.handleRunAllAccounts)
+			// Static batch/transfer paths are registered before /{id} so chi never treats them as IDs.
+			r.Post("/export", s.handleExportAccounts)
+			r.Post("/import/preview", s.handlePreviewAccountImport)
+			r.Post("/import", s.handleImportAccounts)
+			r.Post("/batch/delete", s.handleBatchDeleteAccounts)
+			r.Post("/batch/refresh-token", s.handleBatchRefreshTokens)
+			r.Post("/batch/checkin", s.handleBatchCheckinAccounts)
 			r.Route("/{id}", func(r chi.Router) {
 				routeGet(r, "/detail", s.handleAccountDetail)
 				r.Patch("/", s.handleUpdateAccount)

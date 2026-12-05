@@ -226,16 +226,41 @@ func (s *Scheduler) StartAccountManual(accountID string) (*TaskJob, error) {
 
 // StartAllAccountsManual launches sequential check-in across all check-in enabled accounts asynchronously.
 func (s *Scheduler) StartAllAccountsManual() (*TaskJob, error) {
+	accounts, err := s.store.ListAccounts()
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(accounts))
+	for _, acc := range accounts {
+		ids = append(ids, acc.ID)
+	}
+	return s.startAccountsJob("all_accounts", ids)
+}
+
+// StartAccountsManual launches sequential check-in for exactly the selected accounts asynchronously.
+// Selection order is preserved, and paused or credential-less accounts are reported as skipped.
+func (s *Scheduler) StartAccountsManual(accountIDs []string) (*TaskJob, error) {
+	ids := normalizeAccountIDs(accountIDs)
+	if _, err := s.accountsInOrder(ids); err != nil {
+		return nil, err
+	}
+	return s.startAccountsJob("selected_accounts", ids)
+}
+
+func (s *Scheduler) startAccountsJob(kind string, accountIDs []string) (*TaskJob, error) {
 	if !s.allManualMu.TryLock() {
 		return nil, fmt.Errorf("已有批量多账号签到任务正在执行中，请稍候")
 	}
 
 	job := &TaskJob{
 		ID:        newJobID(),
-		Kind:      "all_accounts",
+		Kind:      kind,
 		Status:    "running",
-		Message:   "正在后台顺序执行全部启用签到的账号...",
+		Message:   "正在后台顺序执行选中的账号...",
 		StartedAt: time.Now().UTC(),
+	}
+	if kind == "all_accounts" {
+		job.Message = "正在后台顺序执行全部启用签到的账号..."
 	}
 	s.registerJob(job)
 
@@ -244,11 +269,23 @@ func (s *Scheduler) StartAllAccountsManual() (*TaskJob, error) {
 		ctx, cancel := s.jobContext()
 		defer cancel()
 
-		results, runErr := s.RunAllAccountsManual(ctx)
-		okCnt := 0
+		var (
+			results  []AccountRunResult
+			runErr   error
+			expected int
+		)
+		if kind == "all_accounts" {
+			results, runErr = s.RunAllAccountsManual(ctx)
+		} else {
+			results, runErr = s.RunAccountsManual(ctx, accountIDs)
+			expected = len(accountIDs)
+		}
+		okCnt, skippedCnt := 0, 0
 		for _, r := range results {
 			if r.Success {
 				okCnt++
+			} else if r.Skipped {
+				skippedCnt++
 			}
 		}
 
@@ -263,7 +300,17 @@ func (s *Scheduler) StartAllAccountsManual() (*TaskJob, error) {
 			job.Message = runErr.Error()
 		} else {
 			job.Status = "completed"
-			job.Message = fmt.Sprintf("多账号批量签到完成：%d/%d 成功", okCnt, len(results))
+			total := len(results)
+			if expected > total {
+				total = expected
+			}
+			job.Message = fmt.Sprintf("多账号批量签到完成：%d/%d 成功", okCnt, total)
+			if skippedCnt > 0 {
+				job.Message = fmt.Sprintf("多账号批量签到完成：%d/%d 成功，%d 个已跳过", okCnt, total, skippedCnt)
+			}
+			if expected > len(results) {
+				job.Message = fmt.Sprintf("%s（%d 个未执行）", job.Message, expected-len(results))
+			}
 		}
 		s.jobsMu.Unlock()
 	}()

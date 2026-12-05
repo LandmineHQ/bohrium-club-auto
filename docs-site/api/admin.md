@@ -24,6 +24,12 @@
 | <span class="api-method post">POST</span> | `/api/accounts/{id}/tasks/run-all` | 管理员 | 异步触发指定账号在 Go 后台执行全部 Web 每日任务（返回 HTTP `202 Accepted` 与 `job.id`） |
 | <span class="api-method post">POST</span> | `/api/accounts/{id}/tasks/run` | 管理员 | 异步触发指定账号执行单项 Web 任务（Body: `{"taskKey":"..."}`，返回 HTTP `202` 与 `job.id`） |
 | <span class="api-method post">POST</span> | `/api/accounts/run-all` | 管理员 | 异步顺序错峰触发全部已启用签到的账号执行每日 Web 任务（返回 HTTP `202` 与 `job.id`） |
+| <span class="api-method post">POST</span> | `/api/accounts/batch/checkin` | 管理员 | 异步顺序执行选中账号的每日 Web 任务（Body: `{"accountIds":["..."]}`，返回 HTTP `202` 与 `job.id`）；暂停或缺少凭据的账号在 `allResults` 中以 `skipped: true` 返回 |
+| <span class="api-method post">POST</span> | `/api/accounts/batch/refresh-token` | 管理员 | 批量续期选中账号 Token 并同步资料（Body: `{"accountIds":["..."]}`，返回逐行结果与 `refreshed` 计数） |
+| <span class="api-method post">POST</span> | `/api/accounts/batch/delete` | 管理员 | 批量删除选中账号并清理其 OpenAI 路由绑定（Body: `{"accountIds":["..."]}`）；未知 ID 返回 HTTP `400` 且不删除任何账号 |
+| <span class="api-method post">POST</span> | `/api/accounts/export` | 管理员 | 导出 CSV（Body: `{"accountIds":["..."]}`，空数组或空请求体表示全部账号），返回 `{ok,count,csv}`；响应含完整 Token |
+| <span class="api-method post">POST</span> | `/api/accounts/import/preview` | 管理员 | 解析粘贴的 CSV（Body: `{"text":"..."}`）并查询资料，返回 `items`、`validCount`、`errorCount`；不写库、不绑定社区、不回传 Token |
+| <span class="api-method post">POST</span> | `/api/accounts/import` | 管理员 | 二次确认后逐行导入（同一 Body），返回逐行 `results` 与 `importedCount`/`failedCount`；已存在 UID 更新凭据并保留路由池、签到开关与 `storeId`，新账号默认 `poolEnabled=false` |
 | <span class="api-method get">GET</span> | `/api/accounts/{id}/benefits/client-login` | 管理员 | 查询客户端首登礼包状态（活动期、首登、是否已发放），附当前会员等级、到期日与光子额度（上游标记不展示时省略）；只读，礼包由桌面客户端首次激活时发放，本程序不做领取 |
 | <span class="api-method get">GET</span> | `/api/bohrium/session?accountId=...` | 管理员 | 实时检测指定（或首个）账号的 `brmToken` 登录与社区绑定状态 |
 | <span class="api-method post">POST</span> | `/api/bohrium/wechat/qr` | 管理员 | 申请官方微信扫码二维码 |
@@ -39,6 +45,8 @@
 | <span class="api-method post">POST</span> | `/api/bohrium/login/password` | 管理员 | 账号密码登录（Body: `{"account":"...","password":"...","label":"...","ticket":"...","randStr":"...","captchaAppId":194611140}`） |
 | <span class="api-method post">POST</span> | `/api/bohrium/refresh-token` | 管理员 | 手动触发指定或全部账号的 JWT 续期 |
 | <span class="api-method post">POST</span> | `/api/bohrium/logout` | 管理员 | 删除指定账号（`{"accountId":"..."}`）或首个账号凭据 |
+
+批量导入导出使用固定两列 CSV `备注,Token`，导出首行为该表头，第一列是账号的原始备注（空备注保持为空，不以昵称填充）。解析接受可选表头、UTF-8 BOM、CRLF 与 RFC 4180 引号转义（备注内的逗号、引号、换行均可保留），空行以及表头前的空白记录会被跳过；单次最多 200 条记录，请求体上限 1 MiB。Token 解析失败、已过期、重复 UID、列数不符或 Token 为空属于可恢复的行级错误，正式导入仍返回 HTTP `200` 并在 `results` 中给出原因，其他行照常处理；引号未闭合等 CSV 结构错误无法可靠恢复记录边界，会终止对后续文本的扫描。写入前必须至少通过一个上游身份端点确认 Token（账号资料查询成功，或社区会话明确返回 `logged_in=true`），两者均失败时该行拒绝导入，不会覆盖同 UID 的现有凭据。Token 解析出的 UID 已存在时更新凭据并保留路由池状态、签到开关与 `storeId`；CSV 中的非空备注覆盖旧备注，只有空备注才沿用已有备注，新账号的空备注则回退为玻尔昵称。导出是唯一返回完整 Token 的管理接口，`GET /api/accounts` 始终返回脱敏 Token。
 
 ## OpenAI 路由池与 SQLite 7 天会话绑定
 

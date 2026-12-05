@@ -60,13 +60,13 @@ Windows 直接运行 `bohrium-club-auto.exe`。默认监听 `http://127.0.0.1:87
 
 1. 访问 `http://127.0.0.1:8788/`，输入 `BOHRIUM_ADMIN_PASSWORD`（未设置时首次启动会自动生成并输出到日志与 `data/config.json`）。
 2. 点击 **添加 / 登录账号**，支持微信扫码、第三方 OAuth、验证码、密码或导入 `brmToken`；微信扫码若需绑定手机号，可在弹窗内完成图形验证与短信验证（临时绑定会话 10 分钟有效，服务重启后需重新扫码）。
-3. 在「多账号与签到」查看账号余额、每日任务与随机波动签到计划；如需将该账号纳入 `/v1/*` 路由，前往「OpenAI 路由池」手动拖入右侧路由池。
+3. 在「多账号与签到」查看账号余额、每日任务与随机波动签到计划；如需将该账号纳入 `/v1/*` 路由，前往「OpenAI 路由池」手动拖入右侧路由池。账号表首列支持多选，可对选中账号批量签到、续期、导出或删除；「导入账号」与「导出全部」以两列 CSV（`备注,Token`）完成批量迁移。
 
 ---
 
 ## 功能说明
 
-- **多账号管理与持久化**：使用纯 Go SQLite（`data/bohrium.db`，WAL 模式）存储多账号凭据、独立 `storeId`、余额快照、会话绑定与执行日志，支持旧版 `state.json` / `responses.json` 自动迁移。
+- **多账号管理与持久化**：使用纯 Go SQLite（`data/bohrium.db`，WAL 模式）存储多账号凭据、独立 `storeId`、余额快照、会话绑定与执行日志，支持旧版 `state.json` / `responses.json` 自动迁移；账号表支持多选后批量签到、续期、删除，以及两列 CSV（`备注,Token`）的批量导入与导出——导入先在预览中解析 UID、昵称、有效期并标注「新增 / 将更新」，二次确认后才写入数据库（新账号仍默认不入池）。
 - **随机波动定时签到**：支持全部 4 项每日任务（Web 端、桌面端协议任务、文献阅读、学术写作），每个账号按日期计算独立错峰执行槽位，并自动维护 Token 续期。
 - **OpenAI 兼容路由池**：
   - 新账号默认不入池，需在控制台手动拖入后才承接 `/v1/*` 流量；
@@ -161,6 +161,12 @@ docs-site/               VitePress 文档工程
 | `PATCH` / `DELETE` | `/api/accounts/{id}` | 修改备注/签到开关/路由池状态，或删除账号 |
 | `POST` | `/api/accounts/refresh-balances` | 批量刷新所有账号余额 |
 | `POST` | `/api/accounts/run-all` | 立即触发全部启用签到的账号执行每日任务 |
+| `POST` | `/api/accounts/batch/checkin` | 异步顺序执行选中账号的每日任务；暂停或缺少凭据的账号按「已跳过」返回 |
+| `POST` | `/api/accounts/batch/refresh-token` | 批量续期选中账号 Token 并同步资料 |
+| `POST` | `/api/accounts/batch/delete` | 批量删除选中账号并清理其路由绑定 |
+| `POST` | `/api/accounts/export` | 按 `accountIds` 导出 CSV（空数组或空请求体表示全部账号），返回含完整 Token 的 `csv` 字段 |
+| `POST` | `/api/accounts/import/preview` | 解析粘贴的 CSV 并查询账号资料，不写入数据库、不绑定社区 |
+| `POST` | `/api/accounts/import` | 确认后逐行导入账号；新账号默认不入池；行级错误彼此隔离，CSV 结构错误终止后续扫描，非空备注覆盖旧备注 |
 | `POST` | `/api/accounts/{id}/refresh-token` | 手动续期指定账号 Token 并同步资料 |
 | `POST` | `/api/accounts/{id}/tasks/{claim-all,claim,run,run-all}` | 领取或执行指定账号的每日任务 |
 | `GET` | `/api/accounts/{id}/benefits/client-login` | 查询一次性客户端首登礼包状态（活动期 / 首登 / 是否已发放），附当前会员等级与光子额度（上游标记不展示时省略）；只读展示，不做领取 |

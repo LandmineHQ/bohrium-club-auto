@@ -1,6 +1,6 @@
-import { useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { toast } from "sonner"
-import { Plus, RefreshCw, Play } from "lucide-react"
+import { CheckSquare, FileDown, FileUp, Play, Plus, RefreshCw, Trash2 } from "lucide-react"
 import { apiRequest } from "@/lib/api"
 import { pollTaskJob, type TaskJobStartResponse } from "@/lib/taskJobs"
 import { cn, formatNum } from "@/lib/utils"
@@ -16,7 +16,12 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import type { AccountSummaryView, TaskJob } from "@/types/console"
+import { AccountExportDialog, AccountImportDialog } from "./AccountTransferDialogs"
+import type {
+  AccountBatchResultResponse,
+  AccountSummaryView,
+  TaskJob,
+} from "@/types/console"
 
 interface AccountsTableProps {
   accounts: AccountSummaryView[]
@@ -38,10 +43,51 @@ export function AccountsTable({
   onRefreshAll,
 }: AccountsTableProps) {
   const [busyAction, setBusyAction] = useState<string>("")
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const [importOpen, setImportOpen] = useState(false)
+  const [exportOpen, setExportOpen] = useState(false)
   const safeActiveJobs = Array.isArray(activeJobs) ? activeJobs : []
-  const batchRunning =
-    busyAction === "run-all" ||
-    safeActiveJobs.some((j) => j.status === "running" && j.kind === "all_accounts")
+  const serverBatchRunning = safeActiveJobs.some(
+    (j) =>
+      j.status === "running" && (j.kind === "all_accounts" || j.kind === "selected_accounts")
+  )
+  const batchRunning = serverBatchRunning || busyAction === "run-all" || busyAction === "selected:checkin"
+  const selectedBusy = serverBatchRunning || busyAction.startsWith("selected:")
+
+  // Drop selections whose accounts disappeared after a delete or a full refresh.
+  useEffect(() => {
+    const valid = new Set(accounts.map((a) => a.id))
+    setSelectedIds((prev) => {
+      let changed = false
+      const next = new Set<string>()
+      prev.forEach((id) => {
+        if (valid.has(id)) next.add(id)
+        else changed = true
+      })
+      return changed ? next : prev
+    })
+  }, [accounts])
+
+  const selectedAccounts = useMemo(
+    () => accounts.filter((a) => selectedIds.has(a.id)),
+    [accounts, selectedIds]
+  )
+  const selectedCount = selectedAccounts.length
+  const allSelected = accounts.length > 0 && selectedCount === accounts.length
+  const busyWithSelection = selectedBusy || busyAction.startsWith("run:") || batchRunning
+
+  function toggleSelected(id: string, checked: boolean) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (checked) next.add(id)
+      else next.delete(id)
+      return next
+    })
+  }
+
+  function toggleSelectAll() {
+    setSelectedIds(allSelected ? new Set() : new Set(accounts.map((a) => a.id)))
+  }
 
   async function toggleCheckin(acc: AccountSummaryView, enabled: boolean) {
     try {
@@ -127,6 +173,104 @@ export function AccountsTable({
     }
   }
 
+  async function runSelectedCheckins() {
+    if (selectedCount === 0 || batchRunning) return
+    const submittedIds = selectedAccounts.map((a) => a.id)
+    const submittedCount = submittedIds.length
+    setBusyAction("selected:checkin")
+    try {
+      const res = await apiRequest<TaskJobStartResponse>("/api/accounts/batch/checkin", {
+        method: "POST",
+        body: JSON.stringify({ accountIds: submittedIds }),
+      })
+      let list: Array<{ success: boolean; skipped?: boolean }> = res.results || []
+      let errMsg = ""
+      if (res.async && res.job?.id) {
+        const finalJob = await pollTaskJob(res.job.id)
+        if (finalJob.status === "failed") {
+          errMsg = finalJob.error || finalJob.message || "批量签到失败"
+        }
+        if (finalJob.allResults) list = finalJob.allResults
+      }
+      if (errMsg) {
+        toast.error("批量签到失败: " + errMsg)
+      } else {
+        const okCnt = list.filter((x) => x.success).length
+        const skippedCnt = list.filter((x) => x.skipped).length
+        const notRunCnt = Math.max(0, submittedCount - list.length)
+        const msg =
+          `选中账号批量签到完成：${okCnt}/${submittedCount} 成功` +
+          (skippedCnt > 0 ? `，${skippedCnt} 个已跳过（未启用签到或缺少凭据）` : "") +
+          (notRunCnt > 0 ? `，${notRunCnt} 个未执行` : "")
+        if (okCnt === submittedCount) toast.success(msg)
+        else toast.warning(msg)
+      }
+      await onRefreshAll()
+    } catch (err) {
+      toast.error("批量签到失败: " + (err instanceof Error ? err.message : ""))
+      await onRefreshAll()
+    } finally {
+      setBusyAction("")
+    }
+  }
+
+  async function refreshSelectedTokens() {
+    if (selectedCount === 0) return
+    setBusyAction("selected:refresh-token")
+    try {
+      const res = await apiRequest<AccountBatchResultResponse>("/api/accounts/batch/refresh-token", {
+        method: "POST",
+        body: JSON.stringify({ accountIds: selectedAccounts.map((a) => a.id) }),
+      })
+      const rows = res.results || []
+      const failed = rows.filter((r) => !r.success)
+      if (failed.length === 0) {
+        toast.success(`已为 ${res.refreshed || rows.length} 个账号续期 Token`)
+      } else {
+        toast.warning(`续期完成：${res.refreshed || rows.length - failed.length} 成功，${failed.length} 个失败`)
+      }
+      await onRefreshAll()
+    } catch (err) {
+      toast.error("批量续期失败: " + (err instanceof Error ? err.message : ""))
+      await onRefreshAll()
+    } finally {
+      setBusyAction("")
+    }
+  }
+
+  async function deleteSelected() {
+    if (selectedCount === 0) return
+    if (
+      !window.confirm(
+        `确定删除已选中的 ${selectedCount} 个账号吗？其 OpenAI 会话绑定将一并清理，此操作不可恢复。`
+      )
+    ) {
+      return
+    }
+    setBusyAction("selected:delete")
+    try {
+      const res = await apiRequest<AccountBatchResultResponse>("/api/accounts/batch/delete", {
+        method: "POST",
+        body: JSON.stringify({ accountIds: selectedAccounts.map((a) => a.id) }),
+      })
+      const rows = res.results || []
+      const failed = rows.filter((r) => !r.success)
+      if (failed.length === 0) {
+        toast.warning(`已删除 ${res.deleted || rows.length} 个账号`)
+        setSelectedIds(new Set())
+      } else {
+        toast.error(`删除完成：${res.deleted || 0} 个已删除，${failed.length} 个失败`)
+        setSelectedIds(new Set(failed.map((r) => r.accountId)))
+      }
+      await onRefreshAll()
+    } catch (err) {
+      toast.error("批量删除失败: " + (err instanceof Error ? err.message : ""))
+      await onRefreshAll()
+    } finally {
+      setBusyAction("")
+    }
+  }
+
   async function refreshAllBalances() {
     setBusyAction("bal-all")
     try {
@@ -197,6 +341,14 @@ export function AccountsTable({
             <Plus className="h-3.5 w-3.5" />
             添加账号
           </Button>
+          <Button variant="outline" size="sm" onClick={() => setImportOpen(true)}>
+            <FileUp className="h-3.5 w-3.5" />
+            导入账号
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => setExportOpen(true)} disabled={accounts.length === 0}>
+            <FileDown className="h-3.5 w-3.5" />
+            {selectedCount > 0 ? `导出选中 (${selectedCount})` : "导出全部"}
+          </Button>
           <Button
             variant="ghost"
             size="sm"
@@ -213,9 +365,64 @@ export function AccountsTable({
         </div>
       </CardHeader>
 
+      {selectedCount > 0 && (
+        <div className="flex flex-wrap items-center gap-2 border-b bg-muted/40 px-5 py-2.5">
+          <span className="inline-flex items-center gap-1 text-xs font-medium">
+            <CheckSquare className="h-3.5 w-3.5" />
+            已选择 {selectedCount} 个账号
+          </span>
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={busyWithSelection}
+              onClick={runSelectedCheckins}
+            >
+              <Play className="h-3 w-3" />
+              {busyAction === "selected:checkin" ? "签到中..." : "批量签到"}
+            </Button>
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={busyWithSelection}
+              onClick={refreshSelectedTokens}
+            >
+              <RefreshCw className="h-3 w-3" />
+              {busyAction === "selected:refresh-token" ? "续期中..." : "批量续期"}
+            </Button>
+            <Button variant="outline" size="xs" disabled={busyWithSelection} onClick={() => setExportOpen(true)}>
+              <FileDown className="h-3 w-3" />
+              导出选中
+            </Button>
+            <Button
+              variant="destructiveOutline"
+              size="xs"
+              disabled={busyWithSelection}
+              onClick={deleteSelected}
+            >
+              <Trash2 className="h-3 w-3" />
+              {busyAction === "selected:delete" ? "删除中..." : "批量删除"}
+            </Button>
+            <Button variant="ghost" size="xs" disabled={busyWithSelection} onClick={() => setSelectedIds(new Set())}>
+              取消选择
+            </Button>
+          </div>
+        </div>
+      )}
+
       <Table>
         <TableHeader>
           <TableRow>
+            <TableHead className="w-10 pr-0">
+              <input
+                type="checkbox"
+                className="h-4 w-4 cursor-pointer accent-foreground"
+                checked={allSelected}
+                aria-label={allSelected ? "取消全选账号" : "全选账号"}
+                disabled={selectedBusy}
+                onChange={toggleSelectAll}
+              />
+            </TableHead>
             <TableHead>账号 / 备注 / UID</TableHead>
             <TableHead>光子余额（个人 / 组织）</TableHead>
             <TableHead>登录状态 / 有效期</TableHead>
@@ -227,13 +434,14 @@ export function AccountsTable({
         <TableBody>
           {accounts.length === 0 ? (
             <TableRow>
-              <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
-                暂无账号，请点击「+ 添加账号」登录玻尔账号
+              <TableCell colSpan={7} className="py-8 text-center text-muted-foreground">
+                暂无账号，请点击「+ 添加账号」登录玻尔账号，或通过「导入账号」粘贴 CSV
               </TableCell>
             </TableRow>
           ) : (
             accounts.map((a) => {
               const isSelected = a.id === selectedAccountId
+              const isChecked = selectedIds.has(a.id)
               const daysLeft =
                 a.expiresInSec > 0 ? `剩余 ${Math.floor(a.expiresInSec / 86400)} 天` : "已过期"
               const sc = a.schedule || {}
@@ -248,7 +456,20 @@ export function AccountsTable({
                 a.label && a.nickname && a.label !== a.nickname ? `昵称 ${a.nickname} · ` : ""
 
               return (
-                <TableRow key={a.id} className={cn(isSelected && "bg-accent/50")}>
+                <TableRow
+                  key={a.id}
+                  className={cn(isSelected && "bg-accent/50", isChecked && !isSelected && "bg-muted/40")}
+                >
+                  <TableCell className="w-10 pr-0">
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 cursor-pointer accent-foreground"
+                      checked={isChecked}
+                      aria-label={`选择账号 ${a.displayName}`}
+                      disabled={selectedBusy}
+                      onChange={(e) => toggleSelected(a.id, e.target.checked)}
+                    />
+                  </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-1.5">
                       <span className="font-semibold text-foreground">{a.displayName}</span>
@@ -322,10 +543,13 @@ export function AccountsTable({
                         disabled={
                           busyAction === `run:${a.id}` ||
                           sc.running ||
+                          batchRunning ||
                           safeActiveJobs.some(
                             (j) =>
                               j.status === "running" &&
-                              (j.kind === "all_accounts" || j.accountId === a.id)
+                              j.kind !== "all_accounts" &&
+                              j.kind !== "selected_accounts" &&
+                              j.accountId === a.id
                           )
                         }
                         onClick={() => runSingleCheckin(a)}
@@ -359,6 +583,18 @@ export function AccountsTable({
           )}
         </TableBody>
       </Table>
+
+      <AccountImportDialog
+        open={importOpen}
+        onOpenChange={setImportOpen}
+        onImported={onRefreshAll}
+      />
+      <AccountExportDialog
+        open={exportOpen}
+        onOpenChange={setExportOpen}
+        selectedIds={selectedAccounts.map((a) => a.id)}
+        accountCount={accounts.length}
+      />
     </Card>
   )
 }

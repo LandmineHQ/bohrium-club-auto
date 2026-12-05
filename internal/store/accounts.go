@@ -129,7 +129,6 @@ func (s *Store) upsertAccountInternal(auth AuthState, defaultLabel, preferredSto
 
 	now := time.Now().UTC()
 	nowSec := now.Unix()
-
 	var existing *Account
 	if auth.UserID > 0 {
 		row := s.db.QueryRow(`SELECT `+accountColumns+` FROM accounts WHERE user_id = ?`, auth.UserID)
@@ -139,58 +138,7 @@ func (s *Store) upsertAccountInternal(auth AuthState, defaultLabel, preferredSto
 	}
 
 	if existing != nil {
-		label := existing.Label
-		if strings.TrimSpace(defaultLabel) != "" {
-			label = strings.TrimSpace(defaultLabel)
-		}
-		nick := auth.Nickname
-		if nick == "" {
-			nick = existing.Nickname
-		}
-		phone := auth.Phone
-		if phone == "" {
-			phone = existing.Phone
-		}
-		email := auth.Email
-		if email == "" {
-			email = existing.Email
-		}
-		avatar := auth.Avatar
-		if avatar == "" {
-			avatar = existing.Avatar
-		}
-		method := auth.LoginMethod
-		if method == "" {
-			method = existing.LoginMethod
-		}
-		lastLogin := auth.LastLoginAt
-		if lastLogin.IsZero() {
-			lastLogin = existing.LastLoginAt
-		}
-		lastRefresh := auth.LastRefreshAt
-		if lastRefresh.IsZero() {
-			lastRefresh = existing.LastRefreshAt
-		}
-		storeID := existing.StoreID
-		if storeID == "" {
-			storeID = newUUIDv4()
-		}
-
-		_, err := s.db.Exec(`
-			UPDATE accounts SET
-				org_id = ?, user_type = ?, label = ?, nickname = ?, phone = ?, email = ?, avatar = ?,
-				token = ?, login_method = ?, club_bound = ?, expires_at = ?, last_login_at = ?, last_refresh_at = ?,
-				store_id = ?, health_status = 'active', cooldown_until = 0, last_error = '', updated_at = ?
-			WHERE id = ?
-		`,
-			auth.OrgID, auth.UserType, label, nick, phone, email, avatar,
-			auth.Token, method, boolToInt(auth.ClubBound), toUnix(auth.ExpiresAt), toUnix(lastLogin), toUnix(lastRefresh),
-			storeID, nowSec, existing.ID,
-		)
-		if err != nil {
-			return nil, false, fmt.Errorf("update account %s: %w", existing.ID, err)
-		}
-		updated, _, err := s.GetAccount(existing.ID)
+		updated, err := s.updateAccountFromAuthLocked(existing, auth, defaultLabel)
 		return updated, false, err
 	}
 
@@ -227,6 +175,65 @@ func (s *Store) upsertAccountInternal(auth AuthState, defaultLabel, preferredSto
 	}
 	created, _, err := s.GetAccount(id)
 	return created, true, err
+}
+
+// updateAccountFromAuthLocked applies refreshed credentials to an already persisted account.
+// The caller must hold s.mu; only an UPDATE is issued, so a concurrently deleted account can never
+// be recreated by a late token-refresh write-back.
+func (s *Store) updateAccountFromAuthLocked(existing *Account, auth AuthState, defaultLabel string) (*Account, error) {
+	label := existing.Label
+	if strings.TrimSpace(defaultLabel) != "" {
+		label = strings.TrimSpace(defaultLabel)
+	}
+	nick := auth.Nickname
+	if nick == "" {
+		nick = existing.Nickname
+	}
+	phone := auth.Phone
+	if phone == "" {
+		phone = existing.Phone
+	}
+	email := auth.Email
+	if email == "" {
+		email = existing.Email
+	}
+	avatar := auth.Avatar
+	if avatar == "" {
+		avatar = existing.Avatar
+	}
+	method := auth.LoginMethod
+	if method == "" {
+		method = existing.LoginMethod
+	}
+	lastLogin := auth.LastLoginAt
+	if lastLogin.IsZero() {
+		lastLogin = existing.LastLoginAt
+	}
+	lastRefresh := auth.LastRefreshAt
+	if lastRefresh.IsZero() {
+		lastRefresh = existing.LastRefreshAt
+	}
+	storeID := existing.StoreID
+	if storeID == "" {
+		storeID = newUUIDv4()
+	}
+
+	_, err := s.db.Exec(`
+			UPDATE accounts SET
+				org_id = ?, user_type = ?, label = ?, nickname = ?, phone = ?, email = ?, avatar = ?,
+				token = ?, login_method = ?, club_bound = ?, expires_at = ?, last_login_at = ?, last_refresh_at = ?,
+				store_id = ?, health_status = 'active', cooldown_until = 0, last_error = '', updated_at = ?
+			WHERE id = ?
+		`,
+		auth.OrgID, auth.UserType, label, nick, phone, email, avatar,
+		auth.Token, method, boolToInt(auth.ClubBound), toUnix(auth.ExpiresAt), toUnix(lastLogin), toUnix(lastRefresh),
+		storeID, time.Now().UTC().Unix(), existing.ID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("update account %s: %w", existing.ID, err)
+	}
+	updated, _, err := s.GetAccount(existing.ID)
+	return updated, err
 }
 
 // UpdateAccountSettings updates mutable per-account settings (label, poolEnabled, poolOrder, checkinEnabled).

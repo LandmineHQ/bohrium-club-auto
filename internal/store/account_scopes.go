@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -97,12 +98,26 @@ func (a *AccountScope) StoreID() string {
 	return acc.StoreID
 }
 
+// SetAuth updates the credentials of this persisted account. It never inserts: if the account was
+// deleted while a refresh was in flight, the late write-back reports the deletion instead of
+// resurrecting the row with new settings and a new storeId.
 func (a *AccountScope) SetAuth(auth AuthState) error {
+	a.root.mu.Lock()
+	defer a.root.mu.Unlock()
+
 	acc, ok, err := a.root.GetAccount(a.accountID)
-	if err == nil && ok && auth.UserID == 0 {
-		auth.UserID = acc.UserID
+	if err != nil {
+		return err
 	}
-	_, _, err = a.root.UpsertAccountFromAuth(auth, "")
+	if !ok || acc == nil {
+		return fmt.Errorf("账号不存在: %s", a.accountID)
+	}
+	if auth.UserID == 0 {
+		auth.UserID = acc.UserID
+	} else if acc.UserID > 0 && acc.UserID != auth.UserID {
+		return fmt.Errorf("账号身份已变化，请重新登录")
+	}
+	_, err = a.root.updateAccountFromAuthLocked(acc, auth, "")
 	return err
 }
 

@@ -55,6 +55,50 @@ export interface AccountSummaryView {
   schedule?: AccountScheduleInfo
 }
 
+export interface AccountTransferPreviewItem {
+  index: number
+  label: string
+  userId: number
+  orgId: number
+  nickname: string
+  phone?: string
+  email?: string
+  expiresAt?: string
+  clubBound: boolean
+  existing: boolean
+  effectiveLabel?: string
+  valid: boolean
+  error?: string
+}
+
+export interface AccountTransferPreviewResponse {
+  ok: boolean
+  items: AccountTransferPreviewItem[]
+  validCount: number
+  errorCount: number
+}
+
+export interface AccountExportResponse {
+  ok: boolean
+  count: number
+  csv: string
+}
+
+export interface AccountBatchResultRow {
+  accountId: string
+  displayName?: string
+  success: boolean
+  skipped?: boolean
+  error?: string
+}
+
+export interface AccountBatchResultResponse {
+  ok: boolean
+  results?: AccountBatchResultRow[]
+  deleted?: number
+  refreshed?: number
+}
+
 export interface AccountOverviewSummary {
   totalAccounts: number
   onlineAccounts: number
@@ -228,6 +272,7 @@ export interface TaskJob {
     accountId: string
     displayName: string
     success: boolean
+    skipped?: boolean
     error?: string
   }>
 }

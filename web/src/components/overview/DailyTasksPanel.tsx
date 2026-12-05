@@ -51,11 +51,17 @@ export function DailyTasksPanel({
   const accountJobs = safeActiveJobs.filter(
     (j) =>
       j.status === "running" &&
-      (j.kind === "all_accounts" || !j.accountId || j.accountId === selectedAccountId)
+      (j.kind === "all_accounts" ||
+        j.kind === "selected_accounts" ||
+        !j.accountId ||
+        j.accountId === selectedAccountId)
   )
   const accountAllRunning =
     busyKey === "run-all" ||
-    accountJobs.some((j) => j.kind === "account_all" || j.kind === "all_accounts")
+    accountJobs.some(
+      (j) =>
+        j.kind === "account_all" || j.kind === "all_accounts" || j.kind === "selected_accounts"
+    )
 
   async function claimAll() {
     if (!selectedAccountId) return toast.warning("请先添加账号")
@@ -278,6 +284,7 @@ export function DailyTasksPanel({
                 (j) =>
                   j.kind === "account_all" ||
                   j.kind === "all_accounts" ||
+                  j.kind === "selected_accounts" ||
                   (j.kind === "single_task" &&
                     (j.taskKey === t.taskKey || j.taskKey === t.actionKey))
               )
