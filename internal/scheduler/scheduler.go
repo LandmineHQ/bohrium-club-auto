@@ -36,11 +36,14 @@ type AccountScheduleInfo struct {
 
 // AccountRunResult captures the outcome of running Web check-in tasks for one account.
 type AccountRunResult struct {
-	AccountID   string                `json:"accountId"`
-	DisplayName string                `json:"displayName"`
-	Success     bool                  `json:"success"`
-	Error       string                `json:"error,omitempty"`
-	Result      *bohrium.RunAllResult `json:"result,omitempty"`
+	AccountID   string `json:"accountId"`
+	DisplayName string `json:"displayName"`
+	Success     bool   `json:"success"`
+	// Skipped marks a selected account that was not executed because daily check-in is paused or
+	// its credentials are missing. Error carries the reason; Skipped is false for real failures.
+	Skipped bool                  `json:"skipped,omitempty"`
+	Error   string                `json:"error,omitempty"`
+	Result  *bohrium.RunAllResult `json:"result,omitempty"`
 }
 
 // Status describes the live multi-account scheduler state for the Web Console.

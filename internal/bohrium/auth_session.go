@@ -32,7 +32,7 @@ func (c *Client) CompleteLogin(ctx context.Context, rawToken, method string) (*s
 	}
 
 	// Fetch account profile from www.bohrium.com (/bohrapi/v1/account/info)
-	_, explicitNick, _ := c.fetchAccountProfile(ctx, token, &auth)
+	profileOK, explicitNick, _ := c.fetchAccountProfile(ctx, token, &auth)
 
 	// Check club.bohrium.com session & auto-enroll binding if logged in but not yet bound.
 	clubInfo, err := c.checkClubSession(ctx, token)
@@ -49,9 +49,8 @@ func (c *Client) CompleteLogin(ctx context.Context, rawToken, method string) (*s
 		auth.ClubBound = clubBound
 	}
 
-	// Reject obviously invalid token if both club session and account info failed and token is already expired.
-	if !clubLoggedIn && !auth.ExpiresAt.IsZero() && time.Now().After(auth.ExpiresAt) {
-		return nil, fmt.Errorf("brmToken 已于 %s 过期，请重新登录", auth.ExpiresAt.Local().Format(time.RFC3339))
+	if err := validateResolvedTokenIdentity(&auth, profileOK, clubLoggedIn); err != nil {
+		return nil, err
 	}
 
 	if err := c.store.SetAuth(auth); err != nil {
@@ -64,6 +63,63 @@ func (c *Client) CompleteLogin(ctx context.Context, rawToken, method string) (*s
 		Message: fmt.Sprintf("登录成功（方式: %s，用户: %s / UID %d）", method, nonEmpty(auth.Nickname, "Bohrium用户"), auth.UserID),
 	})
 	return &auth, nil
+}
+
+// PreviewToken validates a pasted brmToken and returns its decoded identity plus any profile
+// fields the upstream exposes, without persisting credentials, writing logs, or enrolling the
+// account into the community. It is the read-only half of the batch-import confirmation step.
+func (c *Client) PreviewToken(ctx context.Context, rawToken string) (*store.AuthState, error) {
+	token := CleanToken(rawToken)
+	if token == "" {
+		return nil, fmt.Errorf("brmToken 不能为空")
+	}
+	claims, err := ParseJWTClaims(token)
+	if err != nil {
+		return nil, fmt.Errorf("解析 brmToken 失败: %w", err)
+	}
+	if !claims.ExpiresAt.IsZero() && !claims.ExpiresAt.After(time.Now()) {
+		return nil, fmt.Errorf("brmToken 已于 %s 过期", claims.ExpiresAt.Local().Format(time.RFC3339))
+	}
+	auth := store.AuthState{
+		Token:         token,
+		UserID:        claims.UserID,
+		OrgID:         claims.OrgID,
+		UserType:      claims.UserType,
+		ExpiresAt:     claims.ExpiresAt,
+		LoginMethod:   "manual_token",
+		LastLoginAt:   time.Now().UTC(),
+		LastRefreshAt: time.Now().UTC(),
+	}
+	profileOK, explicitNick, _ := c.fetchAccountProfile(ctx, token, &auth)
+	clubLoggedIn := false
+	if clubInfo, clubErr := c.checkClubSession(ctx, token); clubErr == nil {
+		clubLoggedIn = clubInfo.LoggedIn
+		applyClubSessionProfile(&auth, clubInfo, explicitNick)
+	}
+	if err := validateResolvedTokenIdentity(&auth, profileOK, clubLoggedIn); err != nil {
+		return nil, err
+	}
+	return &auth, nil
+}
+
+// validateResolvedTokenIdentity refuses a structurally decodable JWT that no upstream identity
+// endpoint confirmed. An unverified token must never overwrite an existing account's credentials;
+// a profile lookup or an explicit club logged-in session is sufficient proof.
+func validateResolvedTokenIdentity(auth *store.AuthState, profileOK, clubLoggedIn bool) error {
+	if auth == nil {
+		return fmt.Errorf("brmToken 未能解析出账号信息")
+	}
+	expired := !auth.ExpiresAt.IsZero() && time.Now().After(auth.ExpiresAt)
+	if !profileOK && !clubLoggedIn {
+		if expired {
+			return fmt.Errorf("brmToken 已于 %s 过期，请重新登录", auth.ExpiresAt.Local().Format(time.RFC3339))
+		}
+		return fmt.Errorf("brmToken 未通过上游身份校验，请确认 Token 有效")
+	}
+	if !clubLoggedIn && expired {
+		return fmt.Errorf("brmToken 已于 %s 过期，请重新登录", auth.ExpiresAt.Local().Format(time.RFC3339))
+	}
+	return nil
 }
 
 // RefreshToken calls /platform-gateway/v1/account/refresh_token to extend the active JWT session.

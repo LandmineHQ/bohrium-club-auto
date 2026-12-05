@@ -1,9 +1,37 @@
 package scheduler
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
+
+	"bohrium-club-auto/internal/store"
 )
+
+func TestRunAccountsManualPropagatesCancellation(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, _, err := st.UpsertAccountFromAuth(store.AuthState{
+		Token: "test-token", UserID: 9001, ExpiresAt: time.Now().Add(time.Hour),
+	}, "Cancel"); err != nil {
+		t.Fatalf("UpsertAccountFromAuth: %v", err)
+	}
+
+	s := &Scheduler{store: st}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := s.RunAllAccountsManual(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("all-account batch must propagate cancellation, got %v", err)
+	}
+	if _, err := s.RunAccountsManual(ctx, []string{"acc_u9001"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("selected batch must propagate cancellation, got %v", err)
+	}
+}
 
 func TestPlannedTimeForAccountDeterministicAndDistinct(t *testing.T) {
 	loc := time.FixedZone("CST", 8*3600)
