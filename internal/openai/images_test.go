@@ -14,6 +14,20 @@ import (
 
 const testGeneratedPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a4i8AAAAASUVORK5CYII="
 
+// testGeneratedJPEG is a minimal JPEG (SOI, APP0/JFIF, EOI): the response decoder
+// checks the returned bytes against the declared output_format, so a jpeg case
+// needs bytes that really are a JPEG.
+const testGeneratedJPEG = "/9j/4AAQSkZJRgABAQAAAQABAAD/2Q=="
+
+// expectedImageB64 returns the fixture whose bytes match the declared output
+// format, because the response decoder verifies that they agree.
+func expectedImageB64(outputFormat string) string {
+	if outputFormat == "jpeg" {
+		return testGeneratedJPEG
+	}
+	return testGeneratedPNG
+}
+
 func postImageGeneration(t *testing.T, baseURL, key, body string) *http.Response {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodPost, baseURL+"/v1/images/generations", strings.NewReader(body))
@@ -59,7 +73,7 @@ func TestImageGenerationsNativeContract(t *testing.T) {
 				}
 				w.Header().Set("Content-Type", "application/json")
 				out := map[string]any{
-					"data": []map[string]any{{"b64_json": testGeneratedPNG, "revised_prompt": "A blue molecule on white"}},
+					"data": []map[string]any{{"b64_json": expectedImageB64(tc.outputFormat), "revised_prompt": "A blue molecule on white"}},
 					"size": "1024x1024", "quality": tc.quality, "output_format": tc.outputFormat,
 					"usage": map[string]any{"input_tokens": 8, "output_tokens": 5, "total_tokens": 13, "input_tokens_details": map[string]any{"text_tokens": 2, "image_tokens": 6, "cached_tokens": 1}},
 				}
@@ -87,7 +101,7 @@ func TestImageGenerationsNativeContract(t *testing.T) {
 				t.Fatalf("missing image data: %v", out)
 			}
 			image, ok := data[0].(map[string]any)
-			if !ok || image["b64_json"] != testGeneratedPNG || image["revised_prompt"] != "A blue molecule on white" {
+			if !ok || image["b64_json"] != expectedImageB64(tc.outputFormat) || image["revised_prompt"] != "A blue molecule on white" {
 				t.Fatalf("native image fields were lost: %v", data)
 			}
 			usage, ok := out["usage"].(map[string]any)
@@ -122,11 +136,17 @@ func TestImageGenerationsNativeContract(t *testing.T) {
 			if len(captured.modelsHeaders) != 0 {
 				t.Fatalf("image generation queried the text model catalog: %v", captured.modelsHeaders)
 			}
+			// The prompt carries the composed instructions, so the caller's own text
+			// stays at the front and the render directives follow it.
+			if prompt, _ := captured.body["prompt"].(string); !strings.HasPrefix(prompt, "Draw a blue molecule\n\n") ||
+				!strings.Contains(prompt, "Render quality:") || !strings.Contains(prompt, "Generate an image from this description.") {
+				t.Errorf("native image prompt lost the caller text or its directives: %q", captured.body["prompt"])
+			}
 			want := map[string]any{
-				"model": tc.model, "prompt": "Draw a blue molecule", "n": float64(1),
+				"model": tc.model, "n": float64(1),
 				"size": "auto", "quality": tc.quality, "background": "auto", "output_format": tc.outputFormat,
 			}
-			if len(captured.body) != len(want) {
+			if len(captured.body) != len(want)+1 {
 				t.Fatalf("unexpected fields in native image payload: %v", captured.body)
 			}
 			for key, value := range want {
@@ -161,11 +181,31 @@ func TestImageGenerationsRejectUnsupportedRequests(t *testing.T) {
 		{"zero images", `{"prompt":"draw","n":0}`},
 		{"fractional count", `{"prompt":"draw","n":1.5}`},
 		{"wrong count type", `{"prompt":"draw","n":"1"}`},
-		{"explicit dimensions", `{"prompt":"draw","size":"1024x1024"}`},
+		{"unshaped size", `{"prompt":"draw","size":"square"}`},
+		{"undersized size", `{"prompt":"draw","size":"512x512"}`},
+		{"misaligned size", `{"prompt":"draw","size":"1023x1023"}`},
+		{"oversized size", `{"prompt":"draw","size":"4096x4096"}`},
 		{"transparent background", `{"prompt":"draw","background":"transparent"}`},
 		{"unsupported format", `{"prompt":"draw","output_format":"webp"}`},
-		{"URL output", `{"prompt":"draw","response_format":"url"}`},
+		{"gif format", `{"prompt":"draw","output_format":"gif"}`},
 		{"stream option", `{"prompt":"draw","stream":true}`},
+		{"partial images", `{"prompt":"draw","partial_images":1}`},
+		{"compression range", `{"prompt":"draw","output_compression":101}`},
+		{"quality xhigh", `{"prompt":"draw","quality":"xhigh"}`},
+		{"quality max", `{"prompt":"draw","quality":"max"}`},
+		{"complexity level", `{"prompt":"draw","complexity":"ultra"}`},
+		{"input fidelity", `{"prompt":"draw","input_fidelity":"medium"}`},
+		{"moderation mode", `{"prompt":"draw","moderation":"strict"}`},
+		{"retired style", `{"prompt":"draw","style":"natural"}`},
+		{"svg object", `{"prompt":"draw","svg":{}}`},
+		{"animated frames", `{"prompt":"draw","frame_count":4}`},
+		{"frame duration", `{"prompt":"draw","frame_duration_ms":50}`},
+		{"reference field", `{"prompt":"draw","reference":"x"}`},
+		{"file identifier", `{"prompt":"draw","file_id":"file-1"}`},
+		{"generation mask", `{"prompt":"draw","mask":"data:image/png;base64,AAA"}`},
+		{"generation markup", `{"prompt":"draw","markup":"data:image/png;base64,AAA"}`},
+		{"long user identifier", `{"prompt":"draw","user":"` + strings.Repeat("u", 257) + `"}`},
+		{"long safety identifier", `{"prompt":"draw","safety_identifier":"` + strings.Repeat("s", 65) + `"}`},
 		{"detail option", `{"prompt":"draw","detail":"fine"}`},
 		{"reference images", `{"prompt":"draw","images":[]}`},
 		{"unknown option", `{"prompt":"draw","seed":123}`},

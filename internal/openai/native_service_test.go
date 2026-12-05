@@ -191,7 +191,7 @@ func TestImageServiceFailoverAndSanitizedErrors(t *testing.T) {
 			_, _ = io.WriteString(w, `{"error":{"message":"insufficient_balance https://secret.upstream.local/token"}}`)
 			return
 		}
-		_, _ = io.WriteString(w, `{"data":[{"b64_json":"aGVsbG8="}]}`)
+		_, _ = io.WriteString(w, `{"data":[{"b64_json":"`+testGeneratedPNG+`"}]}`)
 	})
 	acc, _, err := st.UpsertAccountFromAuth(store.AuthState{Token: "second-token", UserID: 100002, ExpiresAt: time.Now().Add(time.Hour)}, "Second")
 	if err != nil {
@@ -226,7 +226,7 @@ func TestNativeImageRedirectRejected(t *testing.T) {
 			return
 		}
 		reached.Add(1)
-		_, _ = io.WriteString(w, `{"data":[{"b64_json":"aGVsbG8="}]}`)
+		_, _ = io.WriteString(w, `{"data":[{"b64_json":"`+testGeneratedPNG+`"}]}`)
 	})
 	resp, raw := postNative(t, srv.URL, "/v1/images/generations", key, `{"prompt":"test"}`)
 	if resp.StatusCode != 502 || reached.Load() != 0 {
@@ -344,7 +344,7 @@ func TestNativeImageOwnsSettlementRun(t *testing.T) {
 	}))
 	defer billing.Close()
 	_, srv, _, mgr, key, captured := setupTestGatewayEnvWithPolicy(t, true, func(c *config.Config) { off := false; c.Gateway.SessionMirror = &off; c.Gateway.Traces = &off }, func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `{"data":[{"b64_json":"aGVsbG8="}]}`)
+		_, _ = io.WriteString(w, `{"data":[{"b64_json":"`+testGeneratedPNG+`"}]}`)
 	})
 	mgr.SetEndpoints(bohrium.Endpoints{WWWBase: billing.URL})
 	r, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/images/generations", strings.NewReader(`{"prompt":"test"}`))
