@@ -291,6 +291,13 @@ func TestUserBalancePhotonDailyDimension(t *testing.T) {
 			wantTotalRem: -1, wantDailyRem: 16, wantAvail: true,
 		},
 		{
+			name:       "total only leaves the daily dimension disabled",
+			key:        config.APIKey{PhotonQuota: 100},
+			photonUsed: 30, dailyUsed: 0,
+			currency: "PHOTON", wantBalance: "70", wantGranted: "100",
+			wantTotalRem: 70, wantDailyRem: -1, wantAvail: true,
+		},
+		{
 			name:       "daily is tighter in CNY",
 			key:        config.APIKey{PhotonQuota: 100, DailyPhotonQuota: 50},
 			photonUsed: 30, dailyUsed: 40,
@@ -320,6 +327,17 @@ func TestUserBalancePhotonDailyDimension(t *testing.T) {
 			}
 			if resp.Quota.PhotonDailyLimit != tc.key.DailyPhotonQuota || resp.Quota.PhotonDailyUsed != tc.dailyUsed {
 				t.Fatalf("daily fields missing: %+v", resp.Quota)
+			}
+			// A disabled dimension must keep limit 0 while its remaining reports
+			// -1, so clients cannot read "not limited" as "nothing left".
+			if resp.Quota.PhotonLimit != tc.key.PhotonQuota {
+				t.Fatalf("photon_limit = %d, want %d (disabled dimension stays 0)", resp.Quota.PhotonLimit, tc.key.PhotonQuota)
+			}
+			if tc.key.PhotonQuota == 0 && resp.Quota.PhotonRemaining != -1 {
+				t.Fatalf("disabled total dimension must report remaining -1, got %v", resp.Quota.PhotonRemaining)
+			}
+			if tc.key.DailyPhotonQuota == 0 && resp.Quota.PhotonDailyRemain != -1 {
+				t.Fatalf("disabled daily dimension must report remaining -1, got %v", resp.Quota.PhotonDailyRemain)
 			}
 		})
 	}
