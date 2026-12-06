@@ -341,6 +341,8 @@ export interface GatewayApiKey {
   dailyTokenQuota: number
   /** 光子积分限额；与 tokenQuota / dailyTokenQuota 互斥，0 表示不限。 */
   photonQuota: number
+  /** 每日光子积分限额，按调度器时区自然日重置；与 Token 限额互斥，0 表示不限。 */
+  dailyPhotonQuota: number
   status: "active" | "disabled" | "expired" | "quota_exhausted" | string
   requestCount: number
   totalTokens: number
@@ -351,9 +353,13 @@ export interface GatewayApiKey {
   quotaUnit: "TOKEN" | "PHOTON" | ""
   /** 该 Key 已落账的光子积分消耗（含服务端定价估算）。 */
   photonUsed: number
+  /** 该 Key 在当前调度器自然日内的光子积分消耗。 */
+  todayPhotons: number
   remainingQuota?: number
   remainingDailyQuota?: number
   remainingPhotonQuota?: number
+  /** 每日光子额度剩余；未启用该维度时缺省。 */
+  remainingDailyPhotonQuota?: number
 }
 
 export interface GatewayConfigView {

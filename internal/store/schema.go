@@ -185,6 +185,7 @@ CREATE TABLE IF NOT EXISTS gateway_photon_runs (
     request_id   TEXT NOT NULL DEFAULT '',
     cost         REAL NOT NULL DEFAULT 0,
     photon_state TEXT NOT NULL DEFAULT 'settled',
+    created_at   INTEGER NOT NULL DEFAULT 0,
     updated_at   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (api_key_id, run_id)
 );
@@ -192,7 +193,8 @@ CREATE TABLE IF NOT EXISTS gateway_photon_runs (
 CREATE TABLE IF NOT EXISTS gateway_photon_requests (
     request_id TEXT PRIMARY KEY,
     api_key_id TEXT NOT NULL,
-    run_id     TEXT NOT NULL
+    run_id     TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS gateway_key_photon_totals (
     api_key_id   TEXT PRIMARY KEY,
@@ -218,8 +220,21 @@ CREATE TABLE IF NOT EXISTS gateway_key_photon_totals (
 	if err := s.backfillGatewayKeyUsageTotals(); err != nil {
 		return fmt.Errorf("backfill gateway key usage totals: %w", err)
 	}
+	// The column exists before the accounting migration, because that migration
+	// reads and writes it, and again afterwards, because its legacy rebuild
+	// branch recreates gateway_photon_runs from an older table shape. Both calls
+	// are idempotent.
+	if err := s.ensurePhotonLedgerColumns(); err != nil {
+		return fmt.Errorf("migrate gateway photon ledger columns: %w", err)
+	}
 	if err := s.migrateGatewayPhotonAccounting(); err != nil {
 		return fmt.Errorf("migrate gateway photon accounting: %w", err)
+	}
+	if err := s.ensurePhotonLedgerColumns(); err != nil {
+		return fmt.Errorf("migrate gateway photon ledger columns: %w", err)
+	}
+	if err := s.backfillPhotonLedgerTimestamps(); err != nil {
+		return fmt.Errorf("backfill gateway photon ledger timestamps: %w", err)
 	}
 	return nil
 }

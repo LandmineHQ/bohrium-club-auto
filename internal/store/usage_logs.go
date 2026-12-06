@@ -237,8 +237,8 @@ func (s *Store) RecordGatewayUsage(rec GatewayUsageRecord) error {
 		return tx.Commit()
 	}
 	if rec.RunID != "" {
-		if _, err := tx.Exec(`INSERT INTO gateway_photon_requests (request_id, api_key_id, run_id) VALUES (?, ?, ?)
-			ON CONFLICT(request_id) DO NOTHING`, rec.ID, rec.APIKeyID, rec.RunID); err != nil {
+		if _, err := tx.Exec(`INSERT INTO gateway_photon_requests (request_id, api_key_id, run_id, created_at) VALUES (?, ?, ?, ?)
+			ON CONFLICT(request_id) DO NOTHING`, rec.ID, rec.APIKeyID, rec.RunID, rec.CreatedAt.UTC().Unix()); err != nil {
 			return err
 		}
 		var ownerKey, ownerRun string

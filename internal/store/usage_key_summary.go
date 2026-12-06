@@ -45,6 +45,7 @@ func (s *Store) GatewayKeyUsageSummary(now time.Time, timezone string) (map[stri
 		u.APIKeyID = keyID
 		u.TodayRequests = counter.requests
 		u.TodayTokens = counter.tokens
+		u.TodayPhotons = counter.photons
 		out[keyID] = u
 	}
 
@@ -89,6 +90,40 @@ func (s *Store) GatewayKeyUsageForAdmission(apiKeyID string, now time.Time, time
 	return totalTokens, todayTokens, nil
 }
 
+// gatewayDailyPhotonUsage reads daily photon consumption from the durable per-run
+// billing ledger. Each run appears once with its strongest observation, so tool
+// loops, repeated priced refreshes, and a history clear cannot double count.
+func (s *Store) gatewayDailyPhotonUsage(now time.Time, timezone, apiKeyID string) (map[string]float64, error) {
+	out := make(map[string]float64)
+	dayStart := gatewayDayStart(now, timezone)
+	query := `
+		SELECT api_key_id, COALESCE(SUM(MAX(0, cost)), 0) FROM gateway_photon_runs
+		WHERE created_at >= ? AND photon_state IN ('` + PhotonStatePriced + `', '` + PhotonStateSettled + `')`
+	args := []any{dayStart}
+	if apiKeyID != "" {
+		query += ` AND api_key_id = ?`
+		args = append(args, apiKeyID)
+	}
+	query += ` GROUP BY api_key_id`
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var keyID string
+		var photons float64
+		if err := rows.Scan(&keyID, &photons); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(keyID) == "" {
+			keyID = "default"
+		}
+		out[keyID] += photons
+	}
+	return out, rows.Err()
+}
+
 func gatewayDayStart(now time.Time, timezone string) int64 {
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -105,7 +140,9 @@ func gatewayDayStart(now time.Time, timezone string) int64 {
 }
 
 // gatewayDailyUsage combines the retained current-day logs with the durable
-// baseline captured before an administrator clears analytics history.
+// baseline captured before an administrator clears analytics history. Photon
+// usage comes from the durable per-run ledger instead, because a round priced or
+// settled after a history clear has no log row left to aggregate.
 func (s *Store) gatewayDailyUsage(now time.Time, timezone, apiKeyID string) (map[string]gatewayDailyCounter, error) {
 	out := make(map[string]gatewayDailyCounter)
 	dayStart := gatewayDayStart(now, timezone)
@@ -163,7 +200,19 @@ func (s *Store) gatewayDailyUsage(now time.Time, timezone, apiKeyID string) (map
 		baseline.tokens += counter.tokens
 		out[keyID] = baseline
 	}
-	return out, logRows.Err()
+	if err := logRows.Err(); err != nil {
+		return nil, err
+	}
+	dailyPhotons, err := s.gatewayDailyPhotonUsage(now, timezone, apiKeyID)
+	if err != nil {
+		return nil, err
+	}
+	for keyID, photons := range dailyPhotons {
+		counter := out[keyID]
+		counter.photons += photons
+		out[keyID] = counter
+	}
+	return out, nil
 }
 
 // backfillGatewayKeyUsageTotals imports pre-existing analytics exactly once.

@@ -26,6 +26,7 @@ type APIKey struct {
 	TokenQuota       int64    `json:"tokenQuota"`
 	DailyTokenQuota  int64    `json:"dailyTokenQuota"`
 	PhotonQuota      int64    `json:"photonQuota"`
+	DailyPhotonQuota int64    `json:"dailyPhotonQuota"`
 }
 
 // Balance and quota units reported by the gateway and the key management console.
@@ -41,7 +42,7 @@ const (
 // configuration is loaded, so a key can never be billed in two currencies.
 func (k APIKey) QuotaUnit() string {
 	switch {
-	case k.PhotonQuota > 0:
+	case k.PhotonQuota > 0 || k.DailyPhotonQuota > 0:
 		return QuotaUnitPhoton
 	case k.TokenQuota > 0 || k.DailyTokenQuota > 0:
 		return QuotaUnitToken
@@ -55,7 +56,7 @@ func (k APIKey) QuotaUnit() string {
 // Administrator mutations are validated before persistence, so this only guards
 // externally modified files.
 func (k *APIKey) NormalizeQuotaMode() {
-	if k == nil || k.PhotonQuota <= 0 {
+	if k == nil || (k.PhotonQuota <= 0 && k.DailyPhotonQuota <= 0) {
 		return
 	}
 	k.TokenQuota = 0

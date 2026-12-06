@@ -72,7 +72,7 @@ Windows 直接运行 `bohrium-club-auto.exe`。默认监听 `http://127.0.0.1:87
   - 新账号默认不入池，需在控制台手动拖入后才承接 `/v1/*` 流量；
   - 新会话按有效余额比例（个人光子 + 组织余额）加权抽签分配账号，并在 SQLite 中缓存绑定关系，最长保留 7 天后自动清理；
   - 首包前遇到 401/402 自动冷却并切换池内其他可用账号重试；
-  - 独立「API Key 管理」页支持每 Key 默认模型、模型白名单、滑动 60 秒速率、在途并发、RFC3339 有效期、Token 额度（累计/每日）或光子积分限额（`photonQuota`，与 Token 额度互斥）及密钥轮换；
+  - 独立「API Key 管理」页支持每 Key 默认模型、模型白名单、滑动 60 秒速率、在途并发、RFC3339 有效期、Token 额度（累计/每日）或光子积分限额（累计 `photonQuota` 与每日 `dailyPhotonQuota`，两者可共存但与 Token 额度互斥）及密钥轮换；
   - 支持 `/v1/models`、`/v1/user/balance`（CC Switch 通用余额模板，Token 限额按 `TOKEN` 返回，其余 Key 默认返回 `PHOTON`，在控制台选择 CNY（`gateway.balanceCurrency`）后返回折算金额（默认 100 光子 = 1 元），未设限额时余额取自路由池）、`/v1/chat/completions`、`/v1/responses` 及 `chat_completions` / `responses` 双向兼容桥接；
   - 支持同步 `POST /v1/images/generations`（Base64 生图）与 `POST /v1/images/edits`（multipart 文件或 Base64 data URL 编辑，最多 5 张参考图），并支持工具格式的 `POST /v1/tools/search`（网页搜索，复用账号池与轮次光子结算）与 `POST /v1/tools/fetch`（抓取公网网页正文）；以上服务仅允许光子额度或未设消费额度的 Key 调用；
   - 支持轮次级光子结算与用量追踪（工具续跑同轮计费、同 Key 同轮仅累计一次），以及可选的会话镜像、首轮标题与 OTLP 轨迹上报（可通过环境变量分别开关）。
@@ -184,7 +184,7 @@ docs-site/               VitePress 文档工程
 | `GET` / `POST` | `/api/gateway/analytics`、`analytics/logs`、`analytics/purge` | 按时间/Key/模型/账号聚合 Token 看板、详细调用记录分页检索（含推理强度/端点/桥接/计费策略/首字 TTFT/IP/UA/错误来源与环节）与手动清理 |
 | `GET` | `/api/gateway/analytics/error/{requestId}` | 读取单次失败请求留存的入站快照、上游载荷/响应与故障转移链路 |
 | `GET` / `DELETE` | `/api/gateway/bindings` & `bindings/{hash}` | 查询、解绑或清空 7 天会话绑定 |
-| `GET` / `POST` / `PATCH` / `DELETE` | `/api/gateway/keys` & `keys/{id}` | 管理 `/v1/*` API Key、模型/速率/并发/有效期与 Token 或光子积分限额策略及用量（两类额度互斥）；`POST keys/{id}/regenerate` 轮换密钥 |
+| `GET` / `POST` / `PATCH` / `DELETE` | `/api/gateway/keys` & `keys/{id}` | 管理 `/v1/*` API Key、模型/速率/并发/有效期与 Token（累计/每日）或光子积分（累计/每日）限额策略及用量（两类额度互斥）；`POST keys/{id}/regenerate` 轮换密钥 |
 | `POST` | `/api/gateway/{models/refresh,preflight,playground}` | 刷新模型目录、额度预检与在线调试 |
 
 ### OpenAI 兼容接口（`/v1/*`）
