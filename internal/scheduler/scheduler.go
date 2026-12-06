@@ -177,8 +177,8 @@ func (s *Scheduler) tick() {
 		if capDays <= 0 {
 			capDays = config.DefaultErrorCaptureRetentionDays
 		}
-		if purged, err := s.store.PurgeExpiredErrorEvents(nowUTC, capDays); err == nil && purged > 0 {
-			log.Printf("[scheduler] purged %d expired gateway error capture(s) (>%dd retention)", purged, capDays)
+		if purged, err := s.store.PurgeExpiredErrorEvents(nowUTC, capDays, cfg.Gateway.ErrorCaptureTotalLimit()); err == nil && purged > 0 {
+			log.Printf("[scheduler] purged %d gateway error capture(s) (>%dd retention or >%d bytes)", purged, capDays, cfg.Gateway.ErrorCaptureTotalLimit())
 		}
 	}
 

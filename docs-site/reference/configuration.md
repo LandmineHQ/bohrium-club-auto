@@ -37,10 +37,11 @@
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `errorCapture` | `full` | 证据保留档位：`full` 保存脱敏后的入站请求体与上游载荷；`summary` 仅保存结构摘要；`off` 关闭并存空行 |
-| `errorCaptureMaxBytes` | `262144` | **单次失败请求**的证据总预算（4 KiB ~ 4 MiB）；超出时先丢弃请求体/载荷摘录，仍超出则按比例截断 |
+| `errorCaptureMaxBytes` | `20971520` | **单份摘录**上限（64 KiB ~ 64 MiB）：入站请求体与上游载荷各自独立受限，一次失败最多保留两份该大小的证据；超出时按比例截断并标记 `truncated` |
+| `errorCaptureTotalMaxBytes` | `20971520` | **证据表总容量**（1 MiB ~ 256 MiB），与单份上限相互独立；超限时先按保留期删除过期记录，再由旧到新淘汰，当前正在写入的失败记录始终保留 |
 | `errorCaptureRetentionDays` | `14` | 证据保留天数（1 ~ 365），独立于用量记录保留期；清空用量历史时一并删除；表内最多保留 20000 行 |
 
-证据保存在 SQLite `gateway_error_events` 表，与 `gateway_usage_logs` 的 `request_id` 一一对应；`Authorization`、图片像素与 base64 载荷（含 `b64_json`、`file_data`、`source.data` 等形态）永不落库，查询串中的凭据类参数同样会被替换。
+证据保存在 SQLite `gateway_error_events` 表，与 `gateway_usage_logs` 的 `request_id` 一一对应；`Authorization`、图片像素与 base64 载荷（含 `b64_json`、`file_data`、`source.data` 等形态）永不落库，查询串中的凭据类参数同样会被替换。两个字节上限互不推导：单份上限决定一次失败能留下多少内容，总容量上限决定历史证据占用的磁盘空间；先按保留期清理过期记录，再按写入时间由旧到新淘汰，因此一次大请求不会把自己的请求体清空后再入库。
 
 ### 网关模型与余额展示配置
 

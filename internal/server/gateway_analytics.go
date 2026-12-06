@@ -213,7 +213,7 @@ func (s *Server) handleGatewayPurgeAnalytics(w http.ResponseWriter, r *http.Requ
 			if capDays <= 0 {
 				capDays = config.DefaultErrorCaptureRetentionDays
 			}
-			_, _ = s.store.PurgeExpiredErrorEvents(time.Now().UTC(), capDays)
+			_, _ = s.store.PurgeExpiredErrorEvents(time.Now().UTC(), capDays, s.cfg.Get().Gateway.ErrorCaptureTotalLimit())
 		}
 	}
 	if err != nil {

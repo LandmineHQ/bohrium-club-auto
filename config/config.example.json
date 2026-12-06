@@ -53,7 +53,8 @@
     "balanceCurrency": "CNY",
     "photonPerCny": 100,
     "errorCapture": "full",
-    "errorCaptureMaxBytes": 262144,
+    "errorCaptureMaxBytes": 20971520,
+    "errorCaptureTotalMaxBytes": 20971520,
     "errorCaptureRetentionDays": 14,
     "storeId": ""
   },

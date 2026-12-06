@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"bohrium-club-auto/internal/config"
 	"bohrium-club-auto/internal/store"
 )
 
@@ -796,11 +797,14 @@ func (g *Gateway) recordFailureScope(ctx context.Context, sc *requestScope, e *G
 	// carry their own ordinal, so the pair (request_group, attempt_index) is unique.
 	entry.AttemptIndex = len(attempts) + 1
 	if g.respDir != nil {
-		_, budget := g.capturePolicy()
-		reqJSON, upReqJSON, upRespJSON, chainJSON := marshalEvidence(inbound, upReq, upResp, attempts, budget)
+		reqJSON, upReqJSON, upRespJSON, chainJSON := marshalEvidence(inbound, upReq, upResp, attempts)
+		gwCfg := config.GatewayConfig{}
+		if g.cfg != nil {
+			gwCfg = g.cfg.Get().Gateway
+		}
 		g.respDir.RecordRequest(entry)
 		if reqJSON != "" || upReqJSON != "" || upRespJSON != "" || chainJSON != "" {
-			g.respDir.RecordErrorEvent(store.GatewayErrorEvent{
+			if err := g.respDir.RecordErrorEvent(store.GatewayErrorEvent{
 				RequestID:            requestID,
 				CreatedAt:            start.UTC(),
 				Origin:               e.Origin,
@@ -810,64 +814,23 @@ func (g *Gateway) recordFailureScope(ctx context.Context, sc *requestScope, e *G
 				UpstreamRequestJSON:  upReqJSON,
 				UpstreamResponseText: upRespJSON,
 				AttemptChainJSON:     chainJSON,
-			})
+			}, gwCfg.ErrorCaptureTTLDays(), gwCfg.ErrorCaptureTotalLimit()); err != nil {
+				// Evidence is diagnostic: a storage failure must never change the
+				// response the caller already received.
+				slog.Warn("store error evidence failed", "req_id", requestID, "err", err)
+			}
 		}
 	}
 
 	logGatewayFailure(sc, e, detail, accountLbl, upstreamAPI, model, endpoint, stream)
 }
 
-// marshalEvidence renders the four evidence documents under one shared budget so
-// a single failed request cannot write two full-size payloads. When the total
-// exceeds the budget the redacted body excerpts are dropped first; the structural
-// summaries and the attempt chain always survive.
-func marshalEvidence(inbound *inboundCapture, upReq *upstreamRequestCapture, upResp *upstreamResponseCapture, attempts []attemptRecord, budget int) (reqJSON, upReqJSON, upRespJSON, chainJSON string) {
-	reqJSON = marshalCapture(inbound)
-	upReqJSON = marshalCapture(upReq)
-	upRespJSON = marshalCapture(upResp)
-	chainJSON = marshalCapture(attempts)
-	if budget <= 0 {
-		return
-	}
-	total := len(reqJSON) + len(upReqJSON) + len(upRespJSON) + len(chainJSON)
-	if total <= budget {
-		return
-	}
-	// Drop the heaviest optional content first and keep the summaries.
-	if inbound != nil {
-		inbound.BodyExcerpt = ""
-		reqJSON = marshalCapture(inbound)
-	}
-	if upReq != nil {
-		upReq.PayloadExcerpt = ""
-		upReqJSON = marshalCapture(upReq)
-	}
-	total = len(reqJSON) + len(upReqJSON) + len(upRespJSON) + len(chainJSON)
-	if total > budget && upResp != nil {
-		upResp.BodyExcerpt = ""
-		upRespJSON = marshalCapture(upResp)
-		total = len(reqJSON) + len(upReqJSON) + len(upRespJSON) + len(chainJSON)
-	}
-	if total <= budget {
-		return
-	}
-	// Last resort: bound each document so the row can never exceed the budget.
-	fields := []*string{&reqJSON, &upReqJSON, &upRespJSON, &chainJSON}
-	for total > budget {
-		largest := -1
-		for i, f := range fields {
-			if largest < 0 || len(*f) > len(*fields[largest]) {
-				largest = i
-			}
-		}
-		if largest < 0 || len(*fields[largest]) == 0 {
-			break
-		}
-		target := fields[largest]
-		*target = truncateText(*target, len(*target)*3/4)
-		total = len(reqJSON) + len(upReqJSON) + len(upRespJSON) + len(chainJSON)
-	}
-	return reqJSON, upReqJSON, upRespJSON, chainJSON
+// marshalEvidence renders the four evidence documents of one failed request.
+// Each excerpt was already bounded by the per-capture limit when it was built,
+// so no cross-document budget applies here: trimming at this layer is what used
+// to delete both bodies of a large but perfectly diagnosable failure.
+func marshalEvidence(inbound *inboundCapture, upReq *upstreamRequestCapture, upResp *upstreamResponseCapture, attempts []attemptRecord) (reqJSON, upReqJSON, upRespJSON, chainJSON string) {
+	return marshalCapture(inbound), marshalCapture(upReq), marshalCapture(upResp), marshalCapture(attempts)
 }
 
 func marshalCapture(v any) string {

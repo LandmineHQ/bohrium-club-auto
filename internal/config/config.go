@@ -227,14 +227,18 @@ func defaultConfig(dataDir string) Config {
 			AutoRefresh:   true,
 		},
 		Gateway: GatewayConfig{
-			Enabled:                true,
-			DefaultModel:           "dspro-high",
-			AllowNoAuth:            false,
-			CORSOrigins:            "*",
-			PreflightMode:          true,
-			SciMasterPrompt:        true,
-			AnalyticsRetentionDays: DefaultAnalyticsRetentionDays,
-			PhotonPerCNY:           DefaultPhotonPerCNY,
+			Enabled:                   true,
+			DefaultModel:              "dspro-high",
+			AllowNoAuth:               false,
+			CORSOrigins:               "*",
+			PreflightMode:             true,
+			SciMasterPrompt:           true,
+			AnalyticsRetentionDays:    DefaultAnalyticsRetentionDays,
+			PhotonPerCNY:              DefaultPhotonPerCNY,
+			ErrorCapture:              "full",
+			ErrorCaptureMaxBytes:      DefaultErrorCaptureMaxBytes,
+			ErrorCaptureTotalMaxBytes: DefaultErrorCaptureTotalMaxBytes,
+			ErrorCaptureRetentionDays: DefaultErrorCaptureRetentionDays,
 		},
 	}
 }
@@ -297,9 +301,17 @@ func fillMissingDefaults(cfg *Config, dataDir string) {
 	default:
 		cfg.Gateway.ErrorCapture = "full"
 	}
+	// Both evidence limits are clamped independently: an explicit legacy value
+	// inside the allowed range is preserved, while a hand-edited outlier cannot
+	// disable capture or blow up the database.
 	if cfg.Gateway.ErrorCaptureMaxBytes <= 0 {
 		cfg.Gateway.ErrorCaptureMaxBytes = DefaultErrorCaptureMaxBytes
 	}
+	cfg.Gateway.ErrorCaptureMaxBytes = clampInt(cfg.Gateway.ErrorCaptureMaxBytes, MinErrorCaptureMaxBytes, MaxErrorCaptureMaxBytes)
+	if cfg.Gateway.ErrorCaptureTotalMaxBytes <= 0 {
+		cfg.Gateway.ErrorCaptureTotalMaxBytes = DefaultErrorCaptureTotalMaxBytes
+	}
+	cfg.Gateway.ErrorCaptureTotalMaxBytes = clampInt(cfg.Gateway.ErrorCaptureTotalMaxBytes, MinErrorCaptureTotalMaxBytes, MaxErrorCaptureTotalMaxBytes)
 	if cfg.Gateway.ErrorCaptureRetentionDays <= 0 {
 		cfg.Gateway.ErrorCaptureRetentionDays = DefaultErrorCaptureRetentionDays
 	}
@@ -401,6 +413,21 @@ func (m *Manager) saveLocked() error {
 		return err
 	}
 	return os.Rename(tmp, m.path)
+}
+
+// clampInt bounds v to [low, high]; a reversed range returns low so a
+// misconfigured constant can never widen a limit.
+func clampInt(v, low, high int) int {
+	if high < low {
+		return low
+	}
+	if v < low {
+		return low
+	}
+	if v > high {
+		return high
+	}
+	return v
 }
 
 // ValidHHMM checks whether s matches "HH:MM" in 24-hour format.

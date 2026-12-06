@@ -129,8 +129,12 @@ type GatewayConfig struct {
 	// (default, redacted request/upstream bodies), "summary" (structure only),
 	// or "off".
 	ErrorCapture string `json:"errorCapture,omitempty"`
-	// ErrorCaptureMaxBytes caps one stored capture. Absent means 256 KiB.
+	// ErrorCaptureMaxBytes caps each stored excerpt (the redacted caller body and
+	// the redacted upstream payload are bounded independently). Absent means 20 MiB.
 	ErrorCaptureMaxBytes int `json:"errorCaptureMaxBytes,omitempty"`
+	// ErrorCaptureTotalMaxBytes is the independent storage budget for all retained
+	// evidence. Absent means 20 MiB.
+	ErrorCaptureTotalMaxBytes int `json:"errorCaptureTotalMaxBytes,omitempty"`
 	// ErrorCaptureRetentionDays purges retained captures. Absent means 14 days.
 	ErrorCaptureRetentionDays int `json:"errorCaptureRetentionDays,omitempty"`
 	// BalanceCurrency selects PHOTON (default) or CNY for non-token balances.
@@ -143,8 +147,24 @@ type GatewayConfig struct {
 // DefaultPhotonPerCNY is the default conversion rate of the balance endpoint.
 const DefaultPhotonPerCNY = 100
 
-// DefaultErrorCaptureMaxBytes bounds one stored failed-request capture.
-const DefaultErrorCaptureMaxBytes = 256 * 1024
+// Bounds for the two independent evidence limits. A capture limit sizes one
+// excerpt; a total limit sizes the whole retained evidence table.
+const (
+	MinErrorCaptureMaxBytes      = 64 * 1024
+	MaxErrorCaptureMaxBytes      = 64 * 1024 * 1024
+	MinErrorCaptureTotalMaxBytes = 1 * 1024 * 1024
+	MaxErrorCaptureTotalMaxBytes = 256 * 1024 * 1024
+)
+
+// DefaultErrorCaptureMaxBytes bounds one stored excerpt of a failed request. A
+// diagnostic body of a long tool-using conversation routinely exceeds 256 KiB,
+// so the historical 256 KiB ceiling discarded exactly the evidence an
+// investigation needs.
+const DefaultErrorCaptureMaxBytes = 20 * 1024 * 1024
+
+// DefaultErrorCaptureTotalMaxBytes is the default storage budget for the whole
+// evidence table, separate from the per-capture limit.
+const DefaultErrorCaptureTotalMaxBytes = 20 * 1024 * 1024
 
 // DefaultErrorCaptureRetentionDays bounds how long failed-request captures live.
 const DefaultErrorCaptureRetentionDays = 14
@@ -162,12 +182,24 @@ func (g GatewayConfig) ErrorCaptureMode() string {
 	}
 }
 
-// ErrorCaptureLimit returns the per-request evidence budget in bytes.
+// ErrorCaptureLimit returns the per-excerpt capture limit in bytes. The caller
+// body and the upstream payload are each bounded by it, so one failed request
+// can retain at most twice this amount.
 func (g GatewayConfig) ErrorCaptureLimit() int {
 	if g.ErrorCaptureMaxBytes > 0 {
 		return g.ErrorCaptureMaxBytes
 	}
 	return DefaultErrorCaptureMaxBytes
+}
+
+// ErrorCaptureTotalLimit returns the storage budget shared by all retained
+// evidence, in bytes. Retention expiry is applied before this budget is
+// enforced, so a budget shortfall only ever removes the oldest evidence.
+func (g GatewayConfig) ErrorCaptureTotalLimit() int {
+	if g.ErrorCaptureTotalMaxBytes > 0 {
+		return g.ErrorCaptureTotalMaxBytes
+	}
+	return DefaultErrorCaptureTotalMaxBytes
 }
 
 // ErrorCaptureTTLDays returns how long failed-request evidence is retained.

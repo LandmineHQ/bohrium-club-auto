@@ -316,12 +316,13 @@ func (rs *ResponseStore) RecordRequest(entry RequestLogEntry) {
 	}
 }
 
-// RecordErrorEvent persists the diagnostic artifacts of a failed request.
-func (rs *ResponseStore) RecordErrorEvent(ev store.GatewayErrorEvent) {
+// RecordErrorEvent persists the diagnostic artifacts of a failed request and
+// keeps the evidence table inside its retention and byte budgets.
+func (rs *ResponseStore) RecordErrorEvent(ev store.GatewayErrorEvent, retentionDays, totalBytes int) error {
 	if rs == nil || rs.db == nil {
-		return
+		return nil
 	}
-	_ = rs.db.RecordErrorEvent(ev)
+	return rs.db.RecordErrorEvent(ev, retentionDays, totalBytes)
 }
 
 // ErrorEvent returns the stored diagnostics for a request, if retained.
@@ -340,12 +341,13 @@ func (g *Gateway) ErrorEvent(requestID string) (*store.GatewayErrorEvent, bool) 
 	return g.respDir.ErrorEvent(requestID)
 }
 
-// PurgeErrorEvents drops error artifacts older than retentionDays.
-func (rs *ResponseStore) PurgeErrorEvents(now time.Time, retentionDays int) (int64, error) {
+// PurgeErrorEvents drops error artifacts outside retention and then trims the
+// table to the configured byte budget, oldest evidence first.
+func (rs *ResponseStore) PurgeErrorEvents(now time.Time, retentionDays, totalBytes int) (int64, error) {
 	if rs == nil || rs.db == nil {
 		return 0, nil
 	}
-	return rs.db.PurgeExpiredErrorEvents(now, retentionDays)
+	return rs.db.PurgeExpiredErrorEvents(now, retentionDays, totalBytes)
 }
 
 // photonCurrencyFor keeps the persisted currency column consistent with state.
