@@ -60,8 +60,9 @@ type RequestLogEntry struct {
 	FinishReason     string           `json:"finishReason,omitempty"`
 	ToolCalls        []ToolCallRecord `json:"-"`
 	ToolResults      []ToolResult     `json:"-"`
-	TitlePrompt      string           `json:"-"`
-	PhotonCost       float64          `json:"photonCost,omitempty"`
+	TitlePrompt      string            `json:"-"`
+	RunSettlement    runSettlementMode `json:"-"`
+	PhotonCost       float64           `json:"photonCost,omitempty"`
 	PhotonState      string           `json:"photonState,omitempty"`
 	Error            string           `json:"error,omitempty"`
 	// ErrorOrigin/Stage/Code classify a failure: who failed, at which step, and

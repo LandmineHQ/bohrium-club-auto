@@ -145,6 +145,59 @@ func addKeyPhotonDelta(tx *sql.Tx, keyID string, delta float64) error {
 	return err
 }
 
+// FirstRequestIDForRun returns the established billing owner request ID for
+// (apiKeyID, runID), or the earliest recorded request ID for that run if billing
+// has not elected an owner yet.
+func (s *Store) FirstRequestIDForRun(apiKeyID, runID string) (string, error) {
+	if s == nil || s.db == nil {
+		return "", nil
+	}
+	apiKeyID = strings.TrimSpace(apiKeyID)
+	if apiKeyID == "" {
+		apiKeyID = "default"
+	}
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return "", nil
+	}
+	var reqID string
+	err := s.db.QueryRow(`SELECT request_id FROM gateway_photon_runs WHERE api_key_id = ? AND run_id = ?`, apiKeyID, runID).Scan(&reqID)
+	if err == nil && strings.TrimSpace(reqID) != "" {
+		return strings.TrimSpace(reqID), nil
+	}
+	if err != nil && !isErrNoRows(err) {
+		return "", err
+	}
+	err = s.db.QueryRow(`SELECT request_id FROM gateway_photon_requests WHERE api_key_id = ? AND run_id = ? ORDER BY rowid ASC LIMIT 1`, apiKeyID, runID).Scan(&reqID)
+	if isErrNoRows(err) {
+		return "", nil
+	}
+	return strings.TrimSpace(reqID), err
+}
+
+// GetPhotonRunObservation returns the persisted cost and state for (apiKeyID, runID), if any.
+func (s *Store) GetPhotonRunObservation(apiKeyID, runID string) (cost float64, state string, ok bool, err error) {
+	if s == nil || s.db == nil {
+		return 0, "", false, nil
+	}
+	apiKeyID = strings.TrimSpace(apiKeyID)
+	if apiKeyID == "" {
+		apiKeyID = "default"
+	}
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return 0, "", false, nil
+	}
+	err = s.db.QueryRow(`SELECT cost, photon_state FROM gateway_photon_runs WHERE api_key_id = ? AND run_id = ?`, apiKeyID, runID).Scan(&cost, &state)
+	if isErrNoRows(err) {
+		return 0, "", false, nil
+	}
+	if err != nil {
+		return 0, "", false, err
+	}
+	return cost, strings.TrimSpace(state), true, nil
+}
+
 // ListPendingPhotonRecords returns recent generation rows whose photon cost has
 // not been resolved yet, so a restarted gateway can resume polling instead of
 // leaving them pending forever.

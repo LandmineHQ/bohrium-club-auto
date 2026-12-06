@@ -35,6 +35,7 @@ const openRunStaleAfter = 2 * time.Hour
 const openRunSweepInterval = time.Minute
 
 type photonPending struct {
+	PendingKey    string
 	RequestID     string
 	APIKeyID      string
 	AccountID     string
@@ -70,6 +71,22 @@ type photonPending struct {
 	// outbox, sessions and image resources are all keyed by a chat session, so a
 	// standalone image/search service call is settled but never mirrored.
 	SkipMirror bool
+	// PricedOnly polls billing/sessions only to refresh priced estimates and
+	// mark sibling rows shared while the owning run is still open; expiry drops
+	// the poller silently without ever writing "unknown".
+	PricedOnly   bool
+	InitialCost  float64
+	ForceRefresh bool
+}
+
+func (item *photonPending) pendingKey() string {
+	if item == nil {
+		return ""
+	}
+	if strings.TrimSpace(item.PendingKey) != "" {
+		return item.PendingKey
+	}
+	return item.RequestID
 }
 
 // photonTracker resolves the per-request photon cost from Bohrium's native
@@ -80,15 +97,28 @@ type photonTracker struct {
 	store *store.Store
 	cfg   *config.Manager
 
-	mu               sync.Mutex
-	pending          map[string]*photonPending
-	finishedRuns     map[string]time.Time
-	roundTails       map[string]chan struct{}
-	runSteps         map[string]int
-	staleSweepCursor string
-	ctx              context.Context
-	cancel           context.CancelFunc
-	workers          sync.WaitGroup
+	// serviceRunMu serializes service bucket acquire/rollover/due-claim decisions
+	// against SQLite. Strict lock order: serviceRunMu -> store.mu -> mu.
+	serviceRunMu sync.Mutex
+
+	mu                  sync.Mutex
+	pending             map[string]*photonPending
+	finishedRuns        map[string]time.Time
+	closingRuns         map[string]time.Time
+	attachedInFlight    map[string]int
+	attachedDone        map[string]chan struct{}
+	closingServiceRuns  map[string]bool
+	serviceRetryAfter   map[string]time.Time
+	serviceIdleTTL      time.Duration
+	serviceMaxAge       time.Duration
+	servicePricedDelay  time.Duration
+	servicePricedWindow time.Duration
+	roundTails          map[string]chan struct{}
+	runSteps            map[string]int
+	staleSweepCursor    string
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	workers             sync.WaitGroup
 
 	startOnce sync.Once
 	stopOnce  sync.Once
@@ -103,17 +133,26 @@ func newPhotonTracker(mgr *bohrium.Manager, cfg *config.Manager) *photonTracker 
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &photonTracker{
-		mgr:          mgr,
-		store:        st,
-		cfg:          cfg,
-		pending:      make(map[string]*photonPending),
-		finishedRuns: make(map[string]time.Time),
-		roundTails:   make(map[string]chan struct{}),
-		runSteps:     make(map[string]int),
-		ctx:          ctx,
-		cancel:       cancel,
-		stop:         make(chan struct{}),
-		wake:         make(chan struct{}, 1),
+		mgr:                 mgr,
+		store:               st,
+		cfg:                 cfg,
+		pending:             make(map[string]*photonPending),
+		finishedRuns:        make(map[string]time.Time),
+		closingRuns:         make(map[string]time.Time),
+		attachedInFlight:    make(map[string]int),
+		attachedDone:        make(map[string]chan struct{}),
+		closingServiceRuns:  make(map[string]bool),
+		serviceRetryAfter:   make(map[string]time.Time),
+		serviceIdleTTL:      defaultServiceRunIdleTTL,
+		serviceMaxAge:       defaultServiceRunMaxAge,
+		servicePricedDelay:  defaultServicePricedDelay,
+		servicePricedWindow: defaultServicePricedWindow,
+		roundTails:          make(map[string]chan struct{}),
+		runSteps:            make(map[string]int),
+		ctx:                 ctx,
+		cancel:              cancel,
+		stop:                make(chan struct{}),
+		wake:                make(chan struct{}, 1),
 	}
 }
 
@@ -136,12 +175,22 @@ func (p *photonTracker) ResumePending() {
 	case p.wake <- struct{}{}:
 	default:
 	}
+	managedServiceRuns, err := p.store.ListServiceRunIDs()
+	if err != nil {
+		log.Printf("[billing] service run scan failed: %v", err)
+	}
 	records, err := p.store.ListPendingPhotonRecords(0)
 	if err != nil {
 		log.Printf("[billing] pending usage scan failed: %v", err)
 		return
 	}
 	for _, rec := range records {
+		// Service buckets still open or closing in gateway_service_runs must wait
+		// for their debounced rounds/finish before starting the 5-minute settlement
+		// deadline; otherwise a restart mid-debounce would expire them as unknown.
+		if managedServiceRuns[rec.RunID] {
+			continue
+		}
 		p.resume(RequestLogEntry{
 			ID:          rec.ID,
 			APIKeyID:    rec.APIKeyID,
@@ -182,6 +231,16 @@ func (p *photonTracker) Track(entry RequestLogEntry) {
 		status = "cancelled"
 	case entry.Status < 200 || entry.Status >= 300:
 		status = "failed"
+	}
+	switch entry.RunSettlement {
+	case runSettlementAttachedChat:
+		p.schedulePricedRefresh(entry.APIKeyID, entry.AccountID, entry.RunID, entry.ID)
+		return
+	case runSettlementServiceBucket:
+		p.recordServiceRunOutcome(entry, status)
+		p.schedulePricedRefresh(entry.APIKeyID, entry.AccountID, entry.RunID, entry.ID)
+		p.wakeLoop()
+		return
 	}
 	item := &photonPending{
 		RequestID:     entry.ID,
@@ -274,6 +333,9 @@ func (p *photonTracker) Track(entry RequestLogEntry) {
 	previous := p.roundTails[sessionKey]
 	done := make(chan struct{})
 	p.roundTails[sessionKey] = done
+	if !item.HoldsOpenRun && item.SessionID != "" {
+		p.markRunClosingLocked(serviceRunClaimKey(item.APIKeyID, item.AccountID, item.SessionID, item.RunID), now)
+	}
 	p.pending[entry.ID] = item
 	p.startResolverLocked()
 	p.workers.Add(1)
@@ -333,20 +395,96 @@ func (p *photonTracker) startResolverLocked() {
 func (p *photonTracker) run() {
 	ticker := time.NewTicker(photonTickInterval)
 	defer ticker.Stop()
-	var lastSweep time.Time
+	var (
+		lastSweep        time.Time
+		nextServiceCheck time.Time
+		fastTimer        *time.Timer
+		fastCh           <-chan time.Time
+	)
+	stopFast := func() {
+		if fastTimer != nil {
+			if !fastTimer.Stop() {
+				select {
+				case <-fastTimer.C:
+				default:
+				}
+			}
+			fastTimer = nil
+			fastCh = nil
+		}
+	}
+	defer stopFast()
+
+	armFast := func(now time.Time) {
+		stopFast()
+		delay, ok := p.nextFastWakeDelay(now)
+		if !ok || delay >= photonTickInterval {
+			return
+		}
+		if delay < 10*time.Millisecond {
+			delay = 10 * time.Millisecond
+		}
+		fastTimer = time.NewTimer(delay)
+		fastCh = fastTimer.C
+	}
+
+	// Run an initial sweep so expired or closing service buckets persisted across
+	// a restart are flushed immediately without waiting for the first tick.
+	bootNow := time.Now().UTC()
+	p.flushDueServiceRuns(bootNow)
+	nextServiceCheck = p.computeNextServiceCheck(bootNow)
+	armFast(bootNow)
+
 	for {
+		woke := false
 		select {
 		case <-p.stop:
 			return
 		case <-p.wake:
+			woke = true
+		case <-fastCh:
+			woke = true
 		case <-ticker.C:
 		}
+		now := time.Now().UTC()
+		if woke || nextServiceCheck.IsZero() || !now.Before(nextServiceCheck) {
+			p.flushDueServiceRuns(now)
+			nextServiceCheck = p.computeNextServiceCheck(now)
+		}
 		p.pollDue()
-		if now := time.Now().UTC(); now.Sub(lastSweep) >= openRunSweepInterval {
+		if now.Sub(lastSweep) >= openRunSweepInterval {
 			lastSweep = now
 			p.sweepStaleOpenRuns(now)
 		}
+		armFast(time.Now().UTC())
 	}
+}
+
+func (p *photonTracker) computeNextServiceCheck(now time.Time) time.Time {
+	if delay, ok := p.nextServiceFlushDelay(now); ok {
+		return now.Add(delay)
+	}
+	return now.Add(openRunSweepInterval)
+}
+
+func (p *photonTracker) nextFastWakeDelay(now time.Time) (time.Duration, bool) {
+	best, found := p.nextServiceFlushDelay(now)
+	p.mu.Lock()
+	for _, item := range p.pending {
+		if item == nil || item.Done || !item.PricedOnly {
+			continue
+		}
+		d := item.NextAt.Sub(now)
+		if d < 10*time.Millisecond {
+			d = 10 * time.Millisecond
+		}
+		if !found || d < best {
+			best = d
+			found = true
+		}
+	}
+	p.mu.Unlock()
+	return best, found
 }
 
 // sweepStaleOpenRuns settles rounds whose tool batch was never continued. It runs
@@ -420,6 +558,10 @@ func (p *photonTracker) settleStaleOpenRun(item store.OpenRun) {
 			return
 		}
 		client := p.mgr.ForAccount(item.AccountID)
+		claimKey := serviceRunClaimKey(item.APIKeyID, item.AccountID, item.SessionID, item.RunID)
+		if !p.beginCloseAndWaitAttached(claimKey) {
+			return
+		}
 		// A round upstream already settled accepts no finish; releasing its marker is
 		// still mandatory, otherwise the session stays blocked for every later round.
 		closed := p.closeRound(client, item.RunID, item.SessionID, item.CallID, "cancelled", item.APIKeyID, item.AccountID)
@@ -433,5 +575,6 @@ func (p *photonTracker) settleStaleOpenRun(item store.OpenRun) {
 		p.mu.Lock()
 		delete(p.runSteps, item.SessionKey+"\x00"+item.RunID)
 		p.mu.Unlock()
+		p.enqueueSettlementPoll(item.APIKeyID, item.AccountID, item.RunID, "")
 	}()
 }

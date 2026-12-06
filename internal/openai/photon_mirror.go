@@ -61,6 +61,12 @@ func (p *photonTracker) finishRound(item *photonPending) {
 		p.emitTrace(client, item)
 		return
 	}
+	// Block new native-service attachments and wait for any already-in-flight
+	// attached search/image call to finish before closing this round upstream.
+	claimKey := serviceRunClaimKey(item.APIKeyID, item.AccountID, item.SessionID, item.RunID)
+	if !p.beginCloseAndWaitAttached(claimKey) {
+		return
+	}
 	// A finish that keeps failing on an already-settled round must not keep the
 	// marker: the session would stay blocked and settle every later request alone.
 	closed := p.closeRound(client, item.RunID, item.SessionID, item.CallID, item.FinishStatus, item.APIKeyID, item.AccountID)

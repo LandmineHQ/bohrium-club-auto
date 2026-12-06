@@ -81,10 +81,13 @@ func (s *Store) ensureSciXSessionTable() error {
 		}
 	}
 	// Legacy markers have no recoverable settlement identity and cannot be resumed.
-	_, err = s.db.Exec(`UPDATE gateway_scix_sessions SET open_run_id = '', open_call_id = '',
+	if _, err := s.db.Exec(`UPDATE gateway_scix_sessions SET open_run_id = '', open_call_id = '',
 		open_tool_call_ids = '[]', open_run_at = 0,
 		open_account_id = '', open_api_key_id = '', open_session_id = ''
-		WHERE open_run_id <> '' AND open_session_id = ''`)
+		WHERE open_run_id <> '' AND open_session_id = ''`); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_scix_sessions_open_key ON gateway_scix_sessions(open_api_key_id, updated_at DESC)`)
 	return err
 }
 
@@ -310,6 +313,68 @@ func (s *Store) ListStaleOpenRuns(before time.Time, afterSessionKey string) ([]O
 			&run.AccountID, &run.APIKeyID, &run.SessionID); err != nil {
 			return nil, err
 		}
+		if rawIDs != "" {
+			if err := json.Unmarshal([]byte(rawIDs), &run.ToolCallIDs); err != nil {
+				return nil, err
+			}
+		}
+		if started > 0 {
+			run.StartedAt = time.UnixMilli(started).UTC()
+		}
+		out = append(out, run)
+	}
+	return out, rows.Err()
+}
+
+// ListActiveOpenRunsForKey returns non-stale open Chat/Responses tool rounds for
+// an API key, ordered most-recently-updated first so standalone service calls can
+// attach to an active turn on the same key before opening a separate bucket.
+func (s *Store) ListActiveOpenRunsForKey(apiKeyID string, minStartedAt time.Time, limit int) ([]OpenRun, error) {
+	apiKeyID = strings.TrimSpace(apiKeyID)
+	if apiKeyID == "" {
+		apiKeyID = "default"
+	}
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 16
+	}
+	minMs := int64(1)
+	if !minStartedAt.IsZero() && minStartedAt.UTC().UnixMilli() > minMs {
+		minMs = minStartedAt.UTC().UnixMilli()
+	}
+	rows, err := s.db.Query(`SELECT scix_session_id, open_run_id, open_call_id, open_tool_call_ids,
+		open_run_at, open_account_id, open_api_key_id, open_session_id
+		FROM gateway_scix_sessions
+		WHERE open_api_key_id = ?
+		  AND open_run_id <> ''
+		  AND open_session_id <> ''
+		  AND open_account_id <> ''
+		  AND open_run_at >= ?
+		ORDER BY updated_at DESC, open_run_at DESC
+		LIMIT ?`,
+		apiKeyID, minMs, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OpenRun
+	for rows.Next() {
+		var (
+			run     OpenRun
+			rawIDs  string
+			started int64
+		)
+		if err := rows.Scan(&run.SessionKey, &run.RunID, &run.CallID, &rawIDs, &started,
+			&run.AccountID, &run.APIKeyID, &run.SessionID); err != nil {
+			return nil, err
+		}
+		run.RunID = strings.TrimSpace(run.RunID)
+		run.CallID = strings.TrimSpace(run.CallID)
+		run.AccountID = strings.TrimSpace(run.AccountID)
+		run.APIKeyID = strings.TrimSpace(run.APIKeyID)
+		run.SessionID = strings.TrimSpace(run.SessionID)
 		if rawIDs != "" {
 			if err := json.Unmarshal([]byte(rawIDs), &run.ToolCallIDs); err != nil {
 				return nil, err
