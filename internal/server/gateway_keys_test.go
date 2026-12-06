@@ -204,4 +204,196 @@ func TestGatewayAPIKeyQuotaModesAreMutuallyExclusive(t *testing.T) {
 	if toToken.QuotaUnit() != config.QuotaUnitToken || toToken.PhotonQuota != 0 || toToken.TokenQuota != token {
 		t.Fatalf("wrong switched quota: %+v", toToken)
 	}
+
+	// A daily-only photon limit is still photon mode, so it must also block a
+	// token limit and require the daily dimension to be cleared on a switch.
+	dailyPhoton := int64(20)
+	dailyOnly := config.APIKey{ID: "k5", Name: "k5"}
+	if err := applyGatewayAPIKeyRequest(&dailyOnly, gatewayAPIKeyRequest{DailyPhotonQuota: &dailyPhoton}, now); err != nil {
+		t.Fatalf("apply daily photon quota: %v", err)
+	}
+	if dailyOnly.DailyPhotonQuota != 20 || dailyOnly.QuotaUnit() != config.QuotaUnitPhoton {
+		t.Fatalf("daily-only photon quota was not applied: %+v", dailyOnly)
+	}
+	if err := applyGatewayAPIKeyRequest(&dailyOnly, gatewayAPIKeyRequest{DailyTokenQuota: &token}, now); err == nil {
+		t.Fatal("expected mutual exclusion error when adding a daily token quota to a daily photon key")
+	}
+	// Zeroing only the total dimension would leave a mixed key, so the switch
+	// has to clear both photon dimensions explicitly. The admin handler rolls a
+	// rejected mutation back through the config clone; this direct call reports
+	// the mixed state only.
+	if err := applyGatewayAPIKeyRequest(&dailyOnly, gatewayAPIKeyRequest{PhotonQuota: &zero, TokenQuota: &token}, now); err == nil {
+		t.Fatal("expected mixed quota error when the daily photon limit is left set")
+	}
+	if err := applyGatewayAPIKeyRequest(&dailyOnly, gatewayAPIKeyRequest{PhotonQuota: &zero, DailyPhotonQuota: &zero, TokenQuota: &token}, now); err != nil {
+		t.Fatalf("explicit daily photon switch to tokens: %v", err)
+	}
+	if dailyOnly.QuotaUnit() != config.QuotaUnitToken || dailyOnly.DailyPhotonQuota != 0 || dailyOnly.PhotonQuota != 0 || dailyOnly.TokenQuota != token {
+		t.Fatalf("wrong switched daily-only quota: %+v", dailyOnly)
+	}
+
+	negativeDaily := int64(-1)
+	if err := applyGatewayAPIKeyRequest(&config.APIKey{ID: "k6", Name: "k6"}, gatewayAPIKeyRequest{DailyPhotonQuota: &negativeDaily}, now); err == nil {
+		t.Fatal("expected error for negative daily photon quota")
+	}
+}
+
+func TestGatewayKeyDailyPhotonQuotaAdminLifecycle(t *testing.T) {
+	srv, st, password := setupTestServer(t)
+	doAdmin := func(method, path string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		var reader *bytes.Reader
+		if body == nil {
+			reader = bytes.NewReader(nil)
+		} else {
+			raw, _ := json.Marshal(body)
+			reader = bytes.NewReader(raw)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		req.Header.Set("X-Admin-Password", password)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	createdRec := doAdmin(http.MethodPost, "/api/gateway/keys", map[string]any{
+		"name": "daily photon", "photonQuota": 100, "dailyPhotonQuota": 10,
+	})
+	if createdRec.Code != http.StatusOK {
+		t.Fatalf("create key: status=%d body=%s", createdRec.Code, createdRec.Body.String())
+	}
+	var created struct {
+		Key gatewayAPIKeyView `json:"key"`
+	}
+	if err := json.Unmarshal(createdRec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	key := created.Key
+	if key.PhotonQuota != 100 || key.DailyPhotonQuota != 10 || key.QuotaUnit != config.QuotaUnitPhoton {
+		t.Fatalf("daily photon quota not persisted: %+v", key.APIKey)
+	}
+	if key.RemainingPhotonQuota == nil || *key.RemainingPhotonQuota != 100 || key.RemainingDailyPhoton == nil || *key.RemainingDailyPhoton != 10 {
+		t.Fatalf("unexpected initial photon remaining: %+v", key)
+	}
+
+	now := time.Now().UTC()
+	for _, rec := range []store.GatewayUsageRecord{
+		{ID: "daily_photon_owner", CreatedAt: now, APIKeyID: key.ID, RunID: "run_daily_photon", PhotonState: store.PhotonStatePending, Status: 200},
+		{ID: "daily_photon_cont", CreatedAt: now, APIKeyID: key.ID, RunID: "run_daily_photon", PhotonState: store.PhotonStatePending, Status: 200},
+	} {
+		if err := st.RecordGatewayUsage(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.UpdateGatewayUsagePhoton("daily_photon_owner", key.ID, store.PhotonStatePriced, 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateGatewayUsagePhoton("daily_photon_cont", key.ID, store.PhotonStateSettled, 4); err != nil {
+		t.Fatal(err)
+	}
+
+	listView := func() gatewayAPIKeyView {
+		t.Helper()
+		rec := doAdmin(http.MethodGet, "/api/gateway/keys", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("list keys: status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var list struct {
+			APIKeys []gatewayAPIKeyView `json:"apiKeys"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range list.APIKeys {
+			if item.ID == key.ID {
+				return item
+			}
+		}
+		t.Fatalf("key %s missing from list", key.ID)
+		return gatewayAPIKeyView{}
+	}
+
+	view := listView()
+	if view.TodayPhotons != 4 || view.Status != "active" {
+		t.Fatalf("unexpected partial daily usage: %+v", view)
+	}
+	if view.RemainingDailyPhoton == nil || *view.RemainingDailyPhoton != 6 {
+		t.Fatalf("remaining daily photons = %v, want 6", view.RemainingDailyPhoton)
+	}
+
+	// A run settled twice still counts once, and a full daily budget must flip
+	// the derived status without touching the lifetime dimension.
+	for i := 0; i < 2; i++ {
+		if err := st.UpdateGatewayUsagePhoton("daily_photon_cont", key.ID, store.PhotonStateSettled, 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view = listView()
+	if view.TodayPhotons != 10 || view.PhotonUsed != 10 || view.Status != "quota_exhausted" {
+		t.Fatalf("unexpected exhausted daily usage: %+v", view)
+	}
+	if view.RemainingDailyPhoton == nil || *view.RemainingDailyPhoton != 0 {
+		t.Fatalf("remaining daily photons = %v, want 0", view.RemainingDailyPhoton)
+	}
+	if view.RemainingPhotonQuota == nil || *view.RemainingPhotonQuota != 90 {
+		t.Fatalf("remaining lifetime photons = %v, want 90", view.RemainingPhotonQuota)
+	}
+
+	badRec := doAdmin(http.MethodPatch, "/api/gateway/keys/"+key.ID, map[string]any{"dailyPhotonQuota": -1})
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected negative daily photon rejection, got %d body=%s", badRec.Code, badRec.Body.String())
+	}
+
+	for _, mixed := range []map[string]any{
+		{"dailyPhotonQuota": 5, "tokenQuota": 1000},
+		{"dailyPhotonQuota": 5, "dailyTokenQuota": 500},
+	} {
+		rec := doAdmin(http.MethodPatch, "/api/gateway/keys/"+key.ID, mixed)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected mixed quota rejection for %v, got %d body=%s", mixed, rec.Code, rec.Body.String())
+		}
+	}
+	stored := srv.cfg.Get().Gateway.APIKeys
+	for _, item := range stored {
+		if item.ID == key.ID && (item.PhotonQuota != 100 || item.DailyPhotonQuota != 10 || item.TokenQuota != 0 || item.DailyTokenQuota != 0) {
+			t.Fatalf("rejected patch mutated quotas: %+v", item)
+		}
+	}
+
+	switchRec := doAdmin(http.MethodPatch, "/api/gateway/keys/"+key.ID, map[string]any{
+		"photonQuota": 0, "dailyPhotonQuota": 0, "tokenQuota": 1000,
+	})
+	if switchRec.Code != http.StatusOK {
+		t.Fatalf("switch to tokens: status=%d body=%s", switchRec.Code, switchRec.Body.String())
+	}
+	for _, item := range srv.cfg.Get().Gateway.APIKeys {
+		if item.ID == key.ID {
+			if item.PhotonQuota != 0 || item.DailyPhotonQuota != 0 || item.TokenQuota != 1000 || item.QuotaUnit() != config.QuotaUnitToken {
+				t.Fatalf("token switch left a mixed quota: %+v", item)
+			}
+		}
+	}
+	if v := listView(); v.RemainingDailyPhoton != nil || v.RemainingPhotonQuota != nil {
+		t.Fatalf("token key still reports photon remaining: %+v", v)
+	}
+
+	dailyOnlyRec := doAdmin(http.MethodPost, "/api/gateway/keys", map[string]any{
+		"name": "daily only", "dailyPhotonQuota": 5,
+	})
+	if dailyOnlyRec.Code != http.StatusOK {
+		t.Fatalf("create daily-only key: status=%d body=%s", dailyOnlyRec.Code, dailyOnlyRec.Body.String())
+	}
+	var dailyOnly struct {
+		Key gatewayAPIKeyView `json:"key"`
+	}
+	if err := json.Unmarshal(dailyOnlyRec.Body.Bytes(), &dailyOnly); err != nil {
+		t.Fatal(err)
+	}
+	if dailyOnly.Key.QuotaUnit != config.QuotaUnitPhoton || dailyOnly.Key.DailyPhotonQuota != 5 {
+		t.Fatalf("daily-only key is not photon mode: %+v", dailyOnly.Key.APIKey)
+	}
+	if dailyOnly.Key.RemainingPhotonQuota != nil || dailyOnly.Key.RemainingDailyPhoton == nil || *dailyOnly.Key.RemainingDailyPhoton != 5 {
+		t.Fatalf("daily-only key must report only the daily dimension: %+v", dailyOnly.Key)
+	}
 }

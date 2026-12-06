@@ -194,13 +194,14 @@ func isTokenGeneratingEndpoint(path string) bool {
 // tracker (photons) after the upstream call. Rejections are logged as
 // caller-side ingress failures and do not consume the key's own quota.
 func (g *Gateway) enforceKeyQuota(w http.ResponseWriter, r *http.Request, key config.APIKey) bool {
-	if isNativeServiceEndpoint(r.URL.Path) && key.PhotonQuota <= 0 && (key.TokenQuota > 0 || key.DailyTokenQuota > 0) {
+	photonMode := key.PhotonQuota > 0 || key.DailyPhotonQuota > 0
+	if isNativeServiceEndpoint(r.URL.Path) && !photonMode && (key.TokenQuota > 0 || key.DailyTokenQuota > 0) {
 		// Tokens cannot represent image/search service costs. Fail closed rather
 		// than letting a token-limited key consume unlimited non-token services.
 		g.fail(w, r.Context(), newGatewayError("quota_unit_not_supported").Uncounted(), failOptions{})
 		return false
 	}
-	if key.PhotonQuota <= 0 && key.TokenQuota <= 0 && key.DailyTokenQuota <= 0 {
+	if !photonMode && key.TokenQuota <= 0 && key.DailyTokenQuota <= 0 {
 		return true
 	}
 	if !isTokenGeneratingEndpoint(r.URL.Path) && !isNativeServiceEndpoint(r.URL.Path) {
@@ -210,20 +211,34 @@ func (g *Gateway) enforceKeyQuota(w http.ResponseWriter, r *http.Request, key co
 		g.fail(w, r.Context(), newGatewayError("store_error"), failOptions{})
 		return false
 	}
-	if key.PhotonQuota > 0 {
-		used, err := g.mgr.Store().GatewayKeyPhotonUsageForAdmission(key.ID)
-		if err != nil {
-			g.fail(w, r.Context(), newGatewayError("store_error").WithDetail(err.Error()), failOptions{})
-			return false
+	timezone := g.cfg.Get().Schedule.Timezone
+	if photonMode {
+		if key.PhotonQuota > 0 {
+			used, err := g.mgr.Store().GatewayKeyPhotonUsageForAdmission(key.ID)
+			if err != nil {
+				g.fail(w, r.Context(), newGatewayError("store_error").WithDetail(err.Error()), failOptions{})
+				return false
+			}
+			if used >= float64(key.PhotonQuota) {
+				e := newGatewayError("photon_quota_exceeded").Uncounted()
+				g.fail(w, r.Context(), e.WithMessage(fmt.Sprintf("API key photon quota exhausted (%.2f/%d photons)", used, key.PhotonQuota)).WithDetail(e.Message), failOptions{})
+				return false
+			}
 		}
-		if used >= float64(key.PhotonQuota) {
-			e := newGatewayError("photon_quota_exceeded").Uncounted()
-			g.fail(w, r.Context(), e.WithMessage(fmt.Sprintf("API key photon quota exhausted (%.2f/%d photons)", used, key.PhotonQuota)).WithDetail(e.Message), failOptions{})
-			return false
+		if key.DailyPhotonQuota > 0 {
+			todayUsed, err := g.mgr.Store().GatewayKeyDailyPhotonUsageForAdmission(key.ID, time.Now().UTC(), timezone)
+			if err != nil {
+				g.fail(w, r.Context(), newGatewayError("store_error").WithDetail(err.Error()), failOptions{})
+				return false
+			}
+			if todayUsed >= float64(key.DailyPhotonQuota) {
+				e := newGatewayError("daily_photon_quota_exceeded").Uncounted()
+				g.fail(w, r.Context(), e.WithMessage(fmt.Sprintf("API key daily photon quota exhausted (%.2f/%d photons today)", todayUsed, key.DailyPhotonQuota)).WithDetail(e.Message), failOptions{})
+				return false
+			}
 		}
 		return true
 	}
-	timezone := g.cfg.Get().Schedule.Timezone
 	total, today, err := g.mgr.Store().GatewayKeyUsageForAdmission(key.ID, time.Now().UTC(), timezone)
 	if err != nil {
 		g.fail(w, r.Context(), newGatewayError("store_error").WithDetail(err.Error()), failOptions{})

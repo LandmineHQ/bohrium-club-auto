@@ -27,10 +27,12 @@ type gatewayAPIKeyView struct {
 	TodayRequests        int64      `json:"todayRequests"`
 	TodayTokens          int64      `json:"todayTokens"`
 	PhotonUsed           float64    `json:"photonUsed"`
+	TodayPhotons         float64    `json:"todayPhotons"`
 	LastUsedAt           *time.Time `json:"lastUsedAt,omitempty"`
 	RemainingQuota       *int64     `json:"remainingQuota,omitempty"`
 	RemainingDailyQuota  *int64     `json:"remainingDailyQuota,omitempty"`
 	RemainingPhotonQuota *float64   `json:"remainingPhotonQuota,omitempty"`
+	RemainingDailyPhoton *float64   `json:"remainingDailyPhotonQuota,omitempty"`
 }
 
 func deriveGatewayKeyStatus(key config.APIKey, usage store.GatewayKeyUsage, now time.Time) string {
@@ -41,6 +43,9 @@ func deriveGatewayKeyStatus(key config.APIKey, usage store.GatewayKeyUsage, now 
 		return "expired"
 	}
 	if key.PhotonQuota > 0 && usage.PhotonTotal >= float64(key.PhotonQuota) {
+		return "quota_exhausted"
+	}
+	if key.DailyPhotonQuota > 0 && usage.TodayPhotons >= float64(key.DailyPhotonQuota) {
 		return "quota_exhausted"
 	}
 	if key.TokenQuota > 0 && usage.TotalTokens >= key.TokenQuota {
@@ -68,11 +73,16 @@ func (s *Server) gatewayAPIKeyViews(keys []config.APIKey) []gatewayAPIKeyView {
 			TodayRequests: usage.TodayRequests,
 			TodayTokens:   usage.TodayTokens,
 			PhotonUsed:    usage.PhotonTotal,
+			TodayPhotons:  usage.TodayPhotons,
 			LastUsedAt:    usage.LastUsedAt,
 		}
 		if key.PhotonQuota > 0 {
 			remaining := math.Max(0, float64(key.PhotonQuota)-usage.PhotonTotal)
 			view.RemainingPhotonQuota = &remaining
+		}
+		if key.DailyPhotonQuota > 0 {
+			remaining := math.Max(0, float64(key.DailyPhotonQuota)-usage.TodayPhotons)
+			view.RemainingDailyPhoton = &remaining
 		}
 		if key.TokenQuota > 0 {
 			remaining := max(int64(0), key.TokenQuota-usage.TotalTokens)
@@ -104,6 +114,7 @@ type gatewayAPIKeyRequest struct {
 	TokenQuota       *int64    `json:"tokenQuota"`
 	DailyTokenQuota  *int64    `json:"dailyTokenQuota"`
 	PhotonQuota      *int64    `json:"photonQuota"`
+	DailyPhotonQuota *int64    `json:"dailyPhotonQuota"`
 }
 
 type gatewayKeyNotFoundError struct{}
@@ -128,8 +139,9 @@ func normalizeAllowedModels(models []string) []string {
 }
 
 func applyGatewayAPIKeyRequest(key *config.APIKey, body gatewayAPIKeyRequest, now time.Time) error {
-	if body.PhotonQuota != nil && *body.PhotonQuota > 0 &&
-		((body.TokenQuota != nil && *body.TokenQuota > 0) || (body.DailyTokenQuota != nil && *body.DailyTokenQuota > 0)) {
+	enablesPhoton := (body.PhotonQuota != nil && *body.PhotonQuota > 0) || (body.DailyPhotonQuota != nil && *body.DailyPhotonQuota > 0)
+	enablesTokens := (body.TokenQuota != nil && *body.TokenQuota > 0) || (body.DailyTokenQuota != nil && *body.DailyTokenQuota > 0)
+	if enablesPhoton && enablesTokens {
 		return &badInputError{"光子积分限额与 Token 限额互斥，请只保留一种限额"}
 	}
 	if body.Name != nil {
@@ -203,15 +215,21 @@ func applyGatewayAPIKeyRequest(key *config.APIKey, body gatewayAPIKeyRequest, no
 		if *body.PhotonQuota < 0 {
 			return &badInputError{"光子积分限额不能为负数；0 表示不限"}
 		}
-		if *body.PhotonQuota > 0 {
-			// Photon mode is exclusive: clear token limits in the same mutation so a
-			// key can never be billed in two currencies at once.
-			key.TokenQuota = 0
-			key.DailyTokenQuota = 0
-		}
 		key.PhotonQuota = *body.PhotonQuota
 	}
-	if key.PhotonQuota > 0 && (key.TokenQuota > 0 || key.DailyTokenQuota > 0) {
+	if body.DailyPhotonQuota != nil {
+		if *body.DailyPhotonQuota < 0 {
+			return &badInputError{"每日光子积分限额不能为负数；0 表示不限"}
+		}
+		key.DailyPhotonQuota = *body.DailyPhotonQuota
+	}
+	if enablesPhoton {
+		// Photon mode is exclusive: clear token limits in the same mutation so a
+		// key can never be billed in two currencies at once.
+		key.TokenQuota = 0
+		key.DailyTokenQuota = 0
+	}
+	if (key.PhotonQuota > 0 || key.DailyPhotonQuota > 0) && (key.TokenQuota > 0 || key.DailyTokenQuota > 0) {
 		return &badInputError{"光子积分限额与 Token 限额互斥，请只保留一种限额"}
 	}
 	key.UpdatedAt = now.UTC().Format(time.RFC3339)

@@ -573,3 +573,194 @@ func TestToolCallConcurrentCompletionIsScopedAndRunAware(t *testing.T) {
 		t.Fatalf("tool call completed %d times", claims.Load())
 	}
 }
+
+// TestGatewayKeyDailyPhotonUsageFollowsRunLedger verifies that daily photon
+// consumption comes from the per-run ledger, so a tool loop counts once, a later
+// day starts from zero, and a request without a billed round still contributes.
+func TestGatewayKeyDailyPhotonUsageFollowsRunLedger(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+
+	for _, rec := range []GatewayUsageRecord{
+		{ID: "today-a", CreatedAt: now, APIKeyID: "key-daily", RunID: "run-today", PhotonState: PhotonStatePending, Status: 200},
+		{ID: "today-b", CreatedAt: now, APIKeyID: "key-daily", RunID: "run-today", PhotonState: PhotonStatePending, Status: 200},
+		{ID: "yesterday", CreatedAt: now.AddDate(0, 0, -1), APIKeyID: "key-daily", RunID: "run-old", PhotonState: PhotonStatePending, Status: 200},
+		{ID: "other-key", CreatedAt: now, APIKeyID: "key-other", RunID: "run-other", PhotonState: PhotonStatePending, Status: 200},
+	} {
+		if err := st.RecordGatewayUsage(rec); err != nil {
+			t.Fatalf("RecordGatewayUsage(%s): %v", rec.ID, err)
+		}
+	}
+	// One billed round spread over two requests is charged twice by the tracker;
+	// the ledger must keep a single entry for the run.
+	if err := st.UpdateGatewayUsagePhoton("today-a", "key-daily", PhotonStatePriced, 1.5); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateGatewayUsagePhoton("today-b", "key-daily", PhotonStateSettled, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateGatewayUsagePhoton("yesterday", "key-daily", PhotonStateSettled, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateGatewayUsagePhoton("other-key", "key-other", PhotonStateSettled, 11); err != nil {
+		t.Fatal(err)
+	}
+	// A priced request outside a billed round still has to reach the daily ledger.
+	if err := st.RecordGatewayUsage(GatewayUsageRecord{
+		ID: "no-run", CreatedAt: now, APIKeyID: "key-daily", PhotonState: PhotonStateSettled, PhotonCost: 2, Status: 200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	today, err := st.GatewayKeyDailyPhotonUsageForAdmission("key-daily", now, "Asia/Shanghai")
+	if err != nil || today != 5 {
+		t.Fatalf("today photons = %v, err = %v, want 5", today, err)
+	}
+	if other, _ := st.GatewayKeyDailyPhotonUsageForAdmission("key-other", now, "Asia/Shanghai"); other != 11 {
+		t.Fatalf("other key photons = %v, want 11", other)
+	}
+	// A day boundary inside the scheduler timezone must reset the counter.
+	nextDay := now.AddDate(0, 0, 1)
+	if tomorrow, _ := st.GatewayKeyDailyPhotonUsageForAdmission("key-daily", nextDay, "Asia/Shanghai"); tomorrow != 0 {
+		t.Fatalf("next-day photons = %v, want 0", tomorrow)
+	}
+	// The yesterday run is outside today's window but still in the lifetime total.
+	if total, _ := st.GatewayKeyPhotonUsageForAdmission("key-daily"); total != 12 {
+		t.Fatalf("lifetime photons = %v, want 12", total)
+	}
+
+	summary, err := st.GatewayKeyUsageSummary(now, "Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := summary["key-daily"]; got.TodayPhotons != 5 || got.PhotonTotal != 12 {
+		t.Fatalf("summary = %+v, want today 5 total 12", got)
+	}
+}
+
+// TestGatewayKeyDailyPhotonUsageSurvivesHistoryClear verifies that clearing
+// analytics keeps the current-day photons and that a late settlement arrives in
+// the day it was first observed rather than the day it settled.
+func TestGatewayKeyDailyPhotonUsageSurvivesHistoryClear(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	for _, id := range []string{"owner", "continuation"} {
+		if err := st.RecordGatewayUsage(GatewayUsageRecord{
+			ID: id, CreatedAt: now, APIKeyID: "key", RunID: "run", PhotonState: PhotonStatePending, Status: 200,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.UpdateGatewayUsagePhoton("owner", "key", PhotonStatePriced, 0.7); err != nil {
+		t.Fatal(err)
+	}
+	if cleared, err := st.ClearGatewayUsageInTimezone(now, "Asia/Shanghai"); err != nil || cleared != 2 {
+		t.Fatalf("clear = %d, err = %v", cleared, err)
+	}
+	// The run keeps its observation day even though the settlement is late.
+	later := now.AddDate(0, 0, 1)
+	for i := 0; i < 2; i++ {
+		if err := st.UpdateGatewayUsagePhoton("continuation", "key", PhotonStateSettled, 1); err != nil {
+			t.Fatalf("settle %d: %v", i, err)
+		}
+	}
+	if today, _ := st.GatewayKeyDailyPhotonUsageForAdmission("key", now, "Asia/Shanghai"); today != 1 {
+		t.Fatalf("photons after clear = %v, want 1", today)
+	}
+	if tomorrow, _ := st.GatewayKeyDailyPhotonUsageForAdmission("key", later, "Asia/Shanghai"); tomorrow != 0 {
+		t.Fatalf("next-day photons = %v, want 0", tomorrow)
+	}
+	if total, _ := st.GatewayKeyPhotonUsageForAdmission("key"); total != 1 {
+		t.Fatalf("lifetime photons = %v, want 1", total)
+	}
+	// Post-clear usage must accrue on top of the preserved ledger.
+	if err := st.RecordGatewayUsage(GatewayUsageRecord{
+		ID: "after-clear", CreatedAt: now, APIKeyID: "key", RunID: "run-2", PhotonState: PhotonStateSettled, PhotonCost: 2, Status: 200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClearGatewayUsageInTimezone(now, "Asia/Shanghai"); err != nil {
+		t.Fatal(err)
+	}
+	if today, _ := st.GatewayKeyDailyPhotonUsageForAdmission("key", now, "Asia/Shanghai"); today != 3 {
+		t.Fatalf("repeated clear photons = %v, want 3", today)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if today, _ := st.GatewayKeyDailyPhotonUsageForAdmission("key", now, "Asia/Shanghai"); today != 3 {
+		t.Fatalf("reopened photons = %v, want 3", today)
+	}
+}
+
+// TestPhotonLedgerMigratesMissingTimestamps verifies that a database created
+// before the ledger carried observation times is upgraded idempotently and that
+// retained analytics backfill the real day. The construction mirrors a live
+// database: the durable lifetime total was already written by the billing path.
+func TestPhotonLedgerMigratesMissingTimestamps(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	if _, err := st.db.Exec(`DROP TABLE gateway_photon_runs;
+		CREATE TABLE gateway_photon_runs (run_id TEXT PRIMARY KEY, api_key_id TEXT NOT NULL DEFAULT '',
+			request_id TEXT NOT NULL DEFAULT '', cost REAL NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0);
+		INSERT INTO gateway_photon_runs VALUES ('legacy-run', 'key', 'legacy-req', 4, ?);
+		DROP TABLE gateway_photon_requests;
+		CREATE TABLE gateway_photon_requests (request_id TEXT PRIMARY KEY, api_key_id TEXT NOT NULL, run_id TEXT NOT NULL);
+		INSERT INTO gateway_usage_logs (id, created_at, api_key_id, run_id, photon_state, photon_cost) VALUES
+			('legacy-req', ?, 'key', 'legacy-run', 'settled', 4);
+		INSERT INTO gateway_key_photon_totals (api_key_id, photon_total, updated_at) VALUES ('key', 4, ?);
+		DELETE FROM meta WHERE key = 'gateway_photon_accounting_v2';`, now.UnixMilli(), now.Unix(), now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := st.initSchema(); err != nil {
+			t.Fatalf("initSchema %d: %v", i, err)
+		}
+		if today, err := st.GatewayKeyDailyPhotonUsageForAdmission("key", now, "Asia/Shanghai"); err != nil || today != 4 {
+			t.Fatalf("migrated daily %d = %v, err = %v, want 4", i, today, err)
+		}
+		if total, _ := st.GatewayKeyPhotonUsageForAdmission("key"); total != 4 {
+			t.Fatalf("migrated lifetime %d = %v, want 4", i, total)
+		}
+	}
+	// A legacy run with no surviving request falls back to its last update, which
+	// is the only time known for it, and never repeats the charge.
+	if _, err := st.db.Exec(`INSERT INTO gateway_photon_runs (api_key_id, run_id, request_id, cost, photon_state, updated_at)
+		VALUES ('key', 'orphan-run', '', 6, 'settled', ?)`, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.backfillPhotonLedgerTimestamps(); err != nil {
+		t.Fatal(err)
+	}
+	if today, _ := st.GatewayKeyDailyPhotonUsageForAdmission("key", now, "Asia/Shanghai"); today != 10 {
+		t.Fatalf("orphan run backfill = %v, want 10", today)
+	}
+	// A non-zero observation time is never rewritten by a later boot.
+	if _, err := st.db.Exec(`UPDATE gateway_photon_runs SET created_at = ? WHERE run_id = 'legacy-run'`, now.AddDate(0, 0, -1).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.backfillPhotonLedgerTimestamps(); err != nil {
+		t.Fatal(err)
+	}
+	var stamped int64
+	if err := st.db.QueryRow(`SELECT created_at FROM gateway_photon_runs WHERE api_key_id = 'key' AND run_id = 'legacy-run'`).Scan(&stamped); err != nil || stamped != now.AddDate(0, 0, -1).Unix() {
+		t.Fatalf("existing timestamp = %d, err = %v", stamped, err)
+	}
+}

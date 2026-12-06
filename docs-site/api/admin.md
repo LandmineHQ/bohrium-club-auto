@@ -61,9 +61,9 @@
 | <span class="api-method get">GET</span> | `/api/gateway/bindings` | 管理员 | 查看 SQLite 中所有未过期的 7 天会话绑定（`sessionHash`、归属账号、命中次数、到期时间） |
 | <span class="api-method delete">DELETE</span> | `/api/gateway/bindings/{hash}` | 管理员 | 手动解绑单个会话哈希 |
 | <span class="api-method delete">DELETE</span> | `/api/gateway/bindings` | 管理员 | 清空全部会话绑定缓存 |
-| <span class="api-method get">GET</span> | `/api/gateway/keys` | 管理员 | 列出 API Key、派生状态、策略与 SQLite 累计/今日 Token 及累计光子用量（含 `quotaUnit`、`photonUsed` 与光子限额下的 `remainingPhotonQuota`） |
-| <span class="api-method post">POST</span> | `/api/gateway/keys` | 管理员 | 创建新的 `sk-brm-...` API Key，可设置默认模型、白名单、速率、并发、有效期及 Token 或光子积分限额（`photonQuota`，`0` 表示不限；与 Token 额度互斥，冲突返回 HTTP `400`） |
-| <span class="api-method patch">PATCH</span> | `/api/gateway/keys/{id}` | 管理员 | 部分更新指定 Key；缺省字段不修改，`0` 清除数值限制，`expiresAt: ""` 清除过期时间 |
+| <span class="api-method get">GET</span> | `/api/gateway/keys` | 管理员 | 列出 API Key、派生状态、策略与 SQLite 累计/今日 Token 及累计/今日光子用量（含 `quotaUnit`、`photonUsed`、`todayPhotons`、`remainingPhotonQuota` 与每日光子限额下的 `remainingDailyPhotonQuota`） |
+| <span class="api-method post">POST</span> | `/api/gateway/keys` | 管理员 | 创建新的 `sk-brm-...` API Key，可设置默认模型、白名单、速率、并发、有效期及 Token 或光子积分限额（累计 `photonQuota` 与每日 `dailyPhotonQuota`，两者可共存，`0` 表示对应维度不限；任一光子维度启用即与 Token 额度互斥，冲突返回 HTTP `400`） |
+| <span class="api-method patch">PATCH</span> | `/api/gateway/keys/{id}` | 管理员 | 部分更新指定 Key；缺省字段不修改，`0` 清除数值限制，`expiresAt: ""` 清除过期时间。从仅每日光子限额切换到 Token 额度时需同时提交 `photonQuota: 0` 与 `dailyPhotonQuota: 0`，否则返回 HTTP `400` |
 | <span class="api-method post">POST</span> | `/api/gateway/keys/{id}/regenerate` | 管理员 | 轮换密钥并保留 Key ID、策略和历史用量，旧密钥立即失效 |
 | <span class="api-method delete">DELETE</span> | `/api/gateway/keys/{id}` | 管理员 | 吊销并删除指定 API Key，保留历史用量供审计 |
 | <span class="api-method post">POST</span> | `/api/gateway/preflight` | 管理员 | 测试 `/billing/preflight`（支持指定 `accountId` 或使用路由池） |

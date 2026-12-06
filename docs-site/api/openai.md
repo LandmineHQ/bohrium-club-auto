@@ -109,9 +109,9 @@ Bohrium 上游对不同模型限定了原生端点：
 - `Authorization: Bearer sk-brm-...`
 - `x-api-key: sk-brm-...` 或 `api-key: sk-brm-...`
 
-每个 Key 可独立设置默认模型、模型白名单、滑动 60 秒请求上限、最大在途并发、RFC3339 过期时间、累计 Token 额度、每日 Token 额度与光子积分限额（`photonQuota`，整数，`0` 表示不限）；数值 `0` 表示对应限制不启用，过期时间为空表示永不过期。最终可调用范围为全局启用模型与 Key 白名单的交集，模型列表和实际调用使用同一限制。累计用量在 SQLite 中使用独立计数表保存，清理分析日志不会恢复已消耗额度；每日额度按调度器时区的自然日计算。
+每个 Key 可独立设置默认模型、模型白名单、滑动 60 秒请求上限、最大在途并发、RFC3339 过期时间、累计 Token 额度、每日 Token 额度、累计光子积分限额（`photonQuota`，整数）与每日光子积分限额（`dailyPhotonQuota`，整数）；数值 `0` 表示对应限制不启用，过期时间为空表示永不过期。累计用量在 SQLite 中使用独立计数表保存，清理分析日志不会恢复已消耗额度；每日额度按调度器时区的自然日计算。每个 Key 的可用范围为全局启用模型与该 Key 白名单的交集，模型列表和实际调用使用同一限制。
 
-限额类型按 Key 三选一（**不限**、**Token** 或**光子积分**），同一时刻仅有一种生效：设置 `photonQuota > 0` 会自动清零累计/每日 Token 额度，光子限额生效期间提交 Token 额度返回 HTTP `400`，配置文件同时写入两者时以光子限额为准。光子消耗按同一 Key 的计费轮次累计（同轮多条请求共用金额，其余请求标记 `shared`），状态区分已结算整数（`settled`）、小数定价（`priced`）、结算中（`pending`）与未知定价（`unknown`）。轮次收尾只有在该轮已终结时才释放占用：上游对同一轮次的重复收尾返回冲突即视为已结算，被放弃的工具批次由后台扫描终结，因此一次会话不会因某一轮失效而退化为逐请求结算。
+限额类型按 Key 三选一（**不限**、**Token** 或**光子积分**），同一时刻仅有一种生效：设置 `photonQuota > 0` 或 `dailyPhotonQuota > 0` 会自动清零累计/每日 Token 额度，光子限额生效期间提交 Token 额度返回 HTTP `400`，配置文件同时写入两者时以光子限额为准。两个光子维度可同时启用；准入与余额展示取累计、每日两个剩余预算中较紧的一项，任一维度耗尽即返回 `429 daily_photon_quota_exceeded`（每日）或 `429 photon_quota_exceeded`（累计），两种拒绝均不消耗调用方自身额度。光子消耗按同一 Key 的计费轮次计入持久账本（`(api_key_id, run_id)` 仅一行，同轮多条请求共用金额，其余请求标记 `shared`），状态区分已结算整数（`settled`）、小数定价（`priced`）、结算中（`pending`）与未知定价（`unknown`）；`priced` 与 `settled` 均计入额度，定价估算升为结算值时就地刷新而不重复累加。每日用量按轮次首次观察的调度器自然日归属，因此迟到的结算不会跨日移动用量，清空分析日志、重启进程也不会丢失或重复计量。轮次收尾只有在该轮已终结时才释放占用：上游对同一轮次的重复收尾返回冲突即视为已结算，被放弃的工具批次由后台扫描终结，因此一次会话不会因某一轮失效而退化为逐请求结算。
 
 ## 端点一览
 
@@ -119,7 +119,7 @@ Bohrium 上游对不同模型限定了原生端点：
 | --- | --- | --- |
 | `GET` | `/v1/models` | 按 OpenAI 标准列表格式（`object` + `data`）返回当前已启用的模型，并附带 OpenRouter 与多客户端兼容扩展字段 |
 | `GET` | `/v1/models/{id}` | 按模型 ID、`scix/<id>` 或显示名别名（如 `DeepSeek-V4-Pro`）查询单个模型的完整元数据 |
-| `GET` | `/v1/user/balance` | CC Switch 通用余额接口；Token 限额下以 `TOKEN` 为单位返回累计与当日额度取小后的有效剩余，光子限额与未设限额的 Key 默认返回 `PHOTON`，设置 `gateway.balanceCurrency: "CNY"` 后返回折算余额（默认 100 光子 = 1 元），光子明细仍由 `photon_limit`/`photon_used`/`photon_remaining` 给出 |
+| `GET` | `/v1/user/balance` | CC Switch 通用余额接口；Token 限额下以 `TOKEN` 为单位返回累计与当日额度取小后的有效剩余，光子限额与未设限额的 Key 默认返回 `PHOTON`，设置 `gateway.balanceCurrency: "CNY"` 后返回折算余额（默认 100 光子 = 1 元），光子明细仍由 `photon_limit`/`photon_used`/`photon_remaining` 及 `photon_daily_*` 给出 |
 | `POST` | `/v1/chat/completions` | 完整 Chat Completions（SSE/非流式、工具调用、`reasoning_effort`、多模态图像、`response_format`） |
 | `POST` | `/v1/responses` | 完整 Responses API（SSE/非流式、`instructions`、`input` 项数组、工具调用、推理、视觉、`previous_response_id`） |
 | `POST` | `/v1/images/generations` | 同步 Base64 生图（`gpt-image-2.5-flare` / `gpt-image-2.5-sunburst`；完整 OpenAI 字段归一化，`n=1`，`response_format:url` 返回内联 data URL） |
@@ -132,7 +132,7 @@ Bohrium 上游对不同模型限定了原生端点：
 
 ## 图像生成、编辑与搜索
 
-图像、搜索与网页抓取接口沿用 API Key 与速率/并发限制，但不走 Chat/Responses 的工具循环。调用者必须使用**光子额度 Key 或未设消费额度的 Key**；仅 Token 限额的 Key 返回 `403 quota_unit_not_supported`，避免不可按 Token 度量的服务绕过额度控制。光子额度耗尽返回 `429 photon_quota_exceeded`。
+图像、搜索与网页抓取接口沿用 API Key 与速率/并发限制，但不走 Chat/Responses 的工具循环。调用者必须使用**光子额度 Key 或未设消费额度的 Key**；仅 Token 限额的 Key 返回 `403 quota_unit_not_supported`，避免不可按 Token 度量的服务绕过额度控制。光子额度（累计或每日）耗尽返回 `429 photon_quota_exceeded`（累计）或 `429 daily_photon_quota_exceeded`（每日）。
 
 ### 同步图像生成（`POST /v1/images/generations`）
 
@@ -255,7 +255,7 @@ Key 的 `allowedModels` 与全局 `gateway.modelEnabled` 开关统一使用规�
 | 限额类型 | `unit` / `currency` | `balance` 含义 | `quota` 主要字段 |
 | --- | --- | --- | --- |
 | Token（累计 / 每日额度） | `TOKEN` | 累计剩余与每日剩余中的较小值；未设置的维度不参与比较 | `limit`/`used`/`remaining`、`daily_limit`/`daily_used`/`daily_remaining`、`effective_remaining` |
-| 光子积分 | `PHOTON`（默认）或 `CNY` | 默认返回向上取整的剩余光子；选择 `CNY` 时按 `gateway.photonPerCny` 折算，向上取整到分（默认 100 光子 = 1 元） | `photon_limit`/`photon_used`/`photon_remaining`（始终以光子计） |
+| 光子积分（累计 / 每日额度） | `PHOTON`（默认）或 `CNY` | 默认返回累计剩余与每日剩余中较紧者的向上取整光子；选择 `CNY` 时按 `gateway.photonPerCny` 折算，向上取整到分（默认 100 光子 = 1 元） | `photon_limit`/`photon_used`/`photon_remaining`、`photon_daily_limit`/`photon_daily_used`/`photon_daily_remaining`（始终以光子计） |
 | 不限（两类额度均为 `0`） | `PHOTON`（默认）或 `CNY` | 默认返回路由池可用总光子数（向下取整），与 `pool_total` 相同；选择 `CNY` 时对未取整的总光子折算，向上取整到分 | `unlimited`（其余数值字段为 `0`） |
 
 ```bash
@@ -291,14 +291,14 @@ Token 限额示例响应：
 }
 ```
 
-光子积分限额示例响应（已设置 `balanceCurrency: "CNY"`，汇率为 `100`；`photonQuota: 100`，已消耗 12.5 光子，剩余 87.5 光子向上取分后为 0.88 元）：
+光子积分限额示例响应（已设置 `balanceCurrency: "CNY"`，汇率为 `100`；`photonQuota: 100`，`dailyPhotonQuota: 20`，累计已消耗 12.5 光子、当日已消耗 3 光子，取较紧的当日剩余 17 光子向上取分后为 0.17 元）：
 
 ```json
 {
   "object": "balance",
   "is_active": true,
   "is_available": true,
-  "balance": 0.88,
+  "balance": 0.17,
   "currency": "CNY",
   "unit": "CNY",
   "unlimited": false,
@@ -311,12 +311,15 @@ Token 限额示例响应：
     "photon_limit": 100,
     "photon_used": 12.5,
     "photon_remaining": 87.5,
+    "photon_daily_limit": 20,
+    "photon_daily_used": 3,
+    "photon_daily_remaining": 17,
     "unlimited": false
   },
   "balance_infos": [
     {
       "currency": "CNY",
-      "total_balance": "0.88",
+      "total_balance": "0.17",
       "granted_balance": "1.00",
       "topped_up_balance": "0.00"
     }
@@ -360,9 +363,9 @@ Token 限额示例响应：
 
 - `gateway.balanceCurrency` 默认 `PHOTON`；显式设为 `CNY` 后，所有非 Token 限额 Key 的顶层 `currency` / `unit` 及唯一一条 `balance_infos` 都返回 `CNY`。汇率取 `gateway.photonPerCny`（默认 `100`，即 1 光子 = 1 分；缺失或非正数回退 `100`）。可在控制台「OpenAI 兼容接入配置」或通过 `PUT /api/gateway/settings` 保存这两个字段并立即生效，也可停服后编辑配置文件，详见[配置说明](../reference/configuration)。手动编辑配置文件时，错误的 JSON、字段类型或无法解码的数值会导致启动失败；管理 API 遇到非法参数返回 HTTP `400`。
 - CNY 金额向上取整到分，`balance` 为 JSON 数字（例如 `0.70`），`balance_infos` 中的金额为两位小数字符串（例如 `"0.70"`）。折算只影响展示，额度校验、路由权重与账本仍使用原计量单位。光子限额是否可用仍取决于实际剩余光子，正数但不足一分的金额显示 `0.01`。
-- 光子限额和未设限额的 `quota.unit` 保持 `PHOTON`；Token 限额的 `quota.unit` 保持 `TOKEN`。所有模式的 `pool_total` 均为向下取整的总光子数，`pool_unit` 固定为 `PHOTON`，不随顶层展示货币切换；CNY 模式下它与 `balance` 单位不同。
+- 光子限额的 `quota` 同时给出 `photon_limit`/`photon_used`/`photon_remaining` 与 `photon_daily_limit`/`photon_daily_used`/`photon_daily_remaining`。字段口径按维度区分，不可混用：未启用维度的 `photon_limit` / `photon_daily_limit` 为 `0`（即该维度不限额），而对应的 `photon_remaining` / `photon_daily_remaining` 为 `-1`（表示无法用剩余量表达“不限”）；启用维度的 `*_limit` 为配置的整数限额、`*_used` 为已用量、`*_remaining` 为不小于 `0` 的剩余量。顶层 `balance` 取两个已启用维度实际剩余量中较小者，`granted_balance` 取实际授予额度的维度（仅每日额度时取每日限额），因此同时启用两维时 `granted_balance` 可能大于 `balance`。光子限额和未设限额的 `quota.unit` 保持 `PHOTON`；Token 限额的 `quota.unit` 保持 `TOKEN`。所有模式的 `pool_total` 均为向下取整的总光子数，`pool_unit` 固定为 `PHOTON`，不随顶层展示货币切换；CNY 模式下它与 `balance` 单位不同。
 - 网关按根轮次（`run`）结算并追踪原生光子账单：被登记的工具续跑复用其轮次并在完成后结算；同一会话的待续接槽位已占用时，其它工具轮次单独结算，相关工具结果会以新轮次继续转发。同一 Key 的同轮费用只累计一次（其余请求标记 `shared`），已知零额计为 `priced` / `settled`，与未取到定价的 `unknown` 严格区分。
-- 清理分析日志不会重置 Key 累计光子总额；服务重启可从保留日志恢复待查询账单，未到期的防抖服务桶（`gateway_service_runs`）会保留在 SQLite 中待重启后继续计时或立即结算已到期桶，未完成的会话镜像/轨迹同步任务不跨重启重放。
+- 清理分析日志不会重置 Key 累计或每日光子额度；每日用量按计费轮次首次观察的调度器自然日归属，清空日志与迟到结算都不会丢失或重复计量。服务重启可从保留日志恢复待查询账单，未到期的防抖服务桶（`gateway_service_runs`）会保留在 SQLite 中待重启后继续计时或立即结算已到期桶，未完成的会话镜像/轨迹同步任务不跨重启重放。
 - 未设限额时余额随路由池可用总光子变动（路由池为空时返回 `0`）；该端点要求携带具体 API Key，匿名调用返回 HTTP `400`（`api_key_required`）。
 
 ### Chat Completions（流式 + 推理 + 工具调用）

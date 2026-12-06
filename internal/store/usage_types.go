@@ -114,6 +114,7 @@ type GatewayKeyUsage struct {
 	TodayRequests int64      `json:"todayRequests"`
 	TodayTokens   int64      `json:"todayTokens"`
 	PhotonTotal   float64    `json:"photonTotal"`
+	TodayPhotons  float64    `json:"todayPhotons"`
 	LastUsedAt    *time.Time `json:"lastUsedAt,omitempty"`
 }
 
@@ -131,6 +132,7 @@ const (
 type gatewayDailyCounter struct {
 	requests int64
 	tokens   int64
+	photons  float64
 }
 
 // UsageQueryOptions filters and groups gateway analytics queries.

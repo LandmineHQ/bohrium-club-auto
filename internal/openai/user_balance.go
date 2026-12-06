@@ -25,6 +25,9 @@ type UserQuotaView struct {
 	PhotonLimit        int64   `json:"photon_limit"`
 	PhotonUsed         float64 `json:"photon_used"`
 	PhotonRemaining    float64 `json:"photon_remaining"`
+	PhotonDailyLimit   int64   `json:"photon_daily_limit"`
+	PhotonDailyUsed    float64 `json:"photon_daily_used"`
+	PhotonDailyRemain  float64 `json:"photon_daily_remaining"`
 	Unlimited          bool    `json:"unlimited"`
 }
 
@@ -73,7 +76,12 @@ func (g *Gateway) handleGetUserBalance(w http.ResponseWriter, r *http.Request) {
 		g.fail(w, r.Context(), newGatewayError("store_error").WithDetail(err.Error()), failOptions{})
 		return
 	}
-	resp := buildUserBalanceResponse(key, totalUsed, dailyUsed, photonUsed, g.poolTotalPhotons(), cfg.Gateway, now)
+	dailyPhotonUsed, err := g.mgr.Store().GatewayKeyDailyPhotonUsageForAdmission(key.ID, now, cfg.Schedule.Timezone)
+	if err != nil {
+		g.fail(w, r.Context(), newGatewayError("store_error").WithDetail(err.Error()), failOptions{})
+		return
+	}
+	resp := buildUserBalanceResponse(key, totalUsed, dailyUsed, photonUsed, dailyPhotonUsed, g.poolTotalPhotons(), cfg.Gateway, now)
 	WriteJSON(w, http.StatusOK, resp)
 }
 
@@ -90,7 +98,7 @@ func (g *Gateway) poolTotalPhotons() float64 {
 	return total
 }
 
-func buildUserBalanceResponse(key config.APIKey, totalUsed, dailyUsed int64, photonUsed, poolTotal float64, gateway config.GatewayConfig, now time.Time) UserBalanceResponse {
+func buildUserBalanceResponse(key config.APIKey, totalUsed, dailyUsed int64, photonUsed, dailyPhotonUsed, poolTotal float64, gateway config.GatewayConfig, now time.Time) UserBalanceResponse {
 	unit := key.QuotaUnit()
 	active := key.Enabled && !key.Expired(now)
 	currency := gateway.EffectiveBalanceCurrency()
@@ -111,25 +119,35 @@ func buildUserBalanceResponse(key config.APIKey, totalUsed, dailyUsed int64, pho
 
 	switch unit {
 	case config.QuotaUnitPhoton:
-		remaining := math.Max(0, float64(key.PhotonQuota)-photonUsed)
-		balance := json.Number(strconv.FormatInt(int64(math.Ceil(remaining)), 10))
-		granted := strconv.FormatInt(key.PhotonQuota, 10)
+		// A photon key may bound the lifetime total, each calendar day, or both;
+		// the spendable balance is the tightest configured dimension. Exact
+		// rationals keep decimal usage such as 0.7 from leaking binary rounding
+		// into a cent amount.
+		totalRemaining := photonRemainingRat(key.PhotonQuota, photonUsed)
+		dailyRemaining := photonRemainingRat(key.DailyPhotonQuota, dailyPhotonUsed)
+		effective := tighterPhotonBudget(totalRemaining, dailyRemaining)
+		balance := json.Number(strconv.FormatInt(photonCeilRat(effective), 10))
+		grantedQuota := key.PhotonQuota
+		if grantedQuota <= 0 {
+			grantedQuota = key.DailyPhotonQuota
+		}
+		granted := strconv.FormatInt(grantedQuota, 10)
 		zero := "0"
 		if currency == config.QuotaUnitCNY {
-			// Subtract before converting to float so decimal usage such as 0.7
-			// cannot turn an exact cent into 0.30000000000000004 photons.
-			remainder := new(big.Rat).Sub(new(big.Rat).SetInt64(key.PhotonQuota), photonDecimal(photonUsed))
-			balance = photonAmountToCNY(remainder, gateway)
-			granted = photonAmountToCNY(new(big.Rat).SetInt64(key.PhotonQuota), gateway).String()
+			balance = photonAmountToCNY(effective, gateway)
+			granted = photonAmountToCNY(new(big.Rat).SetInt64(grantedQuota), gateway).String()
 			zero = "0.00"
 		}
 		resp.Balance = balance
-		resp.IsAvailable = active && remaining > 0
+		resp.IsAvailable = active && effective != nil && effective.Sign() > 0
 		resp.Quota = UserQuotaView{
-			Unit:            config.QuotaUnitPhoton,
-			PhotonLimit:     key.PhotonQuota,
-			PhotonUsed:      photonUsed,
-			PhotonRemaining: remaining,
+			Unit:              config.QuotaUnitPhoton,
+			PhotonLimit:       key.PhotonQuota,
+			PhotonUsed:        photonUsed,
+			PhotonRemaining:   photonRemainingFloat(totalRemaining),
+			PhotonDailyLimit:  key.DailyPhotonQuota,
+			PhotonDailyUsed:   dailyPhotonUsed,
+			PhotonDailyRemain: photonRemainingFloat(dailyRemaining),
 		}
 		resp.BalanceInfos = append(resp.BalanceInfos, BalanceCurrencyInfo{
 			Currency: currency, TotalBalance: balance.String(), GrantedBalance: granted, ToppedUpBalance: zero,
@@ -200,6 +218,60 @@ func photonDecimal(value float64) *big.Rat {
 	}
 	amount, _ := new(big.Rat).SetString(strconv.FormatFloat(value, 'g', -1, 64))
 	return amount
+}
+
+// photonRemainingRat returns the unspent photons of one quota dimension, or nil
+// when that dimension is unlimited.
+func photonRemainingRat(limit int64, used float64) *big.Rat {
+	if limit <= 0 {
+		return nil
+	}
+	remaining := new(big.Rat).Sub(new(big.Rat).SetInt64(limit), photonDecimal(used))
+	if remaining.Sign() < 0 {
+		remaining.SetInt64(0)
+	}
+	return remaining
+}
+
+// tighterPhotonBudget returns the binding dimension of a photon key.
+func tighterPhotonBudget(total, daily *big.Rat) *big.Rat {
+	switch {
+	case total == nil:
+		return daily
+	case daily == nil:
+		return total
+	case daily.Cmp(total) < 0:
+		return daily
+	default:
+		return total
+	}
+}
+
+// photonCeilRat rounds a spendable photon amount up to whole photons, matching
+// the integer balance reported in photon units.
+func photonCeilRat(amount *big.Rat) int64 {
+	if amount == nil || amount.Sign() <= 0 {
+		return 0
+	}
+	whole, remainder := new(big.Int), new(big.Int)
+	whole.QuoRem(amount.Num(), amount.Denom(), remainder)
+	if remainder.Sign() > 0 {
+		whole.Add(whole, big.NewInt(1))
+	}
+	if !whole.IsInt64() {
+		return math.MaxInt64
+	}
+	return whole.Int64()
+}
+
+// photonRemainingFloat renders one optional budget for JSON, using -1 for an
+// unset dimension so clients can tell "unlimited" from "exhausted".
+func photonRemainingFloat(amount *big.Rat) float64 {
+	if amount == nil {
+		return -1
+	}
+	value, _ := amount.Float64()
+	return value
 }
 
 // photonAmountToCNY rounds up to whole cents using decimal arithmetic. Integer

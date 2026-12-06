@@ -91,17 +91,18 @@ const (
 // process log.
 var errRegistry = map[string]errSpec{
 	// ---- caller side: ingress -------------------------------------------------
-	"invalid_api_key":            {OriginClient, StageIngress, http.StatusUnauthorized, typeAuthentication, "Invalid or missing API key; provide Authorization: Bearer <sk-brm-...>"},
-	"api_key_disabled":           {OriginClient, StageIngress, http.StatusUnauthorized, typeAuthentication, "This API key is disabled."},
-	"api_key_expired":            {OriginClient, StageIngress, http.StatusUnauthorized, typeAuthentication, "This API key has expired."},
-	"api_key_required":           {OriginClient, StageIngress, http.StatusBadRequest, typeInvalidRequest, "This endpoint requires a concrete API key; anonymous access has no key-level quota."},
-	"rate_limit_exceeded":        {OriginClient, StageIngress, http.StatusTooManyRequests, typeRateLimit, "API key request rate limit reached."},
-	"concurrency_limit_exceeded": {OriginClient, StageIngress, http.StatusTooManyRequests, typeRateLimit, "API key concurrency limit reached."},
-	"photon_quota_exceeded":      {OriginClient, StageIngress, http.StatusTooManyRequests, typeInsufficient, "API key photon quota exhausted."},
-	"token_quota_exceeded":       {OriginClient, StageIngress, http.StatusTooManyRequests, typeInsufficient, "API key total token quota exhausted."},
-	"daily_token_quota_exceeded": {OriginClient, StageIngress, http.StatusTooManyRequests, typeInsufficient, "API key daily token quota exhausted."},
-	"quota_unit_not_supported":   {OriginClient, StageIngress, http.StatusForbidden, typePermission, "Image, search, and fetch services require a photon-quota key or a key without consumption quotas."},
-	"client_disconnected":        {OriginClient, StageStream, statusClientClosedRequest, typeClientError, "Client closed the request before it completed."},
+	"invalid_api_key":             {OriginClient, StageIngress, http.StatusUnauthorized, typeAuthentication, "Invalid or missing API key; provide Authorization: Bearer <sk-brm-...>"},
+	"api_key_disabled":            {OriginClient, StageIngress, http.StatusUnauthorized, typeAuthentication, "This API key is disabled."},
+	"api_key_expired":             {OriginClient, StageIngress, http.StatusUnauthorized, typeAuthentication, "This API key has expired."},
+	"api_key_required":            {OriginClient, StageIngress, http.StatusBadRequest, typeInvalidRequest, "This endpoint requires a concrete API key; anonymous access has no key-level quota."},
+	"rate_limit_exceeded":         {OriginClient, StageIngress, http.StatusTooManyRequests, typeRateLimit, "API key request rate limit reached."},
+	"concurrency_limit_exceeded":  {OriginClient, StageIngress, http.StatusTooManyRequests, typeRateLimit, "API key concurrency limit reached."},
+	"photon_quota_exceeded":       {OriginClient, StageIngress, http.StatusTooManyRequests, typeInsufficient, "API key photon quota exhausted."},
+	"daily_photon_quota_exceeded": {OriginClient, StageIngress, http.StatusTooManyRequests, typeInsufficient, "API key daily photon quota exhausted."},
+	"token_quota_exceeded":        {OriginClient, StageIngress, http.StatusTooManyRequests, typeInsufficient, "API key total token quota exhausted."},
+	"daily_token_quota_exceeded":  {OriginClient, StageIngress, http.StatusTooManyRequests, typeInsufficient, "API key daily token quota exhausted."},
+	"quota_unit_not_supported":    {OriginClient, StageIngress, http.StatusForbidden, typePermission, "Image, search, and fetch services require a photon-quota key or a key without consumption quotas."},
+	"client_disconnected":         {OriginClient, StageStream, statusClientClosedRequest, typeClientError, "Client closed the request before it completed."},
 
 	// ---- caller side: decode --------------------------------------------------
 	"read_error":                  {OriginClient, StageDecode, http.StatusBadRequest, typeInvalidRequest, "Failed to read request body."},
