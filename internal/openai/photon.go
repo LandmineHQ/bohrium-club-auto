@@ -35,41 +35,54 @@ const openRunStaleAfter = 2 * time.Hour
 const openRunSweepInterval = time.Minute
 
 type photonPending struct {
-	PendingKey    string
-	RequestID     string
-	APIKeyID      string
-	AccountID     string
-	RunID         string
-	SessionID     string
-	CallID        string
-	FinishStatus  string
-	FirstTurn     bool
-	TitlePrompt   string
-	CreatedAt     time.Time
-	EndedAt       time.Time
-	Traceparent   string
-	InputText     string
-	OutputText    string
-	ReasoningText string
-	FinishReason  string
-	StepIndex     int
-	ToolCalls     []ToolCallRecord
-	ToolResults   []ToolResult
-	EnqueuedAt    time.Time
-	NextAt        time.Time
-	Deadline      time.Time
-	Attempt       int
-	Done          bool
-	LastCost      float64
-	LastState     string
+	PendingKey       string
+	RequestID        string
+	APIKeyID         string
+	AccountID        string
+	Model            string
+	Purpose          string
+	StoreID          string
+	HTTPStatus       int
+	PromptTokens     int64
+	CompletionTokens int64
+	CachedTokens     int64
+	RunID            string
+	SessionID        string
+	CallID           string
+	FinishStatus     string
+	FirstTurn        bool
+	TitlePrompt      string
+	CreatedAt        time.Time
+	EndedAt          time.Time
+	Traceparent      string
+	InputText        string
+	OutputText       string
+	ReasoningText    string
+	FinishReason     string
+	StepIndex        int
+	ToolCalls        []ToolCallRecord
+	ToolResults      []ToolResult
+	EnqueuedAt       time.Time
+	NextAt           time.Time
+	Deadline         time.Time
+	Attempt          int
+	Done             bool
+	LastCost         float64
+	LastState        string
 	// PersistFailures counts failed terminal writes so their retry backs off
 	// instead of repeating a deadline lookup every tick.
 	PersistFailures int
 	HoldsOpenRun    bool
 	NewRun          bool
+	// NonPrimaryModel marks auxiliary and client-hidden models (e.g. summary,
+	// title, vision, standard, advanced). They never bind sessions, open session
+	// mirrors, generate session titles, or emit multi-span agent traces; instead
+	// they settle their standalone run and emit a single LLM trace span.
+	NonPrimaryModel bool
 	// SkipMirror marks runs that have no session to mirror. The client's mirror
 	// outbox, sessions and image resources are all keyed by a chat session, so a
-	// standalone image/search service call is settled but never mirrored.
+	// standalone image/search service call or non-primary model call is settled
+	// without opening a mirror session.
 	SkipMirror bool
 	// PricedOnly polls billing/sessions only to refresh priced estimates and
 	// mark sibling rows shared while the owning run is still open; expiry drops
@@ -247,29 +260,38 @@ func (p *photonTracker) Track(entry RequestLogEntry) {
 		p.wakeLoop()
 		return
 	}
+	nonPrimary := entry.NonPrimaryModel || bohrium.IsKnownAuxiliaryModel(entry.Model)
 	item := &photonPending{
-		RequestID:     entry.ID,
-		APIKeyID:      entry.APIKeyID,
-		AccountID:     entry.AccountID,
-		RunID:         entry.RunID,
-		SessionID:     entry.SessionID,
-		CallID:        entry.CallID,
-		FinishStatus:  status,
-		FirstTurn:     entry.FirstTurn,
-		TitlePrompt:   entry.TitlePrompt,
-		CreatedAt:     entry.CreatedAt,
-		EndedAt:       entry.EndedAt,
-		Traceparent:   entry.Traceparent,
-		InputText:     entry.InputText,
-		OutputText:    entry.OutputText,
-		ReasoningText: entry.ReasoningText,
-		FinishReason:  entry.FinishReason,
-		ToolCalls:     entry.ToolCalls,
-		ToolResults:   entry.ToolResults,
-		SkipMirror:    !mirrorEligibleRun(entry),
-		EnqueuedAt:    now,
-		NextAt:        now,
-		Deadline:      now.Add(photonDeadline),
+		RequestID:        entry.ID,
+		APIKeyID:         entry.APIKeyID,
+		AccountID:        entry.AccountID,
+		Model:            entry.Model,
+		Purpose:          entry.Purpose,
+		StoreID:          entry.StoreID,
+		HTTPStatus:       entry.Status,
+		PromptTokens:     entry.PromptTokens,
+		CompletionTokens: entry.CompletionTokens,
+		CachedTokens:     entry.CachedTokens,
+		RunID:            entry.RunID,
+		SessionID:        entry.SessionID,
+		CallID:           entry.CallID,
+		FinishStatus:     status,
+		FirstTurn:        entry.FirstTurn && !nonPrimary,
+		TitlePrompt:      entry.TitlePrompt,
+		CreatedAt:        entry.CreatedAt,
+		EndedAt:          entry.EndedAt,
+		Traceparent:      entry.Traceparent,
+		InputText:        entry.InputText,
+		OutputText:       entry.OutputText,
+		ReasoningText:    entry.ReasoningText,
+		FinishReason:     entry.FinishReason,
+		ToolCalls:        entry.ToolCalls,
+		ToolResults:      entry.ToolResults,
+		NonPrimaryModel:  nonPrimary,
+		SkipMirror:       !mirrorEligibleRun(entry),
+		EnqueuedAt:       now,
+		NextAt:           now,
+		Deadline:         now.Add(photonDeadline),
 	}
 	p.mu.Lock()
 	select {
@@ -283,7 +305,7 @@ func (p *photonTracker) Track(entry RequestLogEntry) {
 		return
 	}
 	sessionKey := store.ScopedSciXSessionID(item.APIKeyID, item.AccountID, item.SessionID)
-	if p.store != nil && item.SessionID != "" {
+	if p.store != nil && item.SessionID != "" && !item.SkipMirror {
 		open, err := p.store.PeekOpenRunMeta(sessionKey)
 		if err != nil {
 			log.Printf("[billing] run=%s read open round failed: %v", item.RunID, err)

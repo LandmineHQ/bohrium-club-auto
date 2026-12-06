@@ -36,6 +36,8 @@ type RouteRequest struct {
 	ToolCallID          string   // Outermost tool call this continuation answers, when structurally known
 	ToolCallIDs         []string // Every tool call this request answers, in any message position
 	ExcludeAccountIDs   map[string]bool
+	DeferBinding        bool // Select an account without persisting session_bindings until CommitSessionBinding is called
+	SkipSessionBinding  bool // Pick an account without reading or writing session_bindings (for non-primary models)
 }
 
 // RouteDecision describes the selected account, its isolated Bohrium Client, and session/run IDs.
@@ -47,7 +49,8 @@ type RouteDecision struct {
 	SciXRunID        string
 	SessionCreatedAt string
 	ContinuedRun     bool   // true when this request resumed the round that issued its tool calls
-	Mode             string // "direct" | "bound" | "new_bind" | "rebound"
+	Mode             string // "direct" | "bound" | "new_bind" | "rebound" | "ephemeral"
+	pending          *pendingSessionBinding
 }
 
 // PoolAccountView summarizes a pooled account's live routing weight and binding telemetry for the admin UI.
@@ -135,24 +138,31 @@ func (r *PoolRouter) SelectAccount(ctx context.Context, req RouteRequest) (*Rout
 		if !ok || strings.TrimSpace(acc.Token) == "" {
 			return nil, fmt.Errorf("指定的账号不存在或未登录: %s", id)
 		}
-		sessionID := bohrium.DeterministicSessionUUID("direct:" + acc.ID + ":" + req.SessionHash)
-		runID := ""
+		sessionID := bohrium.NewCanonicalUUID()
+		runID := bohrium.NewCanonicalUUID()
 		continued := false
-		if req.IsToolContinuation {
-			runID, continued = r.continuationRunID(req.APIKeyID, acc.ID, sessionID, req.ToolCallID, req.ToolCallIDs)
-		} else {
-			runID = bohrium.NewCanonicalUUID()
+		sessHash := ""
+		if !req.SkipSessionBinding {
+			sessHash = req.SessionHash
+			sessionID = bohrium.DeterministicSessionUUID("direct:" + acc.ID + ":" + req.SessionHash)
+			if req.IsToolContinuation {
+				runID, continued = r.continuationRunID(req.APIKeyID, acc.ID, sessionID, req.ToolCallID, req.ToolCallIDs)
+			}
 		}
 		return &RouteDecision{
 			Account:          *acc,
 			Client:           r.mgr.ForAccount(acc.ID),
-			SessionHash:      req.SessionHash,
+			SessionHash:      sessHash,
 			SciXSessionID:    sessionID,
 			SciXRunID:        runID,
 			SessionCreatedAt: now.Format("2006-01-02T15:04:05.000Z"),
 			ContinuedRun:     continued,
 			Mode:             "direct",
 		}, nil
+	}
+
+	if req.SkipSessionBinding {
+		return r.selectEphemeralAccount(ctx, req, now)
 	}
 
 	sessionHash := strings.TrimSpace(req.PrevRespSessionHash)
@@ -180,8 +190,7 @@ func (r *PoolRouter) SelectAccount(ctx context.Context, req RouteRequest) (*Rout
 				} else {
 					runID = bohrium.NewCanonicalUUID()
 				}
-				_ = r.store.TouchSessionBinding(sessionHash, runID, req.ModelHint, now)
-				return &RouteDecision{
+				dec := &RouteDecision{
 					Account:          *acc,
 					Client:           r.mgr.ForAccount(acc.ID),
 					SessionHash:      sessionHash,
@@ -190,7 +199,18 @@ func (r *PoolRouter) SelectAccount(ctx context.Context, req RouteRequest) (*Rout
 					SessionCreatedAt: binding.SessionCreatedAt,
 					ContinuedRun:     continued,
 					Mode:             "bound",
-				}, nil
+					pending: &pendingSessionBinding{
+						kind:        bindingOpTouch,
+						sessionHash: sessionHash,
+						runID:       runID,
+						modelHint:   req.ModelHint,
+						now:         now,
+					},
+				}
+				if !req.DeferBinding {
+					_ = r.CommitSessionBinding(dec, "")
+				}
+				return dec, nil
 			}
 		}
 	}
@@ -201,59 +221,73 @@ func (r *PoolRouter) SelectAccount(ctx context.Context, req RouteRequest) (*Rout
 		if acc, ok, aErr := r.store.GetAccount(prevAccID); aErr == nil && ok && acc.IsHealthyForPool(now) {
 			sessID := bohrium.NewCanonicalUUID()
 			runID := bohrium.NewCanonicalUUID()
-			b, rErr := r.store.RebindSession(sessionHash, acc.ID, sessID, runID, req.ModelHint, now)
-			if rErr == nil && b != nil {
-				return &RouteDecision{
-					Account:          *acc,
-					Client:           r.mgr.ForAccount(acc.ID),
-					SessionHash:      sessionHash,
-					SciXSessionID:    b.SciXSessionID,
-					SciXRunID:        runID,
-					SessionCreatedAt: b.SessionCreatedAt,
-					Mode:             "bound",
-				}, nil
+			sessCreatedAt := now.Format("2006-01-02T15:04:05.000Z")
+			dec := &RouteDecision{
+				Account:          *acc,
+				Client:           r.mgr.ForAccount(acc.ID),
+				SessionHash:      sessionHash,
+				SciXSessionID:    sessID,
+				SciXRunID:        runID,
+				SessionCreatedAt: sessCreatedAt,
+				Mode:             "bound",
+				pending: &pendingSessionBinding{
+					kind:             bindingOpRebind,
+					sessionHash:      sessionHash,
+					accountID:        acc.ID,
+					sessionID:        sessID,
+					runID:            runID,
+					sessionCreatedAt: sessCreatedAt,
+					modelHint:        req.ModelHint,
+					now:              now,
+				},
+			}
+			if req.DeferBinding {
+				return dec, nil
+			}
+			if rErr := r.CommitSessionBinding(dec, ""); rErr == nil {
+				return dec, nil
 			}
 		}
 	}
 
 	// 3. New session or failover: load explicitly pooled accounts and filter healthy candidates.
-	chosen, err := r.selectHealthyPooledAccount(ctx, now, req.ExcludeAccountIDs)
+	chosen, err := r.pickHealthyPoolAccount(ctx, req.ExcludeAccountIDs, now)
 	if err != nil {
 		return nil, err
 	}
 	newSciXSessionID := bohrium.NewCanonicalUUID()
 	newSciXRunID := bohrium.NewCanonicalUUID()
+	sessCreatedAt := now.Format("2006-01-02T15:04:05.000Z")
 
 	if hadBinding || len(req.ExcludeAccountIDs) > 0 {
-		b, rErr := r.store.RebindSession(sessionHash, chosen.ID, newSciXSessionID, newSciXRunID, req.ModelHint, now)
-		if rErr != nil {
-			return nil, rErr
-		}
-		return &RouteDecision{
+		dec := &RouteDecision{
 			Account:          chosen,
 			Client:           r.mgr.ForAccount(chosen.ID),
 			SessionHash:      sessionHash,
-			SciXSessionID:    b.SciXSessionID,
+			SciXSessionID:    newSciXSessionID,
 			SciXRunID:        newSciXRunID,
-			SessionCreatedAt: b.SessionCreatedAt,
+			SessionCreatedAt: sessCreatedAt,
 			Mode:             "rebound",
-		}, nil
+			pending: &pendingSessionBinding{
+				kind:             bindingOpRebind,
+				sessionHash:      sessionHash,
+				accountID:        chosen.ID,
+				sessionID:        newSciXSessionID,
+				runID:            newSciXRunID,
+				sessionCreatedAt: sessCreatedAt,
+				modelHint:        req.ModelHint,
+				now:              now,
+			},
+		}
+		if !req.DeferBinding {
+			if rErr := r.CommitSessionBinding(dec, ""); rErr != nil {
+				return nil, rErr
+			}
+		}
+		return dec, nil
 	}
 
-	sessCreatedAt := now.Format("2006-01-02T15:04:05.000Z")
-	_ = r.store.UpsertSessionBinding(store.SessionBinding{
-		SessionHash:      sessionHash,
-		AccountID:        chosen.ID,
-		SciXSessionID:    newSciXSessionID,
-		SciXRunID:        newSciXRunID,
-		SessionCreatedAt: sessCreatedAt,
-		ModelHint:        req.ModelHint,
-		HitCount:         1,
-		CreatedAt:        now,
-		LastUsedAt:       now,
-		ExpiresAt:        now.Add(store.SessionBindingTTL),
-	})
-	return &RouteDecision{
+	dec := &RouteDecision{
 		Account:          chosen,
 		Client:           r.mgr.ForAccount(chosen.ID),
 		SessionHash:      sessionHash,
@@ -261,7 +295,21 @@ func (r *PoolRouter) SelectAccount(ctx context.Context, req RouteRequest) (*Rout
 		SciXRunID:        newSciXRunID,
 		SessionCreatedAt: sessCreatedAt,
 		Mode:             "new_bind",
-	}, nil
+		pending: &pendingSessionBinding{
+			kind:             bindingOpUpsert,
+			sessionHash:      sessionHash,
+			accountID:        chosen.ID,
+			sessionID:        newSciXSessionID,
+			runID:            newSciXRunID,
+			sessionCreatedAt: sessCreatedAt,
+			modelHint:        req.ModelHint,
+			now:              now,
+		},
+	}
+	if !req.DeferBinding {
+		_ = r.CommitSessionBinding(dec, "")
+	}
+	return dec, nil
 }
 
 // SelectServiceAccount selects an account for a standalone native service bucket
@@ -278,51 +326,11 @@ func (r *PoolRouter) SelectServiceAccount(ctx context.Context, explicitAccountID
 		}
 		return *acc, r.mgr.ForAccount(acc.ID), nil
 	}
-	chosen, err := r.selectHealthyPooledAccount(ctx, time.Now().UTC(), exclude)
+	chosen, err := r.pickHealthyPoolAccount(ctx, exclude, time.Now().UTC())
 	if err != nil {
 		return store.Account{}, nil, err
 	}
 	return chosen, r.mgr.ForAccount(chosen.ID), nil
-}
-
-func (r *PoolRouter) selectHealthyPooledAccount(ctx context.Context, now time.Time, exclude map[string]bool) (store.Account, error) {
-	poolAccounts, err := r.store.ListPoolAccounts()
-	if err != nil {
-		return store.Account{}, err
-	}
-	if len(poolAccounts) == 0 {
-		return store.Account{}, ErrEmptyPool
-	}
-
-	candidates := make([]store.Account, 0, len(poolAccounts))
-	for _, acc := range poolAccounts {
-		if exclude[acc.ID] {
-			continue
-		}
-		if acc.IsHealthyForPool(now) {
-			candidates = append(candidates, acc)
-		}
-	}
-	if len(candidates) == 0 {
-		return store.Account{}, ErrNoHealthyPoolAccount
-	}
-
-	// If any pooled candidate has never fetched its balance snapshot yet, refresh it quickly (bounded 5s)
-	// so newly dragged-in accounts participate with accurate real photon weights on their first request.
-	for i := range candidates {
-		if candidates[i].BalanceUpdatedAt.IsZero() {
-			subCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			if assets, bErr := r.mgr.RefreshAccountBalance(subCtx, candidates[i].ID); bErr == nil && assets != nil {
-				candidates[i].PhotonBalance = assets.PhotonBalance
-				candidates[i].OrgBalance = assets.OrgBalance
-				candidates[i].WalletBalanceCNY = assets.WalletBalance
-				candidates[i].BalanceUpdatedAt = now
-			}
-			cancel()
-		}
-	}
-
-	return PickWeightedByBalance(candidates), nil
 }
 
 // SelectCatalogClient returns a healthy pooled account's Client for fetching the live SciX model catalog,

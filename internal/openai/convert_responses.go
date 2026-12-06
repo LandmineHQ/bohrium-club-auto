@@ -132,7 +132,7 @@ func NormalizeResponsesRequestForSciX(req *ResponsesRequest, model bohrium.SciXM
 		question = callerSysText
 	}
 	finalSysText := callerSysText
-	if shouldInjectSciMasterPrompt(model.ID, opts.SciMasterPrompt) {
+	if shouldInjectSciMasterPrompt(model, opts.SciMasterPrompt) {
 		finalSysText = prependSciMasterText(finalSysText)
 	}
 	if strings.TrimSpace(finalSysText) != "" {
@@ -415,7 +415,7 @@ func ResponsesToChatRequest(req *ResponsesRequest, model bohrium.SciXModel, allI
 		question = *effectiveInstructions
 	}
 
-	messages = injectSciMasterIntoChatMessages(messages, model.ID, opts.SciMasterPrompt)
+	messages = injectSciMasterIntoChatMessages(messages, model, opts.SciMasterPrompt)
 
 	upstreamStream := req.Stream || opts.ForceStream
 	payload := map[string]any{

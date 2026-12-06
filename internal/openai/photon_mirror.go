@@ -14,11 +14,14 @@ import (
 )
 
 // mirrorEligibleRun reports whether a finished run may open a session mirror.
-// Chat and Responses runs belong to a conversation, so they are mirrored like the
-// desktop client mirrors its own sessions. Image and search service calls carry no
-// conversation, and the client's mirror store keys every session, outbox row and
-// image resource on one, so these runs are settled only.
+// Primary conversation runs belong to a chat session, so they are mirrored like
+// the desktop client mirrors its own sessions. Auxiliary / client-hidden models
+// (e.g. summary, title, vision, standard, advanced) and standalone image/search
+// service calls carry no user chat session, so these runs are settled only.
 func mirrorEligibleRun(entry RequestLogEntry) bool {
+	if entry.NonPrimaryModel || bohrium.IsKnownAuxiliaryModel(entry.Model) {
+		return false
+	}
 	if isNativeServiceEndpoint(strings.TrimSpace(entry.Endpoint)) {
 		return false
 	}
@@ -38,14 +41,14 @@ func (p *photonTracker) finishRound(item *photonPending) {
 	client := p.mgr.ForAccount(item.AccountID)
 	title := fallbackSessionTitle(item.TitlePrompt)
 	// Keep the auxiliary title call in the same round and before its settlement.
-	if item.FirstTurn && strings.TrimSpace(item.TitlePrompt) != "" && p.titleEnabled() {
+	if !item.SkipMirror && item.FirstTurn && strings.TrimSpace(item.TitlePrompt) != "" && p.titleEnabled() {
 		titleCtx, titleCancel := context.WithTimeout(p.ctx, 30*time.Second)
 		if generated, err := client.GenerateSciXTitle(titleCtx, item.SessionID, item.RunID, item.TitlePrompt, item.Traceparent); err == nil && generated != "" {
 			title = generated
 		}
 		titleCancel()
 	}
-	if item.FirstTurn && title != "" && p.store != nil {
+	if !item.SkipMirror && item.FirstTurn && title != "" && p.store != nil {
 		sessionKey := store.ScopedSciXSessionID(item.APIKeyID, item.AccountID, item.SessionID)
 		if err := p.store.SetSciXSessionTitle(sessionKey, title); err != nil {
 			log.Printf("[title] run=%s persist failed: %v", item.RunID, err)

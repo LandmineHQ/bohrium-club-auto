@@ -58,7 +58,6 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		HasTools:        len(req.Tools) > 0 || len(req.Functions) > 0,
 		HasVision:       chatHasVision(&req),
 		PreflightMode:   g.effectivePreflightMode(isToolCont),
-		SciMasterPrompt: g.sciMasterPromptEnabled(),
 		InputText:       inputTextFromMessages(req.Messages),
 		ToolResults:     toolResultsFromMessages(req.Messages),
 	}
@@ -77,7 +76,10 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		attempts = 1
 	}
 
-	var lastErr *GatewayError
+	var (
+		lastErr     *GatewayError
+		skipBinding bool
+	)
 
 	for attempt := 0; attempt < attempts; attempt++ {
 		if sc != nil {
@@ -94,6 +96,8 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			ToolCallID:         lastChatToolCallID(&req),
 			ToolCallIDs:        answeredCalls,
 			ExcludeAccountIDs:  excluded,
+			DeferBinding:       true,
+			SkipSessionBinding: skipBinding,
 		})
 		if rErr != nil {
 			if lastErr != nil {
@@ -107,12 +111,7 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			sc.setRoute(decision)
 		}
 
-		// One billing admission per user turn: the round that issued tool calls is
-		// already admitted, so its later steps are forwarded without another preflight.
-		continuedTurn := isToolCont || decision.ContinuedRun
-		tel.PreflightMode = g.effectivePreflightMode(continuedTurn)
-
-		model, _, mErr := g.resolveEnabledModel(ctx, decision.Client, req.Model)
+		model, cat, mErr := g.resolveEnabledModel(ctx, decision.Client, req.Model)
 		if mErr != nil {
 			modelErr, retry := g.classifyModelError(ctx, mErr, explicitAcc, decision)
 			if retry {
@@ -127,9 +126,23 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 
+		decision, primaryAgent, auxPurpose, routeErr := g.finalizeModelRoute(ctx, sc, decision, model, cat, explicitAcc, "", excluded, &tel)
+		if routeErr != nil {
+			g.fail(w, r.Context(), routeErr, failOptions{})
+			return
+		}
+		if !primaryAgent {
+			skipBinding = true
+		}
+
+		// One billing admission per user turn: the round that issued tool calls is
+		// already admitted, so its later steps are forwarded without another preflight.
+		continuedTurn := primaryAgent && (isToolCont || decision.ContinuedRun)
+		tel.PreflightMode = g.effectivePreflightMode(continuedTurn)
+
 		upstreamAPI := model.EffectiveAPI()
 		tel.Bridged = upstreamAPI != "chat_completions"
-		tel.SciMasterPrompt = shouldInjectSciMasterPrompt(model.ID, g.sciMasterPromptEnabled())
+		tel.SciMasterPrompt = primaryAgent && g.sciMasterPromptEnabled()
 		tel.UsageMultiplier = modelUsageMultiplier(model)
 		tel.ReasoningEffort = resolveRecordedReasoningEffort(req.EffectiveReasoningEffort(), model, nil)
 		if strings.TrimSpace(req.Model) == model.ID {
@@ -190,7 +203,7 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			normErr    error
 		)
 		opts := SciXRequestOptions{
-			SciMasterPrompt: g.sciMasterPromptEnabled(),
+			SciMasterPrompt: tel.SciMasterPrompt,
 			ForceStream:     true,
 			SessionID:       decision.SciXSessionID,
 		}
@@ -222,23 +235,27 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			RunID:            decision.SciXRunID,
 			RootRunID:        decision.SciXRunID,
 			SessionCreatedAt: decision.SessionCreatedAt,
+			Purpose:          auxPurpose,
 			Question:         question,
 			ToolCallID:       lastChatToolCallID(&req),
 			ModelID:          model.ID,
 		})
 		tel.RunID, tel.SessionID, tel.CallID = executionIDs(execHdr, decision.SciXRunID)
+		tel.Purpose, tel.StoreID = executionContextMeta(execHdr)
 		tel.Traceparent = traceparent
-		tel.TitlePrompt = tel.InputText
-		if tel.TitlePrompt == "" {
-			tel.TitlePrompt = question
+		if primaryAgent {
+			tel.TitlePrompt = tel.InputText
+			if tel.TitlePrompt == "" {
+				tel.TitlePrompt = question
+			}
+			// Track the SciX session itself so direct requests only generate one title.
+			if isNew, err := g.scixSessionNew(ctx, decision.Account.ID, tel.SessionID); err == nil && isNew {
+				tel.FirstTurn = true
+			}
 		}
 		if sc != nil {
 			sc.rememberUpstreamRequest(subPath, payloadBytes, execHdr, traceparent)
 			sc.setTelemetry(tel)
-		}
-		// Track the SciX session itself so direct requests only generate one title.
-		if isNew, err := g.scixSessionNew(ctx, decision.Account.ID, tel.SessionID); err == nil && isNew {
-			tel.FirstTurn = true
 		}
 
 		preKA := startPreHeaderKeepalive(ctx, w, req.Stream, decision.Mode, g.preHeaderKeepaliveDelay(), g.keepaliveInterval())

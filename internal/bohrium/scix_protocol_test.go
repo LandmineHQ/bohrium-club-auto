@@ -407,3 +407,65 @@ func TestSciXExecutionCanonicalIDsAndTime(t *testing.T) {
 		t.Fatalf("execution = %+v", exec)
 	}
 }
+
+func TestSciXCatalogPrimaryAgentModelAndPurpose(t *testing.T) {
+	cat := &SciXModelCatalog{
+		Data: []SciXModel{
+			{ID: "dspro-high", API: "chat_completions", Presentation: &SciXModelPresentation{Visible: true, Default: true}},
+			{ID: "kimi-k3", API: "chat_completions", Presentation: &SciXModelPresentation{Visible: true}},
+			{ID: "future-visible", Presentation: &SciXModelPresentation{Visible: true}},
+			{ID: "minimal-primary", API: "chat_completions"},
+			{ID: "standard", API: "chat_completions", Presentation: &SciXModelPresentation{Visible: false}},
+			{ID: "advanced", API: "chat_completions", Presentation: &SciXModelPresentation{Visible: false}},
+			{ID: "summary", Hidden: true, Presentation: &SciXModelPresentation{Visible: false}},
+			{ID: "title", Hidden: true, Presentation: &SciXModelPresentation{Visible: false}},
+			{ID: "vision", Hidden: true, Presentation: &SciXModelPresentation{Visible: false}},
+			{ID: "memory-compact", Hidden: true},
+			{ID: "custom-summary"},
+			{ID: "custom-vision"},
+		},
+		ImageDescribe: &SciXImageDescribe{Model: "custom-vision"},
+		SessionPurposes: map[string]SciXSessionPurpose{
+			"session-title":      {Model: "title"},
+			"tool-batch-summary": {Model: "custom-summary"},
+		},
+	}
+
+	wantPrimary := map[string]bool{
+		"dspro-high":      true,
+		"kimi-k3":         true,
+		"future-visible":  true,
+		"minimal-primary": true,
+		"standard":        false,
+		"advanced":        false,
+		"summary":         false,
+		"title":           false,
+		"vision":          false,
+		"memory-compact":  false,
+		"custom-summary":  false,
+		"custom-vision":   false,
+	}
+	wantPurpose := map[string]string{
+		"dspro-high":      "",
+		"kimi-k3":         "",
+		"future-visible":  "",
+		"minimal-primary": "",
+		"standard":        "",
+		"advanced":        "",
+		"summary":         "tool-batch-summary",
+		"title":           "session-title",
+		"vision":          "read_image",
+		"memory-compact":  "",
+		"custom-summary":  "tool-batch-summary",
+		"custom-vision":   "read_image",
+	}
+
+	for _, m := range cat.Data {
+		if got := cat.IsPrimaryAgentModel(m); got != wantPrimary[m.ID] {
+			t.Errorf("IsPrimaryAgentModel(%q) = %v, want %v", m.ID, got, wantPrimary[m.ID])
+		}
+		if got := cat.AuxiliaryPurpose(m.ID); got != wantPurpose[m.ID] {
+			t.Errorf("AuxiliaryPurpose(%q) = %q, want %q", m.ID, got, wantPurpose[m.ID])
+		}
+	}
+}

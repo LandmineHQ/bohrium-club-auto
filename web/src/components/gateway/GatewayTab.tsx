@@ -32,6 +32,7 @@ const ROUTE_MODE_LABELS: Record<string, string> = {
   new_bind: "新绑定",
   bound: "缓存命中",
   rebound: "容错重绑",
+  ephemeral: "临时路由",
   direct: "定向调试",
 }
 
@@ -316,7 +317,7 @@ export function GatewayTab({ data, onRefresh, onRefreshAll }: GatewayTabProps) {
                   checked: sciMasterPrompt,
                   set: setSciMasterPrompt,
                   title: "注入 SciMaster 系统提示词",
-                  desc: "主模型自动前置 Bohrium 原生 SciMaster 提示词（title/summary 不注入）",
+                  desc: "仅对目录中可见主模型自动前置 Bohrium 原生 SciMaster 提示词（辅助与隐藏模型不注入）",
                 },
               ].map((item) => (
                 <div key={item.title} className="flex items-start justify-between gap-3">
