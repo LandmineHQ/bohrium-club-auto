@@ -6,7 +6,7 @@
 
 - **严格手动入池（默认不入池）**：所有新登录的账号（包括从旧版 `data/state.json` 自动迁移的历史账号）均默认 `poolEnabled = false`，**不会**自动参与 OpenAI 路由。必须在 Web 控制台「OpenAI 路由池」的双列面板中手动将账号拖入右侧「已入池」，该账号才会承载模型调用流量。若路由池为空，模型列表与生成端点将返回 HTTP `503`（`error.code = "empty_pool"`）；`/v1/user/balance` 按当前 Key 的限额类型回报余额，不读取池内账号明细：Token 限额以 `TOKEN` 计，其余 Key 默认以 `PHOTON` 计，设置 `gateway.balanceCurrency: "CNY"` 后以人民币展示（默认 100 光子 = 1 元）；完全未设限额时余额取自路由池。
 - **余额加权概率选路**：新会话到来时，路由器仅从已入池且健康（未过期、未处于 402/401 冷却期）的账号中按有效余额 $B_i = \max(0, \text{photon\_balance}_i + \text{org\_balance}_i)$ 进行线性加权随机采样（$P_i = B_i / \sum_j B_j$）——余额越高的账号被绑定到新会话的概率越大。
-- **SQLite 7 天硬上限粘性绑定**：选中账号后，网关将 `session_hash → (account_id, scix_session_id, expires_at)` 写入 `data/bohrium.db` 的 `session_bindings` 表，同一对话后续轮次复用同一账号与独立 `storeId`/`sessionId`。每条绑定最长缓存 **7 天**（硬上限 `created_at + 7d`，不滑动续期），到期自动失效并由后台每小时物理清理；亦可在控制台实时查看与手动解绑。
+- **SQLite 7 天硬上限粘性绑定**：对目录中可见的主对话模型（非 `hidden`、非 `presentation.visible: false`、且不属于 `session_purposes` / `image_describe`），选中账号后网关将 `session_hash → (account_id, scix_session_id, expires_at)` 写入 `data/bohrium.db` 的 `session_bindings` 表，同一对话后续轮次复用同一账号与独立 `storeId`/`sessionId`。每条绑定最长缓存 **7 天**（硬上限 `created_at + 7d`，不滑动续期），到期自动失效并由后台每小时物理清理；亦可在控制台实时查看与手动解绑。辅助与隐藏模型（如 `summary`、`title`、`vision`、`standard`、`advanced`）按池内余额权重临时选号（`X-Bohrium-Routing-Mode: ephemeral`），不读写 `session_bindings`，也不影响已有主会话的粘性绑定。
 - **首字节前无感故障转移与重绑**：若某会话已绑定的账号被移出池、发生 401 Token 失效或 402 光子不足，只要尚未向客户端写出首个响应字节，网关会自动将异常账号标记为过期/余额不足（30 分钟冷却），按剩余健康池账号余额权重重新采样、更新 SQLite 绑定关系并透明重试，响应头 `X-Bohrium-Routing-Mode` 会体现 `new_bind` / `bound` / `rebound`。
 
 ## 上游协议保真机制
@@ -29,7 +29,7 @@
   - 用量日志记录的是分类后的真实状态（例如上游 `401` 记为 `401`／`account_expired`），与该次调用实际写出的 `200` 可能不一致；需要区分时看日志行即可。
 
   保活只能保证「连接上一直有字节流动」，不能延长调用方的总体超时：若客户端或中间层设的是从发起到收完的总时长上限，保活不会让它放宽，仍应按 180 秒／300 秒设计。
-- **SciMaster 系统提示词开关（默认开启）**：默认对主模型自动前置 Bohrium 桌面客户端原生 `SciMaster` 系统提示词（`title`/`summary`/`vision` 辅助模型与调用方已自带 `You are SciMaster` 前缀的请求不重复注入；`vision` 在桌面客户端中以 `purpose: "read_image"` 运行并使用独立短提示词），可在 Web 控制台「03 OpenAI 网关」或通过 `BOHRIUM_GATEWAY_SCIMASTER_PROMPT=false` 一键关闭以纯透传原始 Prompt。
+- **SciMaster 系统提示词与会话生命周期隔离（默认开启）**：仅对目录中可见的主对话模型（`!hidden`、`presentation.visible` 不为 `false`，且不在 `session_purposes` / `image_describe` 中）自动前置 Bohrium 桌面客户端原生 `SciMaster` 系统提示词（调用方已自带 `You are SciMaster` 前缀时不重复注入），并执行首轮标题生成、只读会话镜像与 Agent 多段轨迹上报。对于辅助与客户端隐藏模型（`summary`、`title`、`vision`、`standard`、`advanced` 等），网关跳过 SciMaster 提示词注入、跳过 7 天 `session_bindings` 绑定、跳过首轮标题生成与云端会话镜像，仅保留独立轮次结算（`rounds/finish`）并按单次 `LLM` 模型调用上报 OTLP 轨迹。可在 Web 控制台「03 OpenAI 网关」或通过 `BOHRIUM_GATEWAY_SCIMASTER_PROMPT=false` 一键关闭提示词注入以纯透传原始 Prompt。
 - **原生兼容性规范化**：遵循客户端 `chat_completions` / `responses` 兼容规则（Chat 模式将 `developer` 规范化为 `system`、合并 `max_completion_tokens` 到 `max_tokens`、剥离 `store`；Responses 模式将系统提示词放进 `input[0]` 并附带 `prompt_cache_key` 与 `store: false`；函数工具默认补齐 `strict: false`；自动将推理强度 `reasoning_effort` 映射至目标模型支持的档位并过滤上游 `: heartbeat` 心跳注释）。
 
 ## 错误来源、错误码与失败取证
@@ -439,6 +439,6 @@ print(resp.output_text)
 
 以下能力默认开启，可通过配置文件（`gateway` 字段）或环境变量独立关闭：
 
-- `BOHRIUM_GATEWAY_SESSION_MIRROR`（`gateway.sessionMirror`，默认 `true`）：是否将网关会话同步写入当前账号的只读会话镜像。
-- `BOHRIUM_GATEWAY_SESSION_TITLE`（`gateway.sessionTitle`，默认 `true`）：是否在会话首轮自动生成标题（如调用标题模型，其费用计入同一计费轮次；未启用或失败时回退为截断首句）。
-- `BOHRIUM_GATEWAY_OTLP_TRACES`（`gateway.otlpTraces`，默认 `true`）：是否上报请求与工具调用的 OTLP 轨迹。
+- `BOHRIUM_GATEWAY_SESSION_MIRROR`（`gateway.sessionMirror`，默认 `true`）：是否将可见主对话模型的网关会话同步写入当前账号的只读会话镜像（辅助模型、隐藏模型与图像/搜索接口不写入镜像）。
+- `BOHRIUM_GATEWAY_SESSION_TITLE`（`gateway.sessionTitle`，默认 `true`）：是否在可见主对话模型的会话首轮自动生成标题（调用标题模型的费用计入同一计费轮次；未启用或失败时回退为截断首句；辅助与隐藏模型不触发）。
+- `BOHRIUM_GATEWAY_OTLP_TRACES`（`gateway.otlpTraces`，默认 `true`）：是否上报 OTLP 轨迹（可见主模型上报完整 Agent 多段轨迹，辅助与隐藏模型仅上报单次 `LLM` 模型调用 span）。

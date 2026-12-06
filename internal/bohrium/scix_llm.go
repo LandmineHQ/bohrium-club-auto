@@ -105,14 +105,9 @@ func (c *Client) BuildSciXExecutionHeader(opts SciXExecOptions) string {
 
 	purpose := strings.TrimSpace(opts.Purpose)
 	if purpose == "" {
-		switch strings.ToLower(strings.TrimSpace(opts.ModelID)) {
-		case "title":
-			purpose = "session-title"
-		case "summary":
-			purpose = "tool-batch-summary"
-		case "vision":
-			purpose = "read_image"
-		default:
+		if aux := KnownAuxiliaryPurpose(opts.ModelID); aux != "" {
+			purpose = aux
+		} else {
 			purpose = "agent"
 		}
 	}

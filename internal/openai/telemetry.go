@@ -23,6 +23,9 @@ type reqTelemetry struct {
 	HasVision       bool
 	PreflightMode   string // "preflight" | "turn_skip" | "disabled"
 	SciMasterPrompt bool
+	NonPrimaryModel bool
+	Purpose         string
+	StoreID         string
 	UsageMultiplier float64
 	RunID           string
 	SessionID       string
@@ -100,6 +103,9 @@ func buildLogEntry(keyID, keyName, endpoint, upstreamAPI, modelID string, decisi
 		HasVision:        tel.HasVision,
 		PreflightMode:    tel.PreflightMode,
 		SciMasterPrompt:  tel.SciMasterPrompt,
+		NonPrimaryModel:  tel.NonPrimaryModel,
+		Purpose:          tel.Purpose,
+		StoreID:          tel.StoreID,
 		UsageMultiplier:  tel.UsageMultiplier,
 		Status:           status,
 		FirstTokenMs:     firstTokenMs,
@@ -177,6 +183,15 @@ func executionIDs(header, fallbackRunID string) (runID, sessionID, callID string
 		runID = strings.TrimSpace(fallbackRunID)
 	}
 	return runID, sessionID, callID
+}
+
+// executionContextMeta reads the purpose and storeId carried on the outbound
+// x-scix-execution header so single-span LLM traces mirror the wire metadata.
+func executionContextMeta(header string) (purpose, storeID string) {
+	if payload, ok := bohrium.ParseSciXExecutionHeader(header); ok {
+		return strings.TrimSpace(payload.Purpose), strings.TrimSpace(payload.StoreID)
+	}
+	return "", ""
 }
 
 // effectivePreflightMode labels how admission was handled for one upstream call.

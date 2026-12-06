@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -64,6 +65,65 @@ func (m SciXModel) IsClientHidden() bool {
 // DefaultGatewayEnabled returns whether this model should be enabled on the OpenAI gateway by default.
 func (m SciXModel) DefaultGatewayEnabled() bool {
 	return !m.IsClientHidden()
+}
+
+// KnownAuxiliaryPurpose returns the built-in desktop client purpose for well-known
+// auxiliary model IDs when no catalog metadata is available.
+func KnownAuxiliaryPurpose(modelID string) string {
+	switch strings.ToLower(strings.TrimSpace(modelID)) {
+	case "title":
+		return "session-title"
+	case "summary":
+		return "tool-batch-summary"
+	case "vision":
+		return "read_image"
+	default:
+		return ""
+	}
+}
+
+// IsKnownAuxiliaryModel reports whether modelID matches one of the built-in auxiliary
+// models ("title", "summary", "vision").
+func IsKnownAuxiliaryModel(modelID string) bool {
+	return KnownAuxiliaryPurpose(modelID) != ""
+}
+
+// AuxiliaryPurpose resolves the desktop client purpose assigned to modelID by the
+// live catalog's image_describe or session_purposes mappings, falling back to the
+// built-in auxiliary model mapping. It returns "" for primary agent models.
+func (cat *SciXModelCatalog) AuxiliaryPurpose(modelID string) string {
+	id := strings.ToLower(strings.TrimSpace(modelID))
+	if id == "" {
+		return ""
+	}
+	if cat != nil {
+		if cat.ImageDescribe != nil && strings.EqualFold(strings.TrimSpace(cat.ImageDescribe.Model), id) {
+			return "read_image"
+		}
+		if len(cat.SessionPurposes) > 0 {
+			keys := make([]string, 0, len(cat.SessionPurposes))
+			for purpose := range cat.SessionPurposes {
+				keys = append(keys, purpose)
+			}
+			sort.Strings(keys)
+			for _, purpose := range keys {
+				if strings.EqualFold(strings.TrimSpace(cat.SessionPurposes[purpose].Model), id) {
+					return strings.TrimSpace(purpose)
+				}
+			}
+		}
+	}
+	return KnownAuxiliaryPurpose(id)
+}
+
+// IsPrimaryAgentModel reports whether m is a user-visible primary conversation model
+// rather than an internal auxiliary (hidden / session_purposes / image_describe) or
+// client-hidden (presentation.visible=false) model.
+func (cat *SciXModelCatalog) IsPrimaryAgentModel(m SciXModel) bool {
+	if m.IsInternal() || m.IsClientHidden() {
+		return false
+	}
+	return cat.AuxiliaryPurpose(m.ID) == ""
 }
 
 // Clone returns a deep copy of SciXModel so slices and pointers are never shared across requests.

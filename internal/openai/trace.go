@@ -53,17 +53,7 @@ func buildTracePacket(item *photonPending, userID string) (bohrium.OTLPPacket, t
 	agentSpanID := randomHex(8)
 	stepSpanID := randomHex(8)
 
-	start := item.CreatedAt
-	if start.IsZero() {
-		start = time.Now().UTC()
-	}
-	end := item.EndedAt
-	if end.IsZero() {
-		end = time.Now().UTC()
-	}
-	if end.Before(start) {
-		end = start
-	}
+	start, end := traceTimeBounds(item)
 
 	common := []bohrium.OTLPAttribute{
 		bohrium.StringAttr("session.id", item.SessionID),
@@ -139,7 +129,121 @@ func buildTracePacket(item *photonPending, userID string) (bohrium.OTLPPacket, t
 		},
 	}
 
-	packet := bohrium.OTLPPacket{ResourceSpans: []bohrium.OTLPResourceSpans{{
+	packet := wrapTraceSpans(spans)
+	return packet, traceSpanIDs{TraceID: traceID, StepSpanID: stepSpanID}, true
+}
+
+// buildModelCallTracePacket assembles a single-span LLM OTLP envelope for a
+// non-primary model call (e.g. summary, title, vision, standard, advanced),
+// matching the desktop client's standalone model-call trace without fabricating
+// an agent session or workflow step hierarchy.
+func buildModelCallTracePacket(item *photonPending, userID string) (bohrium.OTLPPacket, traceSpanIDs, bool) {
+	if item == nil || strings.TrimSpace(item.SessionID) == "" || strings.TrimSpace(item.RunID) == "" {
+		return bohrium.OTLPPacket{}, traceSpanIDs{}, false
+	}
+	traceID, spanID := traceIDs(item.Traceparent)
+	if traceID == "" {
+		traceID, _ = traceIDs(bohrium.TraceparentForRun(item.RunID))
+		if traceID == "" {
+			return bohrium.OTLPPacket{}, traceSpanIDs{}, false
+		}
+	}
+	if spanID == "" {
+		spanID = randomHex(8)
+	}
+	start, end := traceTimeBounds(item)
+	status := item.FinishStatus
+	if status == "" {
+		status = "completed"
+	}
+	statusCode := 1
+	if status != "completed" {
+		statusCode = 2
+	}
+	purpose := strings.TrimSpace(item.Purpose)
+	if purpose == "" {
+		purpose = bohrium.KnownAuxiliaryPurpose(item.Model)
+	}
+	attrs := []bohrium.OTLPAttribute{
+		bohrium.StringAttr("session.id", item.SessionID),
+		bohrium.StringAttr("gen_ai.session.id", item.SessionID),
+		bohrium.StringAttr("gen_ai.conversation.id", item.SessionID),
+	}
+	if userID != "" {
+		attrs = append(attrs,
+			bohrium.StringAttr("gen_ai.user.id", userID),
+			bohrium.StringAttr("enduser.id", userID))
+	}
+	attrs = append(attrs,
+		bohrium.StringAttr("scix.root_run_id", item.RunID),
+		bohrium.StringAttr("scix.run_id", item.RunID),
+	)
+	if storeID := strings.TrimSpace(item.StoreID); storeID != "" {
+		attrs = append(attrs, bohrium.StringAttr("scix.store_id", storeID))
+	}
+	if callID := strings.TrimSpace(item.CallID); callID != "" {
+		attrs = append(attrs, bohrium.StringAttr("scix.call_id", callID))
+	}
+	if model := strings.TrimSpace(item.Model); model != "" {
+		attrs = append(attrs,
+			bohrium.StringAttr("gen_ai.request.model", model),
+			bohrium.StringAttr("gen_ai.response.model", model))
+	}
+	if purpose != "" {
+		attrs = append(attrs, bohrium.StringAttr("scix.purpose", purpose))
+	}
+	if item.HTTPStatus > 0 {
+		attrs = append(attrs, bohrium.IntAttr("http.response.status_code", strconv.Itoa(item.HTTPStatus)))
+	}
+	if item.PromptTokens > 0 {
+		attrs = append(attrs, bohrium.IntAttr("gen_ai.usage.input_tokens", strconv.FormatInt(item.PromptTokens, 10)))
+	}
+	if item.CompletionTokens > 0 {
+		attrs = append(attrs, bohrium.IntAttr("gen_ai.usage.output_tokens", strconv.FormatInt(item.CompletionTokens, 10)))
+	}
+	if total := item.PromptTokens + item.CompletionTokens; total > 0 {
+		attrs = append(attrs, bohrium.IntAttr("gen_ai.usage.total_tokens", strconv.FormatInt(total, 10)))
+	}
+	if item.CachedTokens > 0 {
+		attrs = append(attrs, bohrium.IntAttr("gen_ai.usage.cache_read.input_tokens", strconv.FormatInt(item.CachedTokens, 10)))
+	}
+	attrs = append(attrs, bohrium.StringAttr("scix.status", status))
+	attrs = append(attrs, traceMessages(item)...)
+	attrs = append(attrs,
+		bohrium.StringAttr("openinference.span.kind", "LLM"),
+		bohrium.StringAttr("gen_ai.span.kind", "LLM"),
+		bohrium.StringAttr("gen_ai.operation.name", "chat"),
+		bohrium.StringAttr("scix.source", "client"),
+	)
+	spanName := "chat"
+	if model := strings.TrimSpace(item.Model); model != "" {
+		spanName = "chat " + model
+	}
+	packet := wrapTraceSpans([]bohrium.OTLPSpan{{
+		TraceID: traceID, SpanID: spanID, Name: spanName, Kind: 1,
+		StartTimeUnixNano: nanos(start), EndTimeUnixNano: nanos(end),
+		Attributes: attrs, Status: bohrium.OTLPSpanStatus{Code: statusCode},
+	}})
+	return packet, traceSpanIDs{TraceID: traceID, StepSpanID: spanID}, true
+}
+
+func traceTimeBounds(item *photonPending) (time.Time, time.Time) {
+	start := item.CreatedAt
+	if start.IsZero() {
+		start = time.Now().UTC()
+	}
+	end := item.EndedAt
+	if end.IsZero() {
+		end = time.Now().UTC()
+	}
+	if end.Before(start) {
+		end = start
+	}
+	return start, end
+}
+
+func wrapTraceSpans(spans []bohrium.OTLPSpan) bohrium.OTLPPacket {
+	return bohrium.OTLPPacket{ResourceSpans: []bohrium.OTLPResourceSpans{{
 		Resource: bohrium.OTLPResource{Attributes: []bohrium.OTLPAttribute{
 			bohrium.StringAttr("service.name", traceServiceName),
 			bohrium.StringAttr("service.version", bohrium.SciXClientVersion),
@@ -156,7 +260,6 @@ func buildTracePacket(item *photonPending, userID string) (bohrium.OTLPPacket, t
 			Spans: spans,
 		}},
 	}}}
-	return packet, traceSpanIDs{TraceID: traceID, StepSpanID: stepSpanID}, true
 }
 
 // traceSpanIDs exposes the ids tool spans must reuse.
@@ -194,11 +297,22 @@ func (p *photonTracker) emitTrace(client *bohrium.Client, item *photonPending) {
 			userID = strconv.FormatInt(acc.UserID, 10)
 		}
 	}
-	packet, ids, ok := buildTracePacket(item, userID)
+	var (
+		packet bohrium.OTLPPacket
+		ids    traceSpanIDs
+		ok     bool
+	)
+	if item.NonPrimaryModel {
+		packet, ids, ok = buildModelCallTracePacket(item, userID)
+	} else {
+		packet, ids, ok = buildTracePacket(item, userID)
+	}
 	if !ok {
 		return
 	}
-	p.registerToolCalls(item, ids, userID)
+	if !item.NonPrimaryModel {
+		p.registerToolCalls(item, ids, userID)
+	}
 	traceparent := item.Traceparent
 	if !bohrium.IsValidTraceparent(traceparent) {
 		traceparent = "00-" + ids.TraceID + "-" + randomHex(8) + "-01"
@@ -208,7 +322,9 @@ func (p *photonTracker) emitTrace(client *bohrium.Client, item *photonPending) {
 	if err := client.UploadSciXTracePayload(ctx, packet, traceparent); err != nil {
 		log.Printf("[trace] run=%s spans upload failed: %v", item.RunID, err)
 	}
-	p.reportToolSpans(client, item)
+	if !item.NonPrimaryModel {
+		p.reportToolSpans(client, item)
+	}
 }
 
 func (p *photonTracker) traceContext() context.Context {
@@ -341,21 +457,5 @@ func buildToolSpanPacket(call store.PendingToolCall) bohrium.OTLPPacket {
 		Name: call.Name, Kind: 1, StartTimeUnixNano: nanos(start), EndTimeUnixNano: nanos(end),
 		Attributes: attrs, Status: bohrium.OTLPSpanStatus{Code: 1},
 	}
-	return bohrium.OTLPPacket{ResourceSpans: []bohrium.OTLPResourceSpans{{
-		Resource: bohrium.OTLPResource{Attributes: []bohrium.OTLPAttribute{
-			bohrium.StringAttr("service.name", traceServiceName),
-			bohrium.StringAttr("service.version", bohrium.SciXClientVersion),
-			bohrium.StringAttr("service.namespace", traceServiceNamespace),
-			bohrium.StringAttr("scix.app.version", bohrium.SciXClientVersion),
-			bohrium.StringAttr("scix.app.build", bohrium.SciXClientVersion),
-			bohrium.StringAttr("deployment.environment.name", traceEnvironment),
-			bohrium.StringAttr("deployment.environment", traceEnvironment),
-			bohrium.StringAttr("acs.arms.service.feature", "genai_app"),
-			bohrium.StringAttr("gen_ai.instrumentation.sdk.name", "loongsuite-genai-utils"),
-		}},
-		ScopeSpans: []bohrium.OTLPScopeSpans{{
-			Scope: bohrium.OTLPScope{Name: traceScopeName, Version: traceScopeVersion},
-			Spans: []bohrium.OTLPSpan{span},
-		}},
-	}}}
+	return wrapTraceSpans([]bohrium.OTLPSpan{span})
 }

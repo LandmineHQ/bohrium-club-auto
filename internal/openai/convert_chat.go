@@ -16,18 +16,14 @@ type SciXRequestOptions struct {
 	SessionID       string // canonical session UUID used for prompt_cache_key on Responses API
 }
 
-func shouldInjectSciMasterPrompt(modelID string, enabled bool) bool {
+func shouldInjectSciMasterPrompt(model bohrium.SciXModel, enabled bool) bool {
 	if !enabled {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(modelID)) {
-	case "title", "summary", "vision":
-		// Auxiliary session-purpose / image-describe models use dedicated short prompts in Bohrium desktop client
-		// (vision runs with purpose "read_image" and its own system prompt).
+	if model.IsInternal() || model.IsClientHidden() || bohrium.IsKnownAuxiliaryModel(model.ID) {
 		return false
-	default:
-		return true
 	}
+	return true
 }
 
 func prependSciMasterText(existing string) string {
@@ -46,8 +42,8 @@ func prependSciMasterText(existing string) string {
 	return sci + "\n\n" + existing
 }
 
-func injectSciMasterIntoChatMessages(msgs []map[string]any, modelID string, enabled bool) []map[string]any {
-	if !shouldInjectSciMasterPrompt(modelID, enabled) {
+func injectSciMasterIntoChatMessages(msgs []map[string]any, model bohrium.SciXModel, enabled bool) []map[string]any {
+	if !shouldInjectSciMasterPrompt(model, enabled) {
 		return msgs
 	}
 	sci := strings.TrimSpace(prompts.SciMasterSystemPrompt())
@@ -184,7 +180,7 @@ func NormalizeChatRequestForSciX(req *ChatCompletionRequest, model bohrium.SciXM
 		return nil, "", invalidRequest("unsupported_input_modality", imagePartPath, fmt.Sprintf("model %q does not support image inputs; use a vision-capable model such as kimi-k3, kimi-k3.1-pro, advanced, or vision", model.ID))
 	}
 
-	outMsgs = injectSciMasterIntoChatMessages(outMsgs, model.ID, opts.SciMasterPrompt)
+	outMsgs = injectSciMasterIntoChatMessages(outMsgs, model, opts.SciMasterPrompt)
 
 	upstreamStream := req.Stream || opts.ForceStream
 	payload := map[string]any{
@@ -355,7 +351,7 @@ func ChatToResponsesRequest(req *ChatCompletionRequest, model bohrium.SciXModel,
 		question = callerSysText
 	}
 	finalSysText := callerSysText
-	if shouldInjectSciMasterPrompt(model.ID, opts.SciMasterPrompt) {
+	if shouldInjectSciMasterPrompt(model, opts.SciMasterPrompt) {
 		finalSysText = prependSciMasterText(finalSysText)
 	}
 	if strings.TrimSpace(finalSysText) != "" {

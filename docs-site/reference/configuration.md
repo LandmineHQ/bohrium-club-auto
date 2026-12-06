@@ -23,10 +23,10 @@
 | `BOHRIUM_GATEWAY_ALLOW_NO_AUTH` | `false` | 是否允许免 Key 访问 `/v1/*`（仅限可信内网） |
 | `BOHRIUM_GATEWAY_CORS_ORIGINS` | `*` | `/v1/*` 响应的 `Access-Control-Allow-Origin` |
 | `BOHRIUM_GATEWAY_PREFLIGHT` | `true` | 是否在用户轮次开始前调用 `/billing/preflight`（同轮工具续接归入原轮次，不重复预检；仅新轮次重新准入） |
-| `BOHRIUM_GATEWAY_SCIMASTER_PROMPT` | `true` | 是否在主模型请求中自动前置 Bohrium 客户端原生 SciMaster 系统提示词（关闭后纯透传原始 Prompt） |
-| `BOHRIUM_GATEWAY_SESSION_MIRROR` | `true` | 是否同步写入只读会话镜像 |
-| `BOHRIUM_GATEWAY_SESSION_TITLE` | `true` | 是否在会话首轮自动生成标题（计入同轮光子） |
-| `BOHRIUM_GATEWAY_OTLP_TRACES` | `true` | 是否开启 OTLP 请求与工具轨迹上报 |
+| `BOHRIUM_GATEWAY_SCIMASTER_PROMPT` | `true` | 是否在目录可见主模型请求中自动前置 Bohrium 客户端原生 SciMaster 系统提示词（辅助与隐藏模型不注入；关闭后纯透传原始 Prompt） |
+| `BOHRIUM_GATEWAY_SESSION_MIRROR` | `true` | 是否将可见主模型会话同步写入只读会话镜像（辅助/隐藏模型与生图/搜索不镜像） |
+| `BOHRIUM_GATEWAY_SESSION_TITLE` | `true` | 是否在可见主模型会话首轮自动生成标题（计入同轮光子；辅助/隐藏模型不触发） |
+| `BOHRIUM_GATEWAY_OTLP_TRACES` | `true` | 是否开启 OTLP 轨迹上报（主模型为多段 Agent 轨迹，辅助/隐藏模型为单次 `LLM` 模型调用 span） |
 | `BOHRIUM_GATEWAY_RETENTION_DAYS` | `180` | OpenAI 用量看板 SQLite 记录保留天数（范围 1–3650，超过自动清理） |
 | `BOHRIUM_LOG_LEVEL` | `info` | 进程日志级别（`debug`/`info`/`warn`/`error`）；输出为 JSON 结构化日志，网关失败单行可检索 |
 

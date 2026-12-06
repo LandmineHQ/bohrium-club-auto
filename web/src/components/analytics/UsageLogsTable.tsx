@@ -63,6 +63,8 @@ function routingModeLabel(mode: string): { label: string; variant: "ok" | "info"
       return { label: "新建绑定", variant: "info" }
     case "rebound":
       return { label: "故障重绑", variant: "warn" }
+    case "ephemeral":
+      return { label: "临时路由", variant: "muted" }
     case "direct":
       return { label: "指定账号", variant: "muted" }
     default:
