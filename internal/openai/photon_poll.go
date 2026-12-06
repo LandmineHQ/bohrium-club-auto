@@ -70,6 +70,8 @@ func (p *photonTracker) resume(entry RequestLogEntry) {
 // pollDue resolves every request whose backoff has elapsed, grouping by account
 // and batching up to SciXBillingMaxBatch run IDs per call.
 func (p *photonTracker) pollDue() {
+	p.pollMu.Lock()
+	defer p.pollMu.Unlock()
 	now := time.Now().UTC()
 	type accountBatch struct {
 		accountID string
@@ -185,8 +187,8 @@ func (p *photonTracker) dropPending(item *photonPending) {
 	if item == nil {
 		return
 	}
-	item.Done = true
 	p.mu.Lock()
+	item.Done = true
 	delete(p.pending, item.pendingKey())
 	p.mu.Unlock()
 }
@@ -196,10 +198,10 @@ func (p *photonTracker) finish(item *photonPending, state string, cost float64) 
 		log.Printf("[billing] request=%s persist cost failed: %v", item.RequestID, err)
 		return false
 	}
+	p.mu.Lock()
 	item.LastCost = cost
 	item.LastState = state
 	item.Done = true
-	p.mu.Lock()
 	delete(p.pending, item.pendingKey())
 	p.mu.Unlock()
 	return true
@@ -213,7 +215,9 @@ func (p *photonTracker) markUnknown(items []*photonPending, reason string) {
 			continue
 		}
 		if !p.finish(item, store.PhotonStateUnknown, item.LastCost) {
+			p.mu.Lock()
 			item.NextAt = time.Now().UTC().Add(photonPollBackoff[0])
+			p.mu.Unlock()
 		}
 	}
 }
@@ -258,7 +262,9 @@ func (p *photonTracker) scheduleRetryWith(items []*photonPending, now time.Time,
 		}
 		delay := photonPollBackoff[min(item.Attempt, len(photonPollBackoff)-1)]
 		item.Attempt++
+		p.mu.Lock()
 		item.NextAt = now.Add(delay)
+		p.mu.Unlock()
 	}
 }
 
@@ -268,7 +274,9 @@ func (p *photonTracker) scheduleRetryWith(items []*photonPending, now time.Time,
 func (p *photonTracker) backoffPersist(item *photonPending, now time.Time) {
 	item.PersistFailures++
 	idx := min(item.PersistFailures, len(photonPollBackoff)-1)
+	p.mu.Lock()
 	item.NextAt = now.Add(photonPollBackoff[idx])
+	p.mu.Unlock()
 }
 
 // settledCost is a confirmed zero-or-greater charge read from the upstream ledger.

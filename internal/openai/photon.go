@@ -97,8 +97,13 @@ type photonTracker struct {
 	store *store.Store
 	cfg   *config.Manager
 
+	// pollMu serializes pollDue passes so background ticks and direct test polls
+	// never mutate the same photonPending item concurrently.
+	// Strict lock order: pollMu -> serviceRunMu -> store.mu -> mu.
+	pollMu sync.Mutex
+
 	// serviceRunMu serializes service bucket acquire/rollover/due-claim decisions
-	// against SQLite. Strict lock order: serviceRunMu -> store.mu -> mu.
+	// against SQLite.
 	serviceRunMu sync.Mutex
 
 	mu                  sync.Mutex

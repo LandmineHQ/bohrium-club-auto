@@ -832,7 +832,7 @@ func (p *photonTracker) schedulePricedRefresh(apiKeyID, accountID, runID, fallba
 	// If an authoritative settlement poll for this run is already queued, nudge it
 	// instead of adding a duplicate priced-only entry.
 	for _, existing := range p.pending {
-		if !existing.PricedOnly && existing.APIKeyID == apiKeyID && existing.RunID == runID {
+		if !existing.PricedOnly && !existing.Done && existing.APIKeyID == apiKeyID && existing.RunID == runID {
 			if target := now.Add(defaultServicePricedDelay); existing.NextAt.After(target) {
 				existing.NextAt = target
 			}
