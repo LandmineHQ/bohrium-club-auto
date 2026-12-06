@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"bohrium-club-auto/internal/bohrium"
+	"bohrium-club-auto/internal/config"
 )
 
 // Capture policies for failed requests.
@@ -21,7 +22,9 @@ const (
 	captureSummary = "summary"
 	captureFull    = "full"
 
-	defaultCaptureMaxBytes = 256 * 1024
+	// defaultCaptureMaxBytes mirrors the configuration default so a Gateway built
+	// without a config manager still retains a full diagnostic body.
+	defaultCaptureMaxBytes = config.DefaultErrorCaptureMaxBytes
 	upstreamExcerptLimit   = 16 * 1024
 	inlineStringLimit      = 512
 )

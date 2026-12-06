@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -217,22 +218,106 @@ func TestCaptureRedactsCredentialsEmbeddedInURLValues(t *testing.T) {
 	}
 }
 
-// payloads.
-func TestEvidenceBudgetIsRespected(t *testing.T) {
-	const budget = 4096
-	big := strings.Repeat("a", 20000)
-	inbound := &inboundCapture{Method: "POST", BodyExcerpt: strings.Repeat(`{"x":"`, 2000)}
-	upReq := &upstreamRequestCapture{Path: "/chat/completions", PayloadExcerpt: big}
-	upResp := &upstreamResponseCapture{Status: 400, BodyExcerpt: strings.Repeat("b", 16000)}
-	attempts := []attemptRecord{{Attempt: 1, Origin: OriginUpstream, Stage: StageUpstreamResponse, Code: "upstream_error", Detail: big}}
-
-	reqJSON, upReqJSON, upRespJSON, chainJSON := marshalEvidence(inbound, upReq, upResp, attempts, budget)
-	total := len(reqJSON) + len(upReqJSON) + len(upRespJSON) + len(chainJSON)
-	if total > budget {
-		t.Fatalf("evidence total %d exceeds budget %d", total, budget)
+// TestEvidenceKeepsBodiesAboveLegacyCap locks the regression that motivated the
+// 20 MiB default: a conversation whose redacted body and upstream payload both
+// exceed the old 256 KiB ceiling must still store both. Per-string redaction caps
+// any single value at 512 bytes, so the volume here comes from item count, which
+// is exactly the shape of a long tool-using run.
+func TestEvidenceKeepsBodiesAboveLegacyCap(t *testing.T) {
+	const sentinel = "LAST_TOOL_OUTPUT_KEEP"
+	// 900 tool results with 400-character outputs redact to well over 256 KiB
+	// while staying far below the 20 MiB default.
+	const items = 900
+	// Filler must contain spaces: a long run of one alphanumeric character
+	// matches the inline-base64 redaction and would be elided instead of kept.
+	output := strings.Repeat("result ok ", 40)
+	var body strings.Builder
+	body.WriteString(`{"model":"kimi-k3.1-pro","input":[`)
+	for i := 0; i < items; i++ {
+		if i > 0 {
+			body.WriteString(",")
+		}
+		item := output
+		if i == items-1 {
+			item = sentinel + " " + output
+		}
+		fmt.Fprintf(&body, `{"type":"function_call_output","call_id":"call_%d","output":%q}`, i, item)
 	}
-	if reqJSON == "" || upReqJSON == "" {
-		t.Fatal("structural summaries must survive budget trimming")
+	body.WriteString(`]}`)
+	inboundBody := body.String()
+	upstreamPayload := strings.Replace(inboundBody, `"input"`, `"messages"`, 1)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(inboundBody))
+	req.Header.Set("Content-Type", "application/json")
+	inbound := buildInboundCapture(req, []byte(inboundBody), captureFull, defaultCaptureMaxBytes)
+	upReq := newUpstreamRequestCapture("/chat/completions", []byte(upstreamPayload), "", "", captureFull, defaultCaptureMaxBytes)
+	upResp := &upstreamResponseCapture{Status: 400, BodyExcerpt: `{"error":{"code":"invalid_request"}}`}
+	attempts := []attemptRecord{{Attempt: 1, Origin: OriginUpstream, Stage: StageUpstreamResponse, Code: "upstream_invalid_request"}}
+	if inbound == nil || upReq == nil {
+		t.Fatal("expected both captures")
+	}
+	if inbound.Truncated || upReq.Truncated {
+		t.Fatalf("the redacted bodies must fit the default per-capture limit (inbound=%v upstream=%v)", inbound.Truncated, upReq.Truncated)
+	}
+
+	reqJSON, upReqJSON, upRespJSON, chainJSON := marshalEvidence(inbound, upReq, upResp, attempts)
+	total := len(reqJSON) + len(upReqJSON) + len(upRespJSON) + len(chainJSON)
+	if total <= 256*1024 {
+		t.Fatalf("evidence total %d must exceed the legacy 256 KiB ceiling for this case", total)
+	}
+	if reqJSON == "" || upReqJSON == "" || upRespJSON == "" || chainJSON == "" {
+		t.Fatal("every evidence document must survive serialization")
+	}
+	if inbound.BodyExcerpt == "" || upReq.PayloadExcerpt == "" || upResp.BodyExcerpt == "" {
+		t.Fatal("serialization must not clear excerpts")
+	}
+	if !strings.Contains(upReq.PayloadExcerpt, sentinel) {
+		t.Fatal("the last tool output must remain retrievable from the upstream payload")
+	}
+	if !strings.Contains(inbound.BodyExcerpt, sentinel) {
+		t.Fatal("the last tool output must remain retrievable from the caller body")
+	}
+	for name, doc := range map[string]string{"request": reqJSON, "upstream_request": upReqJSON, "upstream_response": upRespJSON} {
+		if !json.Valid([]byte(doc)) {
+			t.Fatalf("%s evidence is not valid JSON", name)
+		}
+	}
+}
+
+// TestCapturePerExcerptLimitIsIndependent pins the two-excerpt model: each
+// excerpt is bounded only by its own limit, so a large upstream payload can
+// never empty the caller body (or the reverse).
+func TestCapturePerExcerptLimitIsIndependent(t *testing.T) {
+	const limit = 8192
+	// Redaction caps each string at 512 bytes, so the document is grown by item
+	// count until it is comfortably larger than the limit under test.
+	var body strings.Builder
+	body.WriteString(`{"model":"m","messages":[`)
+	for i := 0; i < 60; i++ {
+		if i > 0 {
+			body.WriteString(",")
+		}
+		fmt.Fprintf(&body, `{"role":"tool","tool_call_id":"call_%d","content":%q}`, i, strings.Repeat("tool output ", 30))
+	}
+	body.WriteString(`]}`)
+	payload := body.String()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+	inbound := buildInboundCapture(req, []byte(payload), captureFull, limit)
+	upReq := newUpstreamRequestCapture("/chat/completions", []byte(payload), "", "", captureFull, limit)
+	if inbound == nil || upReq == nil {
+		t.Fatal("expected both captures")
+	}
+	for name, excerpt := range map[string]string{"inbound": inbound.BodyExcerpt, "upstream": upReq.PayloadExcerpt} {
+		if excerpt == "" {
+			t.Fatalf("%s excerpt was dropped instead of bounded", name)
+		}
+		if len(excerpt) > limit+128 {
+			t.Fatalf("%s excerpt %d bytes exceeds limit %d", name, len(excerpt), limit)
+		}
+	}
+	if !inbound.Truncated || !upReq.Truncated {
+		t.Fatalf("both captures must report truncation (inbound=%v upstream=%v)", inbound.Truncated, upReq.Truncated)
 	}
 }
 

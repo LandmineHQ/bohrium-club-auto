@@ -85,22 +85,23 @@ func (s *Server) handleGatewayStatus(w http.ResponseWriter, r *http.Request) {
 		"ok":              true,
 		"bohriumLoggedIn": len(allViews) > 0,
 		"config": map[string]any{
-			"enabled":                gwCfg.Enabled,
-			"defaultModel":           gwCfg.DefaultModel,
-			"allowNoAuth":            gwCfg.AllowNoAuth,
-			"corsOrigins":            gwCfg.CORSOrigins,
-			"preflightMode":          gwCfg.PreflightMode,
-			"sciMasterPrompt":        gwCfg.SciMasterPrompt,
-			"analyticsRetentionDays": gwCfg.AnalyticsRetentionDays,
-			"balanceCurrency":        gwCfg.EffectiveBalanceCurrency(),
-			"photonPerCny":           gwCfg.EffectivePhotonPerCNY(),
-			"errorCapture":           gwCfg.ErrorCaptureMode(),
-			"errorCaptureMaxBytes":   gwCfg.ErrorCaptureLimit(),
-			"errorCaptureTTLDays":    gwCfg.ErrorCaptureTTLDays(),
-			"storeId":                gwCfg.StoreID,
-			"apiKeys":                s.gatewayAPIKeyViews(gwCfg.APIKeys),
-			"modelEnabled":           modelEnabled,
-			"modelAliases":           modelAliases,
+			"enabled":                   gwCfg.Enabled,
+			"defaultModel":              gwCfg.DefaultModel,
+			"allowNoAuth":               gwCfg.AllowNoAuth,
+			"corsOrigins":               gwCfg.CORSOrigins,
+			"preflightMode":             gwCfg.PreflightMode,
+			"sciMasterPrompt":           gwCfg.SciMasterPrompt,
+			"analyticsRetentionDays":    gwCfg.AnalyticsRetentionDays,
+			"balanceCurrency":           gwCfg.EffectiveBalanceCurrency(),
+			"photonPerCny":              gwCfg.EffectivePhotonPerCNY(),
+			"errorCapture":              gwCfg.ErrorCaptureMode(),
+			"errorCaptureMaxBytes":      gwCfg.ErrorCaptureLimit(),
+			"errorCaptureTotalMaxBytes": gwCfg.ErrorCaptureTotalLimit(),
+			"errorCaptureTTLDays":       gwCfg.ErrorCaptureTTLDays(),
+			"storeId":                   gwCfg.StoreID,
+			"apiKeys":                   s.gatewayAPIKeyViews(gwCfg.APIKeys),
+			"modelEnabled":              modelEnabled,
+			"modelAliases":              modelAliases,
 		},
 		"pool": map[string]any{
 			"pooled":                poolViews,
@@ -331,19 +332,20 @@ func (s *Server) handleGatewayUpdateModel(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleGatewayUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Enabled                *bool           `json:"enabled"`
-		DefaultModel           *string         `json:"defaultModel"`
-		AllowNoAuth            *bool           `json:"allowNoAuth"`
-		CORSOrigins            *string         `json:"corsOrigins"`
-		PreflightMode          *bool           `json:"preflightMode"`
-		SciMasterPrompt        *bool           `json:"sciMasterPrompt"`
-		AnalyticsRetentionDays *int            `json:"analyticsRetentionDays"`
-		BalanceCurrency        *string         `json:"balanceCurrency"`
-		PhotonPerCNY           *float64        `json:"photonPerCny"`
-		ErrorCapture           *string         `json:"errorCapture"`
-		ErrorCaptureMaxBytes   *int            `json:"errorCaptureMaxBytes"`
-		ErrorCaptureTTLDays    *int            `json:"errorCaptureTTLDays"`
-		ModelEnabled           map[string]bool `json:"modelEnabled"`
+		Enabled                   *bool           `json:"enabled"`
+		DefaultModel              *string         `json:"defaultModel"`
+		AllowNoAuth               *bool           `json:"allowNoAuth"`
+		CORSOrigins               *string         `json:"corsOrigins"`
+		PreflightMode             *bool           `json:"preflightMode"`
+		SciMasterPrompt           *bool           `json:"sciMasterPrompt"`
+		AnalyticsRetentionDays    *int            `json:"analyticsRetentionDays"`
+		BalanceCurrency           *string         `json:"balanceCurrency"`
+		PhotonPerCNY              *float64        `json:"photonPerCny"`
+		ErrorCapture              *string         `json:"errorCapture"`
+		ErrorCaptureMaxBytes      *int            `json:"errorCaptureMaxBytes"`
+		ErrorCaptureTotalMaxBytes *int            `json:"errorCaptureTotalMaxBytes"`
+		ErrorCaptureTTLDays       *int            `json:"errorCaptureTTLDays"`
+		ModelEnabled              map[string]bool `json:"modelEnabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
@@ -412,10 +414,17 @@ func (s *Server) handleGatewayUpdateSettings(w http.ResponseWriter, r *http.Requ
 		}
 		if body.ErrorCaptureMaxBytes != nil {
 			n := *body.ErrorCaptureMaxBytes
-			if n < 4096 || n > 4*1024*1024 {
-				return &badInputError{"错误取证单次上限需在 4 KiB ~ 4 MiB 之间"}
+			if n < config.MinErrorCaptureMaxBytes || n > config.MaxErrorCaptureMaxBytes {
+				return &badInputError{"错误取证单次上限需在 64 KiB ~ 64 MiB 之间"}
 			}
 			c.Gateway.ErrorCaptureMaxBytes = n
+		}
+		if body.ErrorCaptureTotalMaxBytes != nil {
+			n := *body.ErrorCaptureTotalMaxBytes
+			if n < config.MinErrorCaptureTotalMaxBytes || n > config.MaxErrorCaptureTotalMaxBytes {
+				return &badInputError{"错误取证总容量需在 1 MiB ~ 256 MiB 之间"}
+			}
+			c.Gateway.ErrorCaptureTotalMaxBytes = n
 		}
 		if body.ErrorCaptureTTLDays != nil {
 			d := *body.ErrorCaptureTTLDays
@@ -434,8 +443,8 @@ func (s *Server) handleGatewayUpdateSettings(w http.ResponseWriter, r *http.Requ
 	if body.AnalyticsRetentionDays != nil {
 		purged, _ = s.store.PurgeExpiredGatewayUsage(time.Now().UTC(), updated.Gateway.AnalyticsRetentionDays)
 	}
-	if body.ErrorCaptureTTLDays != nil {
-		n, _ := s.store.PurgeExpiredErrorEvents(time.Now().UTC(), updated.Gateway.ErrorCaptureTTLDays())
+	if body.ErrorCaptureTTLDays != nil || body.ErrorCaptureTotalMaxBytes != nil {
+		n, _ := s.store.PurgeExpiredErrorEvents(time.Now().UTC(), updated.Gateway.ErrorCaptureTTLDays(), updated.Gateway.ErrorCaptureTotalLimit())
 		purged += n
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
