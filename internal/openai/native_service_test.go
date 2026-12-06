@@ -271,7 +271,7 @@ func TestNativeImageCancellationSettlesCancelled(t *testing.T) {
 	}))
 	defer billing.Close()
 	release := make(chan struct{})
-	_, srv, st, mgr, key, _ := setupTestGatewayEnvWithPolicy(t, true, func(c *config.Config) {
+	gw, srv, st, mgr, key, _ := setupTestGatewayEnvWithPolicy(t, true, func(c *config.Config) {
 		off := false
 		c.Gateway.SessionMirror, c.Gateway.Traces = &off, &off
 	}, func(w http.ResponseWriter, r *http.Request) {
@@ -288,6 +288,7 @@ func TestNativeImageCancellationSettlesCancelled(t *testing.T) {
 		case <-release:
 		}
 	})
+	gw.SetServiceRunTimings(80*time.Millisecond, time.Second)
 	t.Cleanup(func() { close(release) })
 	mgr.SetEndpoints(bohrium.Endpoints{WWWBase: billing.URL})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -343,9 +344,10 @@ func TestNativeImageOwnsSettlementRun(t *testing.T) {
 		_, _ = io.WriteString(w, `{"code":0,"data":{"rounds":[]}}`)
 	}))
 	defer billing.Close()
-	_, srv, _, mgr, key, captured := setupTestGatewayEnvWithPolicy(t, true, func(c *config.Config) { off := false; c.Gateway.SessionMirror = &off; c.Gateway.Traces = &off }, func(w http.ResponseWriter, r *http.Request) {
+	gw, srv, _, mgr, key, captured := setupTestGatewayEnvWithPolicy(t, true, func(c *config.Config) { off := false; c.Gateway.SessionMirror = &off; c.Gateway.Traces = &off }, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"data":[{"b64_json":"`+testGeneratedPNG+`"}]}`)
 	})
+	gw.SetServiceRunTimings(80*time.Millisecond, time.Second)
 	mgr.SetEndpoints(bohrium.Endpoints{WWWBase: billing.URL})
 	r, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/images/generations", strings.NewReader(`{"prompt":"test"}`))
 	r.Header.Set("Authorization", "Bearer "+key)

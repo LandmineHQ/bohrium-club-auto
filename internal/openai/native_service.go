@@ -15,9 +15,11 @@ import (
 const maxNativeServiceResponseBytes = 64 * 1024 * 1024
 
 // nativeServiceCall describes a standalone, non-streaming tool request. These
-// endpoints own their root run: an untrusted incoming execution header must not
-// let an image/search request settle an unrelated chat/tool-continuation run.
-// They intentionally do not resolve models through the text-only LLM catalog.
+// endpoints ignore untrusted incoming execution headers so callers cannot
+// hijack or settle an unrelated chat run; instead, the gateway either attaches
+// the call to an active open Chat/Responses tool round on the same API key or
+// groups it into the key's debounced service billing bucket. They intentionally
+// do not resolve models through the text-only LLM catalog.
 type nativeServiceCall struct {
 	Model       string
 	Question    string
@@ -65,11 +67,10 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 		}
 		return v
 	}
-	scope := apiKeyScopeFromCtx(reqCtx) + ":native:" + r.URL.Path + ":" + call.Model
-	sessionHash := ComputeSessionHash(scope, r.Header.Get("x-session-id"), "", "", bohrium.NewCanonicalUUID())
+	apiKeyID := apiKeyScopeFromCtx(reqCtx)
+	explicitSessionID := strings.TrimSpace(r.Header.Get("x-session-id"))
 	baseTel := reqTelemetry{
 		RequestedModel: call.Model,
-		SessionHash:    sessionHash,
 		ClientIP:       extractClientIP(r),
 		UserAgent:      strings.TrimSpace(r.Header.Get("User-Agent")),
 		InputText:      call.Question,
@@ -86,35 +87,49 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 	}
 	var lastErr *GatewayError
 	// pending holds a superseded attempt whose row is flushed at the next
-	// iteration, so its run still settles while the terminal attempt is recorded
-	// exactly once by fail.
+	// iteration, so its run still records/settles while the terminal attempt is
+	// recorded exactly once by fail. activeLease holds the in-flight attachment
+	// guard until the attempt's usage row has been persisted.
 	var (
 		pending      *GatewayError
 		pendingStart time.Time
+		activeLease  *nativeRunLease
 	)
+	releaseLease := func() {
+		if activeLease != nil {
+			activeLease.release()
+			activeLease = nil
+		}
+	}
+	defer func() {
+		releaseLease()
+	}()
 	for attempt := 0; attempt < attempts; attempt++ {
 		if pending != nil {
 			g.recordNativeAttempt(sc, pending, pendingStart)
 			pending = nil
 		}
+		releaseLease()
 		if sc != nil {
 			sc.clearUpstreamResponse()
+			sc.setTelemetry(baseTel)
 		}
 		attemptStart := time.Now()
-		decision, err := g.router.SelectAccount(reqCtx, RouteRequest{
-			APIKeyID: apiKeyScopeFromCtx(reqCtx), SessionHash: sessionHash,
-			ExplicitAccountID: explicit, ModelHint: call.Model, ExcludeAccountIDs: excluded,
-		})
+		lease, err := g.acquireNativeRun(reqCtx, apiKeyID, explicitSessionID, explicit, excluded)
 		if err != nil {
 			// A superseded attempt was already flushed as its own row, so the
 			// terminal failure here is the routing error, not that attempt.
 			g.fail(w, ctx, poolRouteError(err), failOptions{})
 			return
 		}
+		activeLease = lease
+		decision := lease.decision
 		if sc != nil {
 			sc.setRoute(decision)
 		}
 		tel := baseTel
+		tel.SessionHash = decision.SessionHash
+		tel.RunSettlement = lease.mode
 		trace := bohrium.NewTraceparent()
 		if incoming := strings.TrimSpace(r.Header.Get("traceparent")); bohrium.IsValidTraceparent(incoming) {
 			trace = incoming
@@ -125,9 +140,11 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 				if pErr.UpstreamStatus() == http.StatusUnauthorized && explicit == "" {
 					g.markAccountExpired(decision.Account.ID, pErr.DetailText())
 					lastErr = eAccountExpired(pErr)
+					activeLease.retire()
 				} else if pErr.UpstreamStatus() == http.StatusPaymentRequired && explicit == "" {
 					g.markAccountInsufficient(decision.Account.ID, pErr.DetailText())
 					lastErr = eInsufficientBalance(pErr)
+					activeLease.retire()
 				} else {
 					g.fail(w, ctx, pErr, failOptions{})
 					return
@@ -252,6 +269,7 @@ func (g *Gateway) serveNativeService(w http.ResponseWriter, r *http.Request, cal
 					g.markAccountInsufficient(decision.Account.ID, c.DetailText())
 					c = eInsufficientBalance(c)
 				}
+				activeLease.retire()
 			}
 			// A superseded attempt is flushed as its own row on the next iteration
 			// so its run still settles; the final attempt is recorded once by fail.

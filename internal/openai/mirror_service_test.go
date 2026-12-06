@@ -47,7 +47,7 @@ func (m *mirrorCapture) snapshot() (int, int) {
 // being mirrored as before.
 func TestImageServiceRunsAreSettledWithoutSessionMirror(t *testing.T) {
 	capture := &mirrorCapture{}
-	gw, accountID, entries, _ := newBillingReviewGateway(t, func(w http.ResponseWriter, r *http.Request) {
+	gw, accountID, entries, finishes := newBillingReviewGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "scix-local-mirror") {
 			capture.record(r)
 			w.Header().Set("Content-Type", "application/json")
@@ -65,6 +65,7 @@ func TestImageServiceRunsAreSettledWithoutSessionMirror(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
+	gw.SetServiceRunTimings(80*time.Millisecond, time.Second)
 	if _, err := gw.cfg.Update(func(c *config.Config) error {
 		enabled := true
 		c.Gateway.SessionMirror = &enabled
@@ -88,13 +89,20 @@ func TestImageServiceRunsAreSettledWithoutSessionMirror(t *testing.T) {
 		}
 	}
 
-	// 1. An image service run is recorded (so it is settled) but never mirrored.
+	// 1. An image service run is recorded and settled after debounce, but never mirrored.
 	postImageEdit()
 	entry := nextReviewEntry(t, entries)
 	if mirrorEligibleRun(entry) {
 		t.Fatalf("image service run must be marked as non-mirrorable: %+v", entry)
 	}
-	time.Sleep(300 * time.Millisecond)
+	select {
+	case finish := <-finishes:
+		if finish["rootRunId"] != entry.RunID {
+			t.Fatalf("unexpected finish run: %v", finish)
+		}
+	case <-time.After(asyncSettleBudget):
+		t.Fatal("debounced image service run did not settle")
+	}
 	if creates, events := capture.snapshot(); creates != 0 || events != 0 {
 		t.Fatalf("image service run opened a mirror session: creates=%d events=%d", creates, events)
 	}

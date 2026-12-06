@@ -217,43 +217,10 @@ func (r *PoolRouter) SelectAccount(ctx context.Context, req RouteRequest) (*Rout
 	}
 
 	// 3. New session or failover: load explicitly pooled accounts and filter healthy candidates.
-	poolAccounts, err := r.store.ListPoolAccounts()
+	chosen, err := r.selectHealthyPooledAccount(ctx, now, req.ExcludeAccountIDs)
 	if err != nil {
 		return nil, err
 	}
-	if len(poolAccounts) == 0 {
-		return nil, ErrEmptyPool
-	}
-
-	candidates := make([]store.Account, 0, len(poolAccounts))
-	for _, acc := range poolAccounts {
-		if req.ExcludeAccountIDs[acc.ID] {
-			continue
-		}
-		if acc.IsHealthyForPool(now) {
-			candidates = append(candidates, acc)
-		}
-	}
-	if len(candidates) == 0 {
-		return nil, ErrNoHealthyPoolAccount
-	}
-
-	// If any pooled candidate has never fetched its balance snapshot yet, refresh it quickly (bounded 5s)
-	// so newly dragged-in accounts participate with accurate real photon weights on their first request.
-	for i := range candidates {
-		if candidates[i].BalanceUpdatedAt.IsZero() {
-			subCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			if assets, bErr := r.mgr.RefreshAccountBalance(subCtx, candidates[i].ID); bErr == nil && assets != nil {
-				candidates[i].PhotonBalance = assets.PhotonBalance
-				candidates[i].OrgBalance = assets.OrgBalance
-				candidates[i].WalletBalanceCNY = assets.WalletBalance
-				candidates[i].BalanceUpdatedAt = now
-			}
-			cancel()
-		}
-	}
-
-	chosen := PickWeightedByBalance(candidates)
 	newSciXSessionID := bohrium.NewCanonicalUUID()
 	newSciXRunID := bohrium.NewCanonicalUUID()
 
@@ -295,6 +262,67 @@ func (r *PoolRouter) SelectAccount(ctx context.Context, req RouteRequest) (*Rout
 		SessionCreatedAt: sessCreatedAt,
 		Mode:             "new_bind",
 	}, nil
+}
+
+// SelectServiceAccount selects an account for a standalone native service bucket
+// using the same explicit override or balance-weighted pool sampling as SelectAccount,
+// without inserting a throwaway 7-day chat session_bindings row.
+func (r *PoolRouter) SelectServiceAccount(ctx context.Context, explicitAccountID string, exclude map[string]bool) (store.Account, *bohrium.Client, error) {
+	if id := strings.TrimSpace(explicitAccountID); id != "" {
+		acc, ok, err := r.store.GetAccount(id)
+		if err != nil {
+			return store.Account{}, nil, err
+		}
+		if !ok || strings.TrimSpace(acc.Token) == "" {
+			return store.Account{}, nil, fmt.Errorf("指定的账号不存在或未登录: %s", id)
+		}
+		return *acc, r.mgr.ForAccount(acc.ID), nil
+	}
+	chosen, err := r.selectHealthyPooledAccount(ctx, time.Now().UTC(), exclude)
+	if err != nil {
+		return store.Account{}, nil, err
+	}
+	return chosen, r.mgr.ForAccount(chosen.ID), nil
+}
+
+func (r *PoolRouter) selectHealthyPooledAccount(ctx context.Context, now time.Time, exclude map[string]bool) (store.Account, error) {
+	poolAccounts, err := r.store.ListPoolAccounts()
+	if err != nil {
+		return store.Account{}, err
+	}
+	if len(poolAccounts) == 0 {
+		return store.Account{}, ErrEmptyPool
+	}
+
+	candidates := make([]store.Account, 0, len(poolAccounts))
+	for _, acc := range poolAccounts {
+		if exclude[acc.ID] {
+			continue
+		}
+		if acc.IsHealthyForPool(now) {
+			candidates = append(candidates, acc)
+		}
+	}
+	if len(candidates) == 0 {
+		return store.Account{}, ErrNoHealthyPoolAccount
+	}
+
+	// If any pooled candidate has never fetched its balance snapshot yet, refresh it quickly (bounded 5s)
+	// so newly dragged-in accounts participate with accurate real photon weights on their first request.
+	for i := range candidates {
+		if candidates[i].BalanceUpdatedAt.IsZero() {
+			subCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			if assets, bErr := r.mgr.RefreshAccountBalance(subCtx, candidates[i].ID); bErr == nil && assets != nil {
+				candidates[i].PhotonBalance = assets.PhotonBalance
+				candidates[i].OrgBalance = assets.OrgBalance
+				candidates[i].WalletBalanceCNY = assets.WalletBalance
+				candidates[i].BalanceUpdatedAt = now
+			}
+			cancel()
+		}
+	}
+
+	return PickWeightedByBalance(candidates), nil
 }
 
 // SelectCatalogClient returns a healthy pooled account's Client for fetching the live SciX model catalog,

@@ -36,6 +36,7 @@ type reqTelemetry struct {
 	FinishReason    string
 	ToolCalls       []ToolCallRecord
 	ToolResults     []ToolResult
+	RunSettlement   runSettlementMode
 	capture         *ttftTrackingReader
 }
 
@@ -112,6 +113,7 @@ func buildLogEntry(keyID, keyName, endpoint, upstreamAPI, modelID string, decisi
 		CallID:           tel.CallID,
 		FirstTurn:        tel.FirstTurn,
 		TitlePrompt:      tel.TitlePrompt,
+		RunSettlement:    tel.RunSettlement,
 		Traceparent:      tel.Traceparent,
 		InputText:        tel.InputText,
 		ToolCalls:        toolCalls,

@@ -70,6 +70,8 @@ func (p *photonTracker) resume(entry RequestLogEntry) {
 // pollDue resolves every request whose backoff has elapsed, grouping by account
 // and batching up to SciXBillingMaxBatch run IDs per call.
 func (p *photonTracker) pollDue() {
+	p.pollMu.Lock()
+	defer p.pollMu.Unlock()
 	now := time.Now().UTC()
 	type accountBatch struct {
 		accountID string
@@ -86,7 +88,15 @@ func (p *photonTracker) pollDue() {
 			continue
 		}
 		if now.After(item.Deadline) {
-			expired = append(expired, item)
+			if item.PricedOnly {
+				if now.Before(item.NextAt) {
+					item.Done = true
+					delete(p.pending, id)
+					continue
+				}
+			} else {
+				expired = append(expired, item)
+			}
 		}
 		if now.Before(item.NextAt) {
 			continue
@@ -151,17 +161,36 @@ func (p *photonTracker) apply(item *photonPending, round bohrium.SciXBillingRoun
 	if state == store.PhotonStateSettled {
 		if !p.finish(item, state, cost) {
 			p.scheduleRetryWith([]*photonPending{item}, time.Now().UTC(), settled)
+			return
+		}
+		if item.PricedOnly {
+			p.retireAlreadySettledServiceRun(item.RunID)
 		}
 		return
 	}
 	// A zero estimate is still known pricing and must advance the state.
-	if cost != item.LastCost || state != item.LastState {
+	if item.ForceRefresh || cost != item.LastCost || state != item.LastState {
 		if err := p.store.UpdateGatewayUsagePhoton(item.RequestID, item.APIKeyID, state, cost); err == nil {
 			item.LastCost = cost
 			item.LastState = state
+			item.ForceRefresh = false
+			if item.PricedOnly && cost > item.InitialCost {
+				p.dropPending(item)
+				return
+			}
 		}
 	}
 	p.scheduleRetryWith([]*photonPending{item}, time.Now().UTC(), settled)
+}
+
+func (p *photonTracker) dropPending(item *photonPending) {
+	if item == nil {
+		return
+	}
+	p.mu.Lock()
+	item.Done = true
+	delete(p.pending, item.pendingKey())
+	p.mu.Unlock()
 }
 
 func (p *photonTracker) finish(item *photonPending, state string, cost float64) bool {
@@ -169,11 +198,11 @@ func (p *photonTracker) finish(item *photonPending, state string, cost float64) 
 		log.Printf("[billing] request=%s persist cost failed: %v", item.RequestID, err)
 		return false
 	}
+	p.mu.Lock()
 	item.LastCost = cost
 	item.LastState = state
 	item.Done = true
-	p.mu.Lock()
-	delete(p.pending, item.RequestID)
+	delete(p.pending, item.pendingKey())
 	p.mu.Unlock()
 	return true
 }
@@ -181,8 +210,14 @@ func (p *photonTracker) finish(item *photonPending, state string, cost float64) 
 func (p *photonTracker) markUnknown(items []*photonPending, reason string) {
 	_ = reason
 	for _, item := range items {
+		if item.PricedOnly {
+			p.dropPending(item)
+			continue
+		}
 		if !p.finish(item, store.PhotonStateUnknown, item.LastCost) {
+			p.mu.Lock()
 			item.NextAt = time.Now().UTC().Add(photonPollBackoff[0])
+			p.mu.Unlock()
 		}
 	}
 }
@@ -204,6 +239,10 @@ func (p *photonTracker) scheduleRetryWith(items []*photonPending, now time.Time,
 	}
 	for _, item := range items {
 		if now.After(item.Deadline) {
+			if item.PricedOnly {
+				p.dropPending(item)
+				continue
+			}
 			// Give up polling, but keep whatever we learned: a priced estimate is
 			// still meaningful and must not degrade to "unknown". Only rows with no
 			// pricing at all become unknown.
@@ -223,7 +262,9 @@ func (p *photonTracker) scheduleRetryWith(items []*photonPending, now time.Time,
 		}
 		delay := photonPollBackoff[min(item.Attempt, len(photonPollBackoff)-1)]
 		item.Attempt++
+		p.mu.Lock()
 		item.NextAt = now.Add(delay)
+		p.mu.Unlock()
 	}
 }
 
@@ -233,7 +274,9 @@ func (p *photonTracker) scheduleRetryWith(items []*photonPending, now time.Time,
 func (p *photonTracker) backoffPersist(item *photonPending, now time.Time) {
 	item.PersistFailures++
 	idx := min(item.PersistFailures, len(photonPollBackoff)-1)
+	p.mu.Lock()
 	item.NextAt = now.Add(photonPollBackoff[idx])
+	p.mu.Unlock()
 }
 
 // settledCost is a confirmed zero-or-greater charge read from the upstream ledger.
@@ -265,7 +308,7 @@ func (p *photonTracker) finalRoundLookup(items []*photonPending, now time.Time) 
 	baseCtx := pollContext(p.ctx)
 	byAccount := make(map[string][]string)
 	for _, item := range items {
-		if item == nil || item.AccountID == "" || !now.After(item.Deadline) {
+		if item == nil || item.PricedOnly || item.AccountID == "" || !now.After(item.Deadline) {
 			continue
 		}
 		runID := strings.TrimSpace(item.RunID)

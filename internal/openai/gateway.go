@@ -132,6 +132,14 @@ func (g *Gateway) preHeaderKeepaliveDelay() time.Duration {
 	return time.Duration(g.preHeaderKeepaliveDelayNanos.Load())
 }
 
+// SetServiceRunTimings overrides the standalone service bucket idle debounce and
+// hard lifetime cap (used in tests).
+func (g *Gateway) SetServiceRunTimings(idleTTL, maxAge time.Duration) {
+	if g != nil && g.photon != nil {
+		g.photon.setServiceRunTimings(idleTTL, maxAge)
+	}
+}
+
 // Router returns the underlying multi-account PoolRouter.
 func (g *Gateway) Router() *PoolRouter {
 	return g.router

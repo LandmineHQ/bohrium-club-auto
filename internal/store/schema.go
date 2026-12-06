@@ -206,6 +206,9 @@ CREATE TABLE IF NOT EXISTS gateway_key_photon_totals (
 	if err := s.ensureSciXSessionTable(); err != nil {
 		return err
 	}
+	if err := s.ensureServiceRunTable(); err != nil {
+		return err
+	}
 	if err := s.ensureToolCallTable(); err != nil {
 		return err
 	}
