@@ -113,6 +113,9 @@ export function SettingsTab({ settings, onSaved }: SettingsTabProps) {
       await onSaved()
     } catch (err) {
       toast.error("版本检测失败: " + (err instanceof Error ? err.message : ""))
+      // CheckDesktopUpdate persists the failure, so refresh even on error: the card
+      // must show the recorded error and its checkedAt instead of looking unchecked.
+      await onSaved()
     } finally {
       setCheckingDesktop(false)
     }

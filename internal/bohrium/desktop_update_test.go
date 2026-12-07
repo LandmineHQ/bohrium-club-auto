@@ -90,6 +90,40 @@ func TestProbeDesktopUpdateNoContentKeepsActiveVersion(t *testing.T) {
 	}
 }
 
+// TestProbeDesktopUpdateNormalizesVPrefix keeps a "v0.12.0" manifest from
+// producing "vv0.12.0" in the console and from hiding a locally registered
+// version behind a prefix mismatch.
+func TestProbeDesktopUpdateNormalizesVPrefix(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":"v0.12.0","minimum_supported_version":"0.10.0","drop_list":[]}`))
+	}))
+	defer srv.Close()
+
+	st, err := ProbeDesktopUpdate(context.Background(), probeTestClient(t), Endpoints{WWWBase: srv.URL, CDNBase: srv.URL}, desktopcompat.DefaultProfile(), "")
+	if err != nil {
+		t.Fatalf("ProbeDesktopUpdate: %v", err)
+	}
+	if st.LatestVersion != "0.12.0" {
+		t.Fatalf("latest = %q, want the bare version", st.LatestVersion)
+	}
+	if !st.UpdateAvailable || st.Selectable {
+		t.Fatalf("updateAvailable = %v selectable = %v", st.UpdateAvailable, st.Selectable)
+	}
+
+	// A registered version is recognised even when upstream decorates it with a
+	// "v", so a locally verified build is reported as selectable rather than as a
+	// pending review.
+	registered := &DesktopUpdateStatus{LatestVersion: "v" + desktopcompat.DefaultVersion()}
+	reconciled := ReconcileDesktopUpdateStatus(registered, desktopcompat.DefaultProfile())
+	if !reconciled.Selectable || reconciled.UpdateAvailable {
+		t.Fatalf("reconciled = %+v", reconciled)
+	}
+	if reconciled.LatestVersion != desktopcompat.DefaultVersion() {
+		t.Fatalf("reconciled latest = %q", reconciled.LatestVersion)
+	}
+}
+
 // TestProbeDesktopUpdateUnverifiedVersionIsNotSelectable is the approval gate: a
 // published version newer than every verified profile is reported and refused.
 func TestProbeDesktopUpdateUnverifiedVersionIsNotSelectable(t *testing.T) {
@@ -230,6 +264,66 @@ func TestProbeDesktopUpdateReportsBothFailures(t *testing.T) {
 	}
 	if st == nil || st.Status != DesktopUpdateFailed || st.Error == "" {
 		t.Fatalf("status = %+v", st)
+	}
+}
+
+// TestReconcileDesktopUpdateStatusRejectsUnparseableVersions keeps a malformed
+// manifest from being misreported. CompareVersions orders an unparseable value
+// below every release, which without this guard would report "up to date" for a
+// garbled latest version and "deprecated" for a garbled minimum.
+func TestReconcileDesktopUpdateStatusRejectsUnparseableVersions(t *testing.T) {
+	active := desktopcompat.DefaultProfile()
+
+	badLatest := ReconcileDesktopUpdateStatus(&DesktopUpdateStatus{LatestVersion: "0.12"}, active)
+	if badLatest.Status != DesktopUpdateFailed || badLatest.Error == "" {
+		t.Fatalf("latest 0.12: status=%q error=%q", badLatest.Status, badLatest.Error)
+	}
+	if badLatest.UpdateAvailable || badLatest.Selectable {
+		t.Fatalf("unparseable latest must not be offered: %+v", badLatest)
+	}
+
+	badMinimum := ReconcileDesktopUpdateStatus(&DesktopUpdateStatus{
+		LatestVersion:           active.Version,
+		MinimumSupportedVersion: "0.11",
+	}, active)
+	if badMinimum.ActiveDeprecated {
+		t.Fatal("an unparseable minimum must not mark the active version deprecated")
+	}
+	if badMinimum.Status != DesktopUpdateFailed || badMinimum.Error == "" {
+		t.Fatalf("minimum 0.11: status=%q error=%q", badMinimum.Status, badMinimum.Error)
+	}
+}
+
+// TestSharedCatalogCacheDropsStaleTagAndGeneration covers the switch race: a
+// fetch that started before the invalidation must not repopulate the cache, and a
+// catalog built under the previous tag must never be served again.
+func TestSharedCatalogCacheDropsStaleTagAndGeneration(t *testing.T) {
+	cache := &sharedCatalogCache{}
+	oldCat := &SciXModelCatalog{Object: "list"}
+	gen := cache.Generation()
+	cache.SetIfCurrent(oldCat, "old-tag", gen)
+	if got := cache.Get("old-tag"); got == nil {
+		t.Fatal("a catalog stored at the current generation must be readable")
+	}
+
+	cache.Clear()
+	if got := cache.Get("old-tag"); got != nil {
+		t.Fatal("Clear must drop the cached catalog")
+	}
+	// A fetch that captured the pre-clear generation must not write back.
+	cache.SetIfCurrent(oldCat, "old-tag", gen)
+	if got := cache.Get("old-tag"); got != nil {
+		t.Fatal("a stale generation must not repopulate the shared catalog")
+	}
+
+	// A fresh fetch under the new tag is stored and served; the old tag is not.
+	newCat := &SciXModelCatalog{Object: "list"}
+	cache.SetIfCurrent(newCat, "new-tag", cache.Generation())
+	if got := cache.Get("new-tag"); got == nil {
+		t.Fatal("a catalog stored under the new tag must be readable")
+	}
+	if got := cache.Get("old-tag"); got != nil {
+		t.Fatal("a catalog from a different tag must never be served")
 	}
 }
 

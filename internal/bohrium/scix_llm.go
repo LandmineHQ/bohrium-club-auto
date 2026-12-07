@@ -231,7 +231,7 @@ func (c *Client) SciXBillingPreflight(ctx context.Context, modelID, traceparent 
 		traceparent = NewTraceparent()
 	}
 	prof := c.ActiveDesktopProfile()
-	targetURL := prof.PreflightURL(c.endpoints.SigmaLLMBase)
+	targetURL := prof.PreflightURL(c.sigmaLLMBaseURL(prof))
 	doPreflight := func(tok string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
 		if err != nil {
@@ -336,7 +336,7 @@ func (c *Client) DoSciXLLM(ctx context.Context, subPath string, payload []byte, 
 	// The catalog tag is part of the active desktop profile, so the target URL is
 	// rebuilt per call rather than cached at process start.
 	prof := c.ActiveDesktopProfile()
-	targetURL := prof.LLMURL(c.endpoints.SigmaLLMBase, cleanPath)
+	targetURL := prof.LLMURL(c.sigmaLLMBaseURL(prof), cleanPath)
 
 	doReq := func(tok string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))

@@ -334,39 +334,64 @@ func normalizeModelAlias(s string) string {
 type sharedCatalogCache struct {
 	mu  sync.RWMutex
 	cat *SciXModelCatalog
+	tag string
+	gen uint64
 }
 
-func (s *sharedCatalogCache) Get() *SciXModelCatalog {
+// Generation returns the current invalidation generation. A fetch that started
+// before a Clear must not write its result back, so it captures this value first
+// and uses SetIfCurrent.
+func (s *sharedCatalogCache) Generation() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.gen
+}
+
+// Get returns the shared catalog only when it was fetched under tag. A catalog
+// keyed by a different profile tag must never be served: the switch would
+// otherwise keep resolving the previous model set.
+func (s *sharedCatalogCache) Get(tag string) *SciXModelCatalog {
 	if s == nil {
 		return nil
 	}
 	s.mu.RLock()
 	cat := s.cat
+	cachedTag := s.tag
 	s.mu.RUnlock()
-	if cat == nil {
+	if cat == nil || cachedTag != tag {
 		return nil
 	}
 	return cat.Clone()
 }
 
-func (s *sharedCatalogCache) Set(cat *SciXModelCatalog) {
+// SetIfCurrent stores the catalog only if no invalidation happened since the
+// caller captured generation, so a slow fetch cannot repopulate an old tag.
+func (s *sharedCatalogCache) SetIfCurrent(cat *SciXModelCatalog, tag string, generation uint64) {
 	if s == nil || cat == nil {
 		return
 	}
 	cp := cat.Clone()
 	s.mu.Lock()
-	s.cat = cp
+	if s.gen == generation {
+		s.cat = cp
+		s.tag = tag
+	}
 	s.mu.Unlock()
 }
 
-// Clear drops the shared catalog so the next read refetches under the active
-// desktop profile's catalog tag.
+// Clear drops the shared catalog and advances the generation so in-flight
+// fetches cannot write a pre-switch catalog back.
 func (s *sharedCatalogCache) Clear() {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	s.cat = nil
+	s.tag = ""
+	s.gen++
 	s.mu.Unlock()
 }
 
@@ -379,15 +404,25 @@ func (c *Client) clearCatalogCache() {
 	c.catalogCache = nil
 	c.catalogFetchedAt = time.Time{}
 	c.catalogUserID = 0
+	c.catalogTag = ""
 	c.catalogMu.Unlock()
 }
 
-func (c *Client) fallbackCatalog(cached *SciXModelCatalog, cachedUID int64, auth store.AuthState) *SciXModelCatalog {
-	if cached != nil && cachedUID == auth.UserID {
+// catalogCacheMatchesTag reports whether the client's cached catalog was fetched
+// under tag. A switch to a different tag invalidates the TTL cache immediately,
+// even when the previous fetch finished after the invalidation call.
+func (c *Client) catalogCacheMatchesTag(tag string) bool {
+	c.catalogMu.RLock()
+	defer c.catalogMu.RUnlock()
+	return c.catalogTag != "" && c.catalogTag == tag
+}
+
+func (c *Client) fallbackCatalog(cached *SciXModelCatalog, cachedUID int64, tag string, auth store.AuthState) *SciXModelCatalog {
+	if cached != nil && cachedUID == auth.UserID && tag != "" && c.catalogCacheMatchesTag(tag) {
 		return cached.Clone()
 	}
 	if c.sharedCatalog != nil {
-		if shared := c.sharedCatalog.Get(); shared != nil {
+		if shared := c.sharedCatalog.Get(tag); shared != nil {
 			if shared.SciXCatalog != nil {
 				shared.SciXCatalog.ScopeGeneration = fmt.Sprintf("u%d-o%d", auth.UserID, auth.OrgID)
 			}
@@ -408,16 +443,23 @@ func (c *Client) GetSciXModelCatalog(ctx context.Context, forceRefresh bool) (*S
 	cached := c.catalogCache
 	fetchedAt := c.catalogFetchedAt
 	cachedUID := c.catalogUserID
+	cachedTag := c.catalogTag
 	c.catalogMu.RUnlock()
-
-	if !forceRefresh && cached != nil && cachedUID == auth.UserID && time.Since(fetchedAt) < scixCatalogTTL {
-		return cached.Clone(), nil
-	}
 
 	// The catalog tag is part of the desktop profile: a version switch may change
 	// which model set upstream resolves, so the URL is rebuilt per call.
 	prof := c.ActiveDesktopProfile()
-	rawURL := prof.ModelsURL(c.endpoints.SigmaLLMBase)
+	tag := prof.Protocol.ModelCatalogTag
+
+	if !forceRefresh && cached != nil && cachedUID == auth.UserID && cachedTag == tag && time.Since(fetchedAt) < scixCatalogTTL {
+		return cached.Clone(), nil
+	}
+
+	rawURL := prof.ModelsURL(c.sigmaLLMBaseURL(prof))
+	// Capture the shared-cache generation before the fetch: a version switch that
+	// clears the cache while this request is in flight must not be undone by this
+	// request writing back a catalog built under the previous tag.
+	catalogGeneration := c.sharedCatalog.Generation()
 	// No attempt sets Connection: close. Forcing it makes the server tear the
 	// connection down immediately after the response, which can race the client's
 	// read and surface as a reset, so a retry that actually succeeded was reported
@@ -492,14 +534,14 @@ func (c *Client) GetSciXModelCatalog(ctx context.Context, forceRefresh bool) (*S
 		return nil, fmt.Errorf("fetch SciX model catalog: %w", ctx.Err())
 	}
 	if err != nil {
-		if fb := c.fallbackCatalog(cached, cachedUID, auth); fb != nil {
+		if fb := c.fallbackCatalog(cached, cachedUID, tag, auth); fb != nil {
 			return fb, nil
 		}
 		return nil, fmt.Errorf("fetch SciX model catalog: %w", err)
 	}
 	if statusCode < 200 || statusCode >= 300 {
 		if statusCode >= 500 {
-			if fb := c.fallbackCatalog(cached, cachedUID, auth); fb != nil {
+			if fb := c.fallbackCatalog(cached, cachedUID, tag, auth); fb != nil {
 				return fb, nil
 			}
 		}
@@ -536,8 +578,9 @@ func (c *Client) GetSciXModelCatalog(ctx context.Context, forceRefresh bool) (*S
 	c.catalogCache = cat.Clone()
 	c.catalogFetchedAt = cat.FetchedAt
 	c.catalogUserID = auth.UserID
+	c.catalogTag = tag
 	c.catalogMu.Unlock()
-	c.sharedCatalog.Set(&cat)
+	c.sharedCatalog.SetIfCurrent(&cat, tag, catalogGeneration)
 
 	return cat.Clone(), nil
 }

@@ -76,6 +76,9 @@ export function ReconTab({ status, onRefresh, desktop, onDesktopChecked }: Recon
       await onDesktopChecked?.()
     } catch (err) {
       toast.error("桌面客户端版本检测失败: " + (err instanceof Error ? err.message : ""))
+      // The failed probe is persisted with its error and checkedAt; refresh so the
+      // desktop card reports it instead of still looking never-checked.
+      await onDesktopChecked?.()
     } finally {
       setCheckingDesktop(false)
     }

@@ -165,7 +165,7 @@ export function ModelsCatalogTable({
             <CardTitle>Bohrium SciX 模型目录</CardTitle>
             {/* The catalog tag comes from the active desktop profile: a version
                 switch changes the model set upstream resolves. */}
-            <Badge variant="mono">{modelCatalogTag || "shrimp-brain-v2"}</Badge>
+            <Badge variant="mono">{modelCatalogTag || "--"}</Badge>
             {desktopLabel ? <Badge variant="muted">{desktopLabel}</Badge> : null}
           </div>
           <CardDescription>

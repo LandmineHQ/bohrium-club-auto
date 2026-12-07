@@ -225,7 +225,7 @@ func ReconcileDesktopUpdateStatus(st *DesktopUpdateStatus, active desktopcompat.
 	out.ActiveVersion = active.Version
 	out.DefaultVerifiedVersion = desktopcompat.DefaultVersion()
 
-	latest := strings.TrimSpace(out.LatestVersion)
+	latest := desktopcompat.NormalizeVersion(out.LatestVersion)
 	if latest == "" {
 		out.Selectable = false
 		out.UpdateAvailable = false
@@ -238,6 +238,30 @@ func ReconcileDesktopUpdateStatus(st *DesktopUpdateStatus, active desktopcompat.
 		return &out
 	}
 
+	// An unparseable version cannot be ordered against the registry. Comparing it
+	// with CompareVersions would sort it below every release, which reports
+	// "up to date" for a malformed manifest and can mark a supported build as
+	// deprecated — so surface it as a probe error instead of guessing.
+	if _, _, ok := desktopcompat.ParseSemVer(latest); !ok {
+		out.LatestVersion = latest
+		out.Selectable = false
+		out.UpdateAvailable = false
+		out.ActiveDeprecated = false
+		out.Status = DesktopUpdateFailed
+		if strings.TrimSpace(out.Error) == "" {
+			out.Error = fmt.Sprintf("upstream reported an unparseable desktop version %q", latest)
+		}
+		return &out
+	}
+	minimum := desktopcompat.NormalizeVersion(out.MinimumSupportedVersion)
+	out.MinimumSupportedVersion = minimum
+	minimumOK := true
+	if minimum != "" {
+		if _, _, minimumOK = desktopcompat.ParseSemVer(minimum); !minimumOK && strings.TrimSpace(out.Error) == "" {
+			out.Error = fmt.Sprintf("upstream reported an unparseable minimum supported version %q", minimum)
+		}
+	}
+
 	out.LatestVersion = latest
 	out.Selectable = desktopcompat.IsSelectable(latest)
 	// "Available" means upstream publishes something newer than the newest
@@ -246,15 +270,18 @@ func ReconcileDesktopUpdateStatus(st *DesktopUpdateStatus, active desktopcompat.
 	out.UpdateAvailable = desktopcompat.CompareVersions(latest, out.DefaultVerifiedVersion) > 0 && !out.Selectable
 
 	out.ActiveDeprecated = isDesktopVersionDropped(active.Version, out.DropList) ||
-		(out.MinimumSupportedVersion != "" && desktopcompat.CompareVersions(active.Version, out.MinimumSupportedVersion) < 0)
+		(minimumOK && minimum != "" && desktopcompat.CompareVersions(active.Version, minimum) < 0)
 
 	switch {
+	case strings.TrimSpace(out.Error) != "":
+		// A manifest field we cannot parse dominates the verdict: reporting an
+		// upgrade or "up to date" from a document we do not fully understand would
+		// hide the very drift the check exists to surface.
+		out.Status = DesktopUpdateFailed
 	case out.UpdateAvailable:
 		out.Status = DesktopUpdateAvailable
 	case out.Selectable && desktopcompat.CompareVersions(latest, active.Version) > 0:
 		out.Status = DesktopUpdateVerifiedNewerAvailable
-	case strings.TrimSpace(out.Error) != "":
-		out.Status = DesktopUpdateFailed
 	default:
 		out.Status = DesktopUpdateUpToDate
 	}

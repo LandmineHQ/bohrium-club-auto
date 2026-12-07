@@ -153,6 +153,21 @@ type FieldDiff struct {
 	To   string `json:"to"`
 }
 
+// NormalizeVersion canonicalises a version string as it arrives from upstream:
+// surrounding whitespace is removed and a single leading "v" or "V" is dropped,
+// so "v0.12.0" and "0.12.0" resolve to the same profile. The registry stores
+// bare MAJOR.MINOR.PATCH strings, and every display site adds its own "v".
+func NormalizeVersion(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if s[0] == 'v' || s[0] == 'V' {
+		return strings.TrimSpace(s[1:])
+	}
+	return s
+}
+
 // ParseSemVer splits a plain MAJOR.MINOR.PATCH string, returning the numeric
 // triple and the pre-release suffix (empty for a release).
 func ParseSemVer(raw string) (nums [3]int, prerelease string, ok bool) {

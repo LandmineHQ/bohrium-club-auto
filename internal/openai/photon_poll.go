@@ -122,8 +122,9 @@ func (p *photonTracker) pollDue() {
 			continue
 		}
 		client := p.mgr.ForAccount(batch.accountID)
-		for start := 0; start < len(batch.items); start += bohrium.SciXBillingMaxBatch {
-			end := min(start+bohrium.SciXBillingMaxBatch, len(batch.items))
+		batchSize := client.ActiveDesktopProfile().BillingBatchSize()
+		for start := 0; start < len(batch.items); start += batchSize {
+			end := min(start+batchSize, len(batch.items))
 			chunk := batch.items[start:end]
 			runIDs := make([]string, 0, len(chunk))
 			for _, item := range chunk {
@@ -327,8 +328,9 @@ func (p *photonTracker) finalRoundLookup(items []*photonPending, now time.Time) 
 		if client == nil {
 			continue
 		}
-		for start := 0; start < len(runIDs); start += bohrium.SciXBillingMaxBatch {
-			end := min(start+bohrium.SciXBillingMaxBatch, len(runIDs))
+		batchSize := client.ActiveDesktopProfile().BillingBatchSize()
+		for start := 0; start < len(runIDs); start += batchSize {
+			end := min(start+batchSize, len(runIDs))
 			ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
 			rounds, err := client.GetSciXBillingRounds(ctx, runIDs[start:end])
 			cancel()

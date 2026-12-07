@@ -17,12 +17,16 @@ import (
 )
 
 const (
-	DefaultClubBaseURL            = "https://club.bohrium.com"
-	DefaultPlatformBaseURL        = "https://platform.bohrium.com"
-	DefaultWWWBaseURL             = "https://www.bohrium.com"
-	DefaultSBCloudBaseURL         = "https://sb-cloud.dp.tech"
-	DefaultAgentBaseURL           = "https://agent.bohrium.com"
-	DefaultSigmaLLMBaseURL        = "https://www.bohrium.com/bohrapi/v1/sigma-search/api/v1/scix/llm"
+	DefaultClubBaseURL     = "https://club.bohrium.com"
+	DefaultPlatformBaseURL = "https://platform.bohrium.com"
+	DefaultWWWBaseURL      = "https://www.bohrium.com"
+	DefaultSBCloudBaseURL  = "https://sb-cloud.dp.tech"
+	DefaultAgentBaseURL    = "https://agent.bohrium.com"
+	// DefaultSigmaLLMBaseURL mirrors the default desktop profile's LLM prefix on
+	// top of DefaultWWWBaseURL. Runtime requests build that prefix from the active
+	// profile, so this constant is only a compile-time reference guarded by
+	// TestEndpointConstantsMatchDefaultProfile.
+	DefaultSigmaLLMBaseURL = "https://www.bohrium.com/bohrapi/v1/sigma-search/api/v1/scix/llm"
 	// DefaultCDNBaseURL hosts the anonymous desktop release feed used by the
 	// update probe. Credentials are never sent there.
 	DefaultCDNBaseURL = "https://cdn.bohrium.com"
@@ -67,6 +71,10 @@ type Endpoints struct {
 	WWWBase      string
 	SBCloudBase  string
 	AgentBase    string
+	// SigmaLLMBase is an explicit override of the native SciX LLM base URL. It is
+	// empty in normal operation so the URL is built from the active desktop
+	// profile's prefix; tests set it to a bare httptest URL to keep the short
+	// sub-paths (/models, /billing/preflight, /chat/completions).
 	SigmaLLMBase string
 	CDNBase      string
 }
@@ -78,7 +86,6 @@ func defaultEndpoints() Endpoints {
 		WWWBase:      DefaultWWWBaseURL,
 		SBCloudBase:  DefaultSBCloudBaseURL,
 		AgentBase:    DefaultAgentBaseURL,
-		SigmaLLMBase: DefaultSigmaLLMBaseURL,
 		CDNBase:      DefaultCDNBaseURL,
 	}
 }
@@ -107,13 +114,16 @@ type Client struct {
 	catalogCache     *SciXModelCatalog
 	catalogFetchedAt time.Time
 	catalogUserID    int64
-	sharedCatalog    *sharedCatalogCache
+	// catalogTag records which desktop profile tag produced catalogCache, so a
+	// version switch cannot serve the previous model set from the TTL cache.
+	catalogTag    string
+	sharedCatalog *sharedCatalogCache
 
 	// Short-lived cache for the read-only desktop first-login benefit status.
-	benefitMu        sync.Mutex
-	benefitCache     *ClientLoginBenefitStatus
-	benefitCachedAt  time.Time
-	benefitTokenTag  string
+	benefitMu       sync.Mutex
+	benefitCache    *ClientLoginBenefitStatus
+	benefitCachedAt time.Time
+	benefitTokenTag string
 
 	// Optional override for reader document status polling interval (tests only; defaults to 2s/3s).
 	readerPollInterval time.Duration
@@ -162,6 +172,20 @@ func (c *Client) ActiveDesktopProfile() desktopcompat.Profile {
 		return desktopcompat.DefaultProfile()
 	}
 	return desktopcompat.ResolveOrDefault(c.cfg.Get().DesktopVersion)
+}
+
+// sigmaLLMBaseURL returns the base the native SciX LLM sub-paths hang off. An
+// explicit SigmaLLMBase override wins so tests can point at a bare httptest
+// server; otherwise the prefix comes from the active profile, which is what
+// makes sigmaLlmPathPrefix a runtime input rather than a constant.
+func (c *Client) sigmaLLMBaseURL(prof desktopcompat.Profile) string {
+	if c == nil {
+		return prof.SigmaLLMBaseURL(DefaultWWWBaseURL)
+	}
+	if override := strings.TrimRight(strings.TrimSpace(c.endpoints.SigmaLLMBase), "/"); override != "" {
+		return override
+	}
+	return prof.SigmaLLMBaseURL(c.endpoints.WWWBase)
 }
 
 // JWTClaims captures relevant fields decoded from brmToken's payload segment.

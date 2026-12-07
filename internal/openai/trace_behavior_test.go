@@ -198,13 +198,13 @@ func TestToolSpansAreIsolatedByKeyAccountAndRun(t *testing.T) {
 	for _, change := range []func(*photonPending){func(i *photonPending) { i.APIKeyID = "key-b" }, func(i *photonPending) { i.AccountID = "other-account" }, func(i *photonPending) { i.RunID = "another-run" }} {
 		other := *item
 		change(&other)
-		tracker.reportToolSpans(client, &other)
+		tracker.reportToolSpans(client, &other, tracker.activeDesktopProfile())
 	}
 	if uploads.Load() != 0 {
 		t.Fatal("foreign key/account/run completed tool call")
 	}
-	tracker.reportToolSpans(client, item)
-	tracker.reportToolSpans(client, item)
+	tracker.reportToolSpans(client, item, tracker.activeDesktopProfile())
+	tracker.reportToolSpans(client, item, tracker.activeDesktopProfile())
 	if uploads.Load() != 1 {
 		t.Fatalf("uploads=%d want 1", uploads.Load())
 	}

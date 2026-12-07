@@ -29,7 +29,7 @@
 | `serviceExecutionHeader` | 检索服务的执行上下文头 | `ApplySearchHeaders` |
 | `mirrorRequestIdHeader` | 镜像写入的请求标识头 | `ApplyMirrorHeaders` |
 | `modelCatalogTag` | 模型目录与对话请求的 `tag` | `ModelsURL`、`LLMURL`、`bohrium.SciXModelCatalogTag` |
-| `sigmaLlmPathPrefix` | 原生 LLM 网关路径前缀 | `SigmaLLMBaseURL` |
+| `sigmaLlmPathPrefix` | 原生 LLM 网关路径前缀 | `SigmaLLMBaseURL`，经 `Client.sigmaLLMBaseURL` 用于 `ModelsURL`、`PreflightURL`、`LLMURL` |
 | `sigmaSearchPathPrefix` | 托管检索路径前缀 | `SearchURL` |
 | `membershipPathPrefix` | 首登礼包状态路径前缀 | `MembershipURL` |
 | `billingSessionsPath` | 计费会话查询路径 | `BillingSessionsURL` |
@@ -39,7 +39,7 @@
 | `billingMaxBatch` | 单次结算查询的 run 上限 | `BillingBatchSize` |
 | `billingPlatformHeader` / `billingPlatformValue` | 计费查询的平台标识头 | `BillingSessionsHeaders` |
 | `defaultDesktopModel` | 桌面任务默认模型 | `desktop_task.go` |
-| `desktopToolSet` / `desktopPromptSet` | 内嵌工具与提示词版本 | `internal/prompts` 装载与 `desktop_task.go` |
+| `desktopToolSet` / `desktopPromptSet` | 登记用兼容标识，当前无运行时消费者 | —（变更工具或提示词须同步核验并替换 `internal/prompts/data/desktop_tools.json` 与 `internal/prompts/data/scimaster_system_prompt.txt`；仅改这两个字段不会改变请求） |
 
 `telemetry` 组：
 
@@ -72,11 +72,11 @@
 3. 手工编辑 `data/config.json`：`fillMissingDefaults` 对不可选值打印告警并回退到 `defaultVersion`。
 4. 控制台下拉框：只渲染 `buildDesktopSettingsView` 中 `selectable === true` 的档案。
 
-切换成功后立即调用 `InvalidateSciXCatalogCaches()` 清空模型目录缓存，下一次请求即按新档案装配，无需重启。
+切换成功后立即调用 `InvalidateSciXCatalogCaches()` 清空模型目录缓存，下一次请求即按新档案装配，无需重启。原生 LLM 基址由 `Client.sigmaLLMBaseURL` 在每次请求时按活动档案的 `sigmaLlmPathPrefix` 拼在 `WWWBase` 上；`SigmaLLMBase` 仅在测试或显式覆盖时非空。
 
 ## 2. Desktop 原生接口
 
-以下接口全部经 `internal/chromehttp` 的原生传输（`DoNative` / `DoNativeStream` / `DoNativeStreamNoRedirect`）发出，**不携带** Chrome `User-Agent` 与 `Sec-CH-UA*`。
+以下桌面原生接口经 `internal/chromehttp` 的原生传输（`DoNative` / `DoNativeStream` / `DoNativeStreamNoRedirect`）发出，**不携带** Chrome `User-Agent` 与 `Sec-CH-UA*`。表中 `billing/sessions` 与三个 `membership/*` 是与 Web 端共享的面，按上表标注使用 `DoJSON`，即带 Chrome 浏览器指纹，与本段其余原生接口不同，核验时须分开比对。
 
 | 来源 | 域名 | 方法与路径 | 传输层 | 关键请求头与版本敏感字段 | 核心请求/响应参数 | profiles.json 映射字段 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -100,15 +100,17 @@
 
 ### 2.1 托管检索的固定尝试表
 
-`service` 与 `path` 只能取自下表，不接受调用方输入。每条尝试独立超时，总闸为 180 秒。
+`service` 与 `path` 只能取自下表，不接受调用方输入。总闸为 180 秒。
 
-| 服务 | 路径 | 适用请求 | 请求体关键字段 | 单次超时 |
+| 服务 | 路径 | 适用请求 | 请求体关键字段 | 单 provider 总预算 |
 | --- | --- | --- | --- | --- |
 | `bohrium` | `/articlerag/pass/keyword` | 论文检索、中文语境 | `words`、`question`、`pageSize`、`rerank: 1`、`type: 3`、`classify: 0` | 60 秒 |
 | `bohrium` | `/rag/pass/keyword` | 论文检索、英文语境 | `words`、`question`、`pageSize`、`rerank: 1`、`type: 5`、`unPublicationIds: [2000000]` | 60 秒 |
 | `exa` | `/search` | 英文论文检索的兜底 | `query`、`type: "auto"`、`category: "publication"`、`numResults`、`contents.highlights` | 45 秒 |
 | `glm` | `/api/paas/v4/web_search` | 中文网页检索（`location=cn`） | `search_query`、`search_engine: "search_pro_sogou"`、`search_intent: false`、`content_size: "medium"`、`count: 10`、`search_recency_filter`、可选 `search_domain_filter` | 75 秒 |
 | `serper` | `/search` | 网页检索的最终兜底 | `q`、`num`、可选 `tbs: "qdr:d|w|m|y"`、`gl`、`hl` | 20 秒 |
+
+「单 provider 总预算」是该 provider 上下文的总时限；其内部每个 HTTP 尝试上限为 15 秒（`glm` 为 70 秒），同一 provider 最多尝试 3 次，整条检索链路另有 180 秒上限。
 
 `x-scix-service-execution` 只承载 `rootSessionId`、`sessionId`、`rootRunId`、`runId`、`toolCallId` 五个字段；前四个必须是规范 UUID，缺少任一字段即返回 `service_context_required`。
 

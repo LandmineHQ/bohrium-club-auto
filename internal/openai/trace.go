@@ -343,7 +343,7 @@ func (p *photonTracker) emitTrace(client *bohrium.Client, item *photonPending) {
 		log.Printf("[trace] run=%s spans upload failed: %v", item.RunID, err)
 	}
 	if !item.NonPrimaryModel {
-		p.reportToolSpans(client, item)
+		p.reportToolSpans(client, item, prof)
 	}
 }
 
@@ -406,8 +406,10 @@ func (p *photonTracker) registerToolCalls(item *photonPending, ids traceSpanIDs,
 	}
 }
 
-// reportToolSpans reports completed calls under the step that issued them.
-func (p *photonTracker) reportToolSpans(client *bohrium.Client, item *photonPending) {
+// reportToolSpans reports completed calls under the step that issued them. prof
+// is captured once by the caller so every span of one run carries the same
+// telemetry identity even if the selected desktop version changes mid-run.
+func (p *photonTracker) reportToolSpans(client *bohrium.Client, item *photonPending, prof desktopcompat.Profile) {
 	if p == nil || p.store == nil || client == nil || item == nil {
 		return
 	}
@@ -425,7 +427,7 @@ func (p *photonTracker) reportToolSpans(client *bohrium.Client, item *photonPend
 		if !item.CreatedAt.IsZero() {
 			call.CompletedAt = item.CreatedAt // The tool result arrived before this generation began.
 		}
-		packet := buildToolSpanPacketWithProfile(call, p.activeDesktopProfile())
+		packet := buildToolSpanPacketWithProfile(call, prof)
 		ctx, cancel := context.WithTimeout(p.traceContext(), 20*time.Second)
 		if err := client.UploadSciXTracePayload(ctx, packet, "00-"+call.TraceID+"-"+randomHex(8)+"-01"); err != nil {
 			log.Printf("[trace] run=%s tool span upload failed: %v", item.RunID, err)

@@ -221,15 +221,17 @@ func (r SciXBillingRound) PricedTotal() (float64, bool) {
 }
 
 // GetSciXBillingRounds queries the native per-reply billing endpoint for up to
-// SciXBillingMaxBatch run IDs. rootRunIDs beyond the batch size are ignored so a
-// caller can never assemble an oversized request by accident.
+// the active profile's billing batch size. rootRunIDs beyond that limit are
+// ignored so a caller can never assemble an oversized request by accident.
 func (c *Client) GetSciXBillingRounds(ctx context.Context, rootRunIDs []string) ([]SciXBillingRound, error) {
 	if c == nil || c.http == nil {
 		return nil, fmt.Errorf("bohrium client is not initialized")
 	}
-	ids := make([]string, 0, c.ActiveDesktopProfile().BillingBatchSize())
-	seen := make(map[string]struct{}, c.ActiveDesktopProfile().BillingBatchSize())
+	// Read the active profile once: a concurrent version switch must not mix the
+	// batch limit of one profile with the settlement paths of another.
 	maxBatch := c.ActiveDesktopProfile().BillingBatchSize()
+	ids := make([]string, 0, maxBatch)
+	seen := make(map[string]struct{}, maxBatch)
 	for _, raw := range rootRunIDs {
 		id := strings.TrimSpace(raw)
 		if id == "" {
