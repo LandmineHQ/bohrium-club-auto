@@ -11,16 +11,21 @@ import (
 	"time"
 
 	"bohrium-club-auto/internal/bohrium"
+	"bohrium-club-auto/internal/desktopcompat"
 	"bohrium-club-auto/internal/store"
 )
 
-const (
-	traceServiceName      = "scix-local-agent"
-	traceServiceNamespace = "shrimp"
-	traceScopeName        = "scix.agent_trace"
-	traceScopeVersion     = "1"
-	traceEnvironment      = "prod"
-)
+// The telemetry identity of a packet comes from the active desktop profile: a
+// verified release bump changes only the version attributes, so they are read per
+// upload rather than captured in package constants.
+
+// activeDesktopProfile resolves the telemetry identity the gateway reports.
+func (p *photonTracker) activeDesktopProfile() desktopcompat.Profile {
+	if p == nil || p.cfg == nil {
+		return desktopcompat.DefaultProfile()
+	}
+	return desktopcompat.ResolveOrDefault(p.cfg.Get().DesktopVersion)
+}
 
 // ToolCallRecord is one tool call issued by the assistant.
 type ToolCallRecord struct {
@@ -37,6 +42,12 @@ type ToolResult struct {
 
 // buildTracePacket assembles the OTLP envelope for one served request.
 func buildTracePacket(item *photonPending, userID string) (bohrium.OTLPPacket, traceSpanIDs, bool) {
+	return buildTracePacketWithProfile(item, userID, desktopcompat.DefaultProfile())
+}
+
+// buildTracePacketWithProfile assembles the OTLP envelope using prof's telemetry
+// identity.
+func buildTracePacketWithProfile(item *photonPending, userID string, prof desktopcompat.Profile) (bohrium.OTLPPacket, traceSpanIDs, bool) {
 	if item == nil || strings.TrimSpace(item.SessionID) == "" || strings.TrimSpace(item.RunID) == "" {
 		return bohrium.OTLPPacket{}, traceSpanIDs{}, false
 	}
@@ -129,7 +140,7 @@ func buildTracePacket(item *photonPending, userID string) (bohrium.OTLPPacket, t
 		},
 	}
 
-	packet := wrapTraceSpans(spans)
+	packet := wrapTraceSpansWithProfile(spans, prof)
 	return packet, traceSpanIDs{TraceID: traceID, StepSpanID: stepSpanID}, true
 }
 
@@ -138,6 +149,12 @@ func buildTracePacket(item *photonPending, userID string) (bohrium.OTLPPacket, t
 // matching the desktop client's standalone model-call trace without fabricating
 // an agent session or workflow step hierarchy.
 func buildModelCallTracePacket(item *photonPending, userID string) (bohrium.OTLPPacket, traceSpanIDs, bool) {
+	return buildModelCallTracePacketWithProfile(item, userID, desktopcompat.DefaultProfile())
+}
+
+// buildModelCallTracePacketWithProfile assembles the LLM span using prof's
+// telemetry identity.
+func buildModelCallTracePacketWithProfile(item *photonPending, userID string, prof desktopcompat.Profile) (bohrium.OTLPPacket, traceSpanIDs, bool) {
 	if item == nil || strings.TrimSpace(item.SessionID) == "" || strings.TrimSpace(item.RunID) == "" {
 		return bohrium.OTLPPacket{}, traceSpanIDs{}, false
 	}
@@ -219,11 +236,11 @@ func buildModelCallTracePacket(item *photonPending, userID string) (bohrium.OTLP
 	if model := strings.TrimSpace(item.Model); model != "" {
 		spanName = "chat " + model
 	}
-	packet := wrapTraceSpans([]bohrium.OTLPSpan{{
+	packet := wrapTraceSpansWithProfile([]bohrium.OTLPSpan{{
 		TraceID: traceID, SpanID: spanID, Name: spanName, Kind: 1,
 		StartTimeUnixNano: nanos(start), EndTimeUnixNano: nanos(end),
 		Attributes: attrs, Status: bohrium.OTLPSpanStatus{Code: statusCode},
-	}})
+	}}, prof)
 	return packet, traceSpanIDs{TraceID: traceID, StepSpanID: spanID}, true
 }
 
@@ -243,20 +260,22 @@ func traceTimeBounds(item *photonPending) (time.Time, time.Time) {
 }
 
 func wrapTraceSpans(spans []bohrium.OTLPSpan) bohrium.OTLPPacket {
+	return wrapTraceSpansWithProfile(spans, desktopcompat.DefaultProfile())
+}
+
+// wrapTraceSpansWithProfile emits the desktop host's resource block and scope for
+// prof. The report is the only place a client build identity reaches telemetry, so
+// switching profiles changes these attributes and nothing else.
+func wrapTraceSpansWithProfile(spans []bohrium.OTLPSpan, prof desktopcompat.Profile) bohrium.OTLPPacket {
+	attrs := make([]bohrium.OTLPAttribute, 0, 9)
+	for _, attr := range prof.OTLPResourceAttrs() {
+		attrs = append(attrs, bohrium.StringAttr(attr.Key, attr.Value))
+	}
+	scopeName, scopeVersion := prof.OTLPScope()
 	return bohrium.OTLPPacket{ResourceSpans: []bohrium.OTLPResourceSpans{{
-		Resource: bohrium.OTLPResource{Attributes: []bohrium.OTLPAttribute{
-			bohrium.StringAttr("service.name", traceServiceName),
-			bohrium.StringAttr("service.version", bohrium.SciXClientVersion),
-			bohrium.StringAttr("service.namespace", traceServiceNamespace),
-			bohrium.StringAttr("scix.app.version", bohrium.SciXClientVersion),
-			bohrium.StringAttr("scix.app.build", bohrium.SciXClientVersion),
-			bohrium.StringAttr("deployment.environment.name", traceEnvironment),
-			bohrium.StringAttr("deployment.environment", traceEnvironment),
-			bohrium.StringAttr("acs.arms.service.feature", "genai_app"),
-			bohrium.StringAttr("gen_ai.instrumentation.sdk.name", "loongsuite-genai-utils"),
-		}},
+		Resource: bohrium.OTLPResource{Attributes: attrs},
 		ScopeSpans: []bohrium.OTLPScopeSpans{{
-			Scope: bohrium.OTLPScope{Name: traceScopeName, Version: traceScopeVersion},
+			Scope: bohrium.OTLPScope{Name: scopeName, Version: scopeVersion},
 			Spans: spans,
 		}},
 	}}}
@@ -302,10 +321,11 @@ func (p *photonTracker) emitTrace(client *bohrium.Client, item *photonPending) {
 		ids    traceSpanIDs
 		ok     bool
 	)
+	prof := p.activeDesktopProfile()
 	if item.NonPrimaryModel {
-		packet, ids, ok = buildModelCallTracePacket(item, userID)
+		packet, ids, ok = buildModelCallTracePacketWithProfile(item, userID, prof)
 	} else {
-		packet, ids, ok = buildTracePacket(item, userID)
+		packet, ids, ok = buildTracePacketWithProfile(item, userID, prof)
 	}
 	if !ok {
 		return
@@ -405,7 +425,7 @@ func (p *photonTracker) reportToolSpans(client *bohrium.Client, item *photonPend
 		if !item.CreatedAt.IsZero() {
 			call.CompletedAt = item.CreatedAt // The tool result arrived before this generation began.
 		}
-		packet := buildToolSpanPacket(call)
+		packet := buildToolSpanPacketWithProfile(call, p.activeDesktopProfile())
 		ctx, cancel := context.WithTimeout(p.traceContext(), 20*time.Second)
 		if err := client.UploadSciXTracePayload(ctx, packet, "00-"+call.TraceID+"-"+randomHex(8)+"-01"); err != nil {
 			log.Printf("[trace] run=%s tool span upload failed: %v", item.RunID, err)
@@ -417,6 +437,12 @@ func (p *photonTracker) reportToolSpans(client *bohrium.Client, item *photonPend
 // buildToolSpanPacket renders a single TOOL span, matching the client's per-tool
 // span schema.
 func buildToolSpanPacket(call store.PendingToolCall) bohrium.OTLPPacket {
+	return buildToolSpanPacketWithProfile(call, desktopcompat.DefaultProfile())
+}
+
+// buildToolSpanPacketWithProfile renders the same TOOL span with prof's telemetry
+// identity.
+func buildToolSpanPacketWithProfile(call store.PendingToolCall, prof desktopcompat.Profile) bohrium.OTLPPacket {
 	attrs := []bohrium.OTLPAttribute{
 		bohrium.StringAttr("session.id", call.SessionID),
 		bohrium.StringAttr("gen_ai.session.id", call.SessionID),
@@ -457,5 +483,5 @@ func buildToolSpanPacket(call store.PendingToolCall) bohrium.OTLPPacket {
 		Name: call.Name, Kind: 1, StartTimeUnixNano: nanos(start), EndTimeUnixNano: nanos(end),
 		Attributes: attrs, Status: bohrium.OTLPSpanStatus{Code: 1},
 	}
-	return wrapTraceSpans([]bohrium.OTLPSpan{span})
+	return wrapTraceSpansWithProfile([]bohrium.OTLPSpan{span}, prof)
 }

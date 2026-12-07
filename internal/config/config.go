@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"bohrium-club-auto/internal/chromehttp"
+	"bohrium-club-auto/internal/desktopcompat"
 )
 
 // Manager provides thread-safe access and atomic persistence for Config.
@@ -25,6 +27,10 @@ type Manager struct {
 	path            string
 	firstBootPW     string
 	firstBootAPIKey string
+	// desktopVersionFromEnv records that BOHRIUM_DESKTOP_VERSION supplied the
+	// effective version, so the console can explain why the dropdown appears
+	// pinned instead of silently ignoring an operator's edit.
+	desktopVersionFromEnv bool
 }
 
 // Load reads config from <dataDir>/config.json (creating defaults on first boot)
@@ -101,6 +107,18 @@ func Load() (*Manager, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("BOHRIUM_RECON_DIR")); v != "" {
 		cfg.ReconDir = v
+	}
+	desktopVersionFromEnv := false
+	if v := strings.TrimSpace(os.Getenv("BOHRIUM_DESKTOP_VERSION")); v != "" {
+		// The desktop version selects which client build's request surface is
+		// reproduced, so an unverified value is refused here exactly as it is in
+		// the settings API and the console dropdown.
+		if desktopcompat.IsSelectable(v) {
+			cfg.DesktopVersion = v
+			desktopVersionFromEnv = true
+		} else {
+			log.Printf("[config] ignoring unverified BOHRIUM_DESKTOP_VERSION=%q; using %s", v, cfg.EffectiveDesktopVersion())
+		}
 	}
 	if v := strings.TrimSpace(os.Getenv("BOHRIUM_GATEWAY_ENABLED")); v != "" {
 		cfg.Gateway.Enabled = parseBool(v, cfg.Gateway.Enabled)
@@ -193,10 +211,11 @@ func Load() (*Manager, error) {
 	}
 
 	m := &Manager{
-		cfg:             cfg,
-		path:            cfgPath,
-		firstBootPW:     generatedPW,
-		firstBootAPIKey: generatedAPIKey,
+		cfg:                   cfg,
+		path:                  cfgPath,
+		firstBootPW:           generatedPW,
+		firstBootAPIKey:       generatedAPIKey,
+		desktopVersionFromEnv: desktopVersionFromEnv,
 	}
 	if firstBoot || generatedPW != "" || configMutated {
 		if err := m.saveLocked(); err != nil {
@@ -215,6 +234,7 @@ func defaultConfig(dataDir string) Config {
 		PDFCacheDir:     filepath.Join(dataDir, "pdfs"),
 		LocalPDFDir:     filepath.Join(dataDir, "custom_pdfs"),
 		ReconDir:        filepath.Join("recon", "bohrium-web"),
+		DesktopVersion:  desktopcompat.DefaultVersion(),
 		TaskDelaySec:    3,
 		CancelAfterMs:   450,
 		MaxPDFSizeBytes: 25 * 1024 * 1024,
@@ -262,6 +282,14 @@ func fillMissingDefaults(cfg *Config, dataDir string) {
 	}
 	if cfg.ReconDir == "" {
 		cfg.ReconDir = def.ReconDir
+	}
+	// A hand-edited config.json may name a version this build has not verified.
+	// Refuse it here so the request surface never drifts from an approved profile.
+	if !desktopcompat.IsSelectable(cfg.DesktopVersion) {
+		if strings.TrimSpace(cfg.DesktopVersion) != "" {
+			log.Printf("[config] desktopVersion %q is not a verified profile; using %s", cfg.DesktopVersion, def.DesktopVersion)
+		}
+		cfg.DesktopVersion = def.DesktopVersion
 	}
 	if cfg.TaskDelaySec <= 0 {
 		cfg.TaskDelaySec = def.TaskDelaySec
@@ -375,6 +403,14 @@ func (m *Manager) GeneratedPassword() string {
 // GeneratedAPIKey returns the default OpenAI gateway API key generated on first boot/upgrade.
 func (m *Manager) GeneratedAPIKey() string {
 	return m.firstBootAPIKey
+}
+
+// DesktopVersionFromEnv reports whether BOHRIUM_DESKTOP_VERSION supplied the
+// active desktop profile version instead of the persisted setting.
+func (m *Manager) DesktopVersionFromEnv() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.desktopVersionFromEnv
 }
 
 // GenerateAPIKey creates a new random sk-brm-... API key.

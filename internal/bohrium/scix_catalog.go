@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -360,6 +359,29 @@ func (s *sharedCatalogCache) Set(cat *SciXModelCatalog) {
 	s.mu.Unlock()
 }
 
+// Clear drops the shared catalog so the next read refetches under the active
+// desktop profile's catalog tag.
+func (s *sharedCatalogCache) Clear() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cat = nil
+	s.mu.Unlock()
+}
+
+// clearCatalogCache drops this client's cached catalog and its fetch timestamp.
+func (c *Client) clearCatalogCache() {
+	if c == nil {
+		return
+	}
+	c.catalogMu.Lock()
+	c.catalogCache = nil
+	c.catalogFetchedAt = time.Time{}
+	c.catalogUserID = 0
+	c.catalogMu.Unlock()
+}
+
 func (c *Client) fallbackCatalog(cached *SciXModelCatalog, cachedUID int64, auth store.AuthState) *SciXModelCatalog {
 	if cached != nil && cachedUID == auth.UserID {
 		return cached.Clone()
@@ -392,7 +414,10 @@ func (c *Client) GetSciXModelCatalog(ctx context.Context, forceRefresh bool) (*S
 		return cached.Clone(), nil
 	}
 
-	rawURL := c.endpoints.SigmaLLMBase + "/models?tag=" + url.QueryEscape(SciXModelCatalogTag)
+	// The catalog tag is part of the desktop profile: a version switch may change
+	// which model set upstream resolves, so the URL is rebuilt per call.
+	prof := c.ActiveDesktopProfile()
+	rawURL := prof.ModelsURL(c.endpoints.SigmaLLMBase)
 	// No attempt sets Connection: close. Forcing it makes the server tear the
 	// connection down immediately after the response, which can race the client's
 	// read and surface as a reset, so a retry that actually succeeded was reported
@@ -406,10 +431,7 @@ func (c *Client) GetSciXModelCatalog(ctx context.Context, forceRefresh bool) (*S
 		if err != nil {
 			return nil, 0, err
 		}
-		req.Header.Set("Authorization", "Bearer "+tok)
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("traceparent", NewTraceparent())
-		req.Header.Set(SciXRuntimeHeader, SciXRuntimeValue)
+		prof.ApplyCatalogHeaders(req, tok, NewTraceparent())
 		resp, err := c.http.DoNative(req)
 		if err != nil {
 			return nil, 0, err

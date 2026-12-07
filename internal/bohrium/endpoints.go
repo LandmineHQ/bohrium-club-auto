@@ -12,6 +12,7 @@ import (
 
 	"bohrium-club-auto/internal/chromehttp"
 	"bohrium-club-auto/internal/config"
+	"bohrium-club-auto/internal/desktopcompat"
 	"bohrium-club-auto/internal/store"
 )
 
@@ -22,6 +23,9 @@ const (
 	DefaultSBCloudBaseURL         = "https://sb-cloud.dp.tech"
 	DefaultAgentBaseURL           = "https://agent.bohrium.com"
 	DefaultSigmaLLMBaseURL        = "https://www.bohrium.com/bohrapi/v1/sigma-search/api/v1/scix/llm"
+	// DefaultCDNBaseURL hosts the anonymous desktop release feed used by the
+	// update probe. Credentials are never sent there.
+	DefaultCDNBaseURL = "https://cdn.bohrium.com"
 
 	// DesktopLoginChannel stays on the WeChat QR and third-party OAuth flows.
 	// WebLoginChannel is the browser login channel used by OTP and password login.
@@ -32,7 +36,10 @@ const (
 	SciXExecutionScenario = "local_agent"
 
 	// SciXClientVersion is the desktop client build whose telemetry contract the
-	// gateway reproduces. Bump it together with the installed client.
+	// gateway reproduces. These identifiers mirror desktopcompat.DefaultProfile()
+	// and are kept for callers that need a compile-time value; runtime request
+	// builders read the active profile so a selected version is honoured.
+	// TestEndpointConstantsMatchDefaultProfile enforces the mirror.
 	SciXClientVersion   = "0.11.0"
 	SciXExecutionHeader = "x-scix-execution"
 	SciXRuntimeHeader   = "x-scix-runtime"
@@ -55,22 +62,24 @@ const (
 
 // Endpoints allows overriding upstream base URLs (e.g., for httptest unit tests).
 type Endpoints struct {
-	ClubBase            string
-	PlatformBase        string
-	WWWBase             string
-	SBCloudBase         string
-	AgentBase           string
-	SigmaLLMBase        string
+	ClubBase     string
+	PlatformBase string
+	WWWBase      string
+	SBCloudBase  string
+	AgentBase    string
+	SigmaLLMBase string
+	CDNBase      string
 }
 
 func defaultEndpoints() Endpoints {
 	return Endpoints{
-		ClubBase:            DefaultClubBaseURL,
-		PlatformBase:        DefaultPlatformBaseURL,
-		WWWBase:             DefaultWWWBaseURL,
-		SBCloudBase:         DefaultSBCloudBaseURL,
-		AgentBase:           DefaultAgentBaseURL,
-		SigmaLLMBase:        DefaultSigmaLLMBaseURL,
+		ClubBase:     DefaultClubBaseURL,
+		PlatformBase: DefaultPlatformBaseURL,
+		WWWBase:      DefaultWWWBaseURL,
+		SBCloudBase:  DefaultSBCloudBaseURL,
+		AgentBase:    DefaultAgentBaseURL,
+		SigmaLLMBase: DefaultSigmaLLMBaseURL,
+		CDNBase:      DefaultCDNBaseURL,
 	}
 }
 
@@ -140,6 +149,19 @@ func (c *Client) SetEndpoints(ep Endpoints) {
 	if ep.SigmaLLMBase != "" {
 		c.endpoints.SigmaLLMBase = strings.TrimRight(ep.SigmaLLMBase, "/")
 	}
+	if ep.CDNBase != "" {
+		c.endpoints.CDNBase = strings.TrimRight(ep.CDNBase, "/")
+	}
+}
+
+// ActiveDesktopProfile resolves the desktop client profile this client must
+// reproduce. Every desktop-facing request builder reads it, so a version switch
+// in settings takes effect on the next request without a restart.
+func (c *Client) ActiveDesktopProfile() desktopcompat.Profile {
+	if c == nil || c.cfg == nil {
+		return desktopcompat.DefaultProfile()
+	}
+	return desktopcompat.ResolveOrDefault(c.cfg.Get().DesktopVersion)
 }
 
 // JWTClaims captures relevant fields decoded from brmToken's payload segment.

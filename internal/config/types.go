@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"bohrium-club-auto/internal/desktopcompat"
 )
 
 // APIKey represents a client API key accepted by the OpenAI-compatible /v1/* gateway.
@@ -373,21 +375,34 @@ func NormalizeModelAliases(in map[string]string) map[string]string {
 
 // Config holds persisted and environment-overridden application settings.
 type Config struct {
-	Host            string         `json:"host"`
-	Port            int            `json:"port"`
-	DataDir         string         `json:"dataDir"`
-	AdminPassword   string         `json:"adminPassword"`
-	SessionSecret   string         `json:"sessionSecret"`
-	UserAgent       string         `json:"userAgent"`
-	ProxyURL        string         `json:"proxyUrl"`
-	Schedule        ScheduleConfig `json:"schedule"`
-	Gateway         GatewayConfig  `json:"gateway"`
-	PDFCacheDir     string         `json:"pdfCacheDir"`
-	LocalPDFDir     string         `json:"localPdfDir"`
-	ReconDir        string         `json:"reconDir"`
-	TaskDelaySec    int            `json:"taskDelaySec"`
-	CancelAfterMs   int            `json:"cancelAfterMs"`
-	MaxPDFSizeBytes int64          `json:"maxPdfSizeBytes"`
+	Host          string         `json:"host"`
+	Port          int            `json:"port"`
+	DataDir       string         `json:"dataDir"`
+	AdminPassword string         `json:"adminPassword"`
+	SessionSecret string         `json:"sessionSecret"`
+	UserAgent     string         `json:"userAgent"`
+	ProxyURL      string         `json:"proxyUrl"`
+	Schedule      ScheduleConfig `json:"schedule"`
+	Gateway       GatewayConfig  `json:"gateway"`
+	PDFCacheDir   string         `json:"pdfCacheDir"`
+	LocalPDFDir   string         `json:"localPdfDir"`
+	// ReconDir is where the frontend snapshot baseline lives.
+	ReconDir string `json:"reconDir"`
+	// DesktopVersion selects which verified Bohrium desktop client profile the
+	// upstream request surface is built from. Only versions present in
+	// internal/desktopcompat with status "verified" may be used.
+	DesktopVersion  string `json:"desktopVersion"`
+	TaskDelaySec    int    `json:"taskDelaySec"`
+	CancelAfterMs   int    `json:"cancelAfterMs"`
+	MaxPDFSizeBytes int64  `json:"maxPdfSizeBytes"`
+}
+
+// EffectiveDesktopVersion returns the verification-gated desktop profile version
+// this configuration resolves to. An empty, unknown, or unverified value falls
+// back to the registry default, so an out-of-date config file can never widen the
+// request surface to an unverified client build.
+func (c Config) EffectiveDesktopVersion() string {
+	return desktopcompat.ResolveOrDefault(c.DesktopVersion).Version
 }
 
 // ScheduleConfig defines the daily automatic execution schedule (Asia/Shanghai).

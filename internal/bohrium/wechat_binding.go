@@ -86,7 +86,7 @@ func (c *Client) SendWeChatBindingCode(ctx context.Context, target, countryCode 
 	}
 	payload := map[string]any{
 		"phone":          phone,
-		"channel":        DesktopLoginChannel,
+		"channel":        c.ActiveDesktopProfile().Protocol.LoginChannel,
 		"sceneType":      2,
 		"Version":        "v2",
 		"captchaSceneId": "1cg9xwt4",
@@ -131,7 +131,7 @@ func (c *Client) BindWeChatPhone(ctx context.Context, identity WeChatBindingIden
 		"nickName":     "微信用户" + string(union),
 		"phone":        phone,
 		"phoneCode":    code,
-		"channel":      DesktopLoginChannel,
+		"channel":      c.ActiveDesktopProfile().Protocol.LoginChannel,
 		"refer":        map[string]any{},
 		"businessLine": "bohrium",
 		"device":       c.deviceInfoB64(),

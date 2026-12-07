@@ -52,7 +52,7 @@
 
 | 方法 | 路径 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
-| <span class="api-method get">GET</span> | `/api/gateway/status` | 管理员 | 返回网关状态、模型目录、路由池权重明细（`pool`）、活跃绑定统计与账号列表 |
+| <span class="api-method get">GET</span> | `/api/gateway/status` | 管理员 | 返回网关状态、模型目录、路由池权重明细（`pool`）、活跃绑定统计、当前桌面兼容档案（`desktopProfile`）与账号列表 |
 | <span class="api-method get">GET</span> | `/api/gateway/analytics` | 管理员 | 按时间（`days`、`granularity`）、`apiKeyId`、`model`、`accountId` 聚合 Token 消耗、倍率折算、平均首字 TTFT 与调用统计（默认保留 180 天） |
 | <span class="api-method get">GET</span> | `/api/gateway/analytics/logs` | 管理员 | 分页检索详细使用记录（支持 `days`、`apiKeyId`、`model`、`accountId`、`status`、`stream`、`q`、`page`、`pageSize`），返回密钥、模型/别名、推理强度、端点/协议桥接、路由账号/Session Hash、计费预检策略/倍率、Token 明细、光子消耗与结算状态（`settled` / `priced` / `pending` / `unknown` / `shared`）、首字 TTFT/总耗时、IP 与 User-Agent |
 | <span class="api-method post">POST</span> | `/api/gateway/analytics/purge` | 管理员 | 立即按保留天数清理过期记录（或传 `{"clearAll":true}` 清空全部用量历史） |
@@ -93,7 +93,7 @@ Cookie: <管理员会话 Cookie>
 
 | 方法 | 路径 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
-| <span class="api-method get">GET</span> | `/api/overview` | 管理员 | 一次性聚合会话、积分容量、每日任务与客户端首登礼包状态、调度状态、语料池统计与近期日志 |
+| <span class="api-method get">GET</span> | `/api/overview` | 管理员 | 一次性聚合会话、积分容量、每日任务与客户端首登礼包状态、调度状态、语料池统计、桌面兼容版本视图（`desktop`）与近期日志 |
 | <span class="api-method get">GET</span> | `/api/tasks` | 管理员 | 拉取当日 4 项每日任务最新状态 |
 | <span class="api-method get">GET</span> | `/api/tasks/jobs` | 管理员 | 查询最近 30 条后台异步任务执行记录及运行态 |
 | <span class="api-method get">GET</span> | `/api/tasks/jobs/{id}` | 管理员 | 轮询单个异步任务详情与完成结果（`running` / `completed` / `failed`） |
@@ -109,8 +109,26 @@ Cookie: <管理员会话 Cookie>
 | 方法 | 路径 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
 | <span class="api-method get">GET</span> | `/api/logs?limit=100` | 管理员 | 获取最近执行与操作日志（最多 200 条） |
-| <span class="api-method get">GET</span> | `/api/settings` | 管理员 | 读取当前调度、UA、代理及取消延迟配置 |
-| <span class="api-method put">PUT</span> | `/api/settings` | 管理员 | 原子更新配置与管理员密码 |
+| <span class="api-method get">GET</span> | `/api/settings` | 管理员 | 读取当前调度、UA、代理、取消延迟配置与桌面兼容版本视图（`desktop`） |
+| <span class="api-method put">PUT</span> | `/api/settings` | 管理员 | 原子更新配置与管理员密码；`desktopVersion` 仅接受已核验档案（否则 HTTP `400`），成功后立即热生效并清空模型目录缓存 |
+| <span class="api-method get">GET</span> | `/api/desktop/version` | 管理员 | 返回当前生效档案、默认已核验版本、可选档案列表、环境变量是否覆盖以及最近一次上游检测结果；不发起网络请求 |
+| <span class="api-method post">POST</span> | `/api/desktop/check-update` | 管理员 | 只读检测上游桌面客户端版本（15 秒超时），结果写入 SQLite `meta` 并返回 `result`；上游不可达时返回 HTTP `502`。不会启用或下载任何版本 |
 | <span class="api-method get">GET</span> | `/api/recon/status` | 管理员 | 查看本地 Recon 基线状态与契约标记 |
 | <span class="api-method post">POST</span> | `/api/recon/pull` | 管理员 | 拉取并更新本地 Bohrium 前端快照基线 |
 | <span class="api-method post">POST</span> | `/api/recon/diff` | 管理员 | 对比线上前端与本地基线，返回变更资源与契约标记差异 |
+
+### 桌面兼容版本取值
+
+`GET /api/desktop/version` 与 `GET /api/settings` 的 `desktop` 字段结构一致：
+
+| 字段 | 说明 |
+| --- | --- |
+| `selectedVersion` | `data/config.json` 中保存的版本 |
+| `effectiveVersion` | 当前实际生效的版本（未核验的保存值会被回退） |
+| `defaultVersion` | 内置注册表的默认已核验版本 |
+| `envOverridden` | `BOHRIUM_DESKTOP_VERSION` 是否覆盖了保存值 |
+| `activeProfile` | 生效档案的关键字段：`modelCatalogTag`、`runtimeHeader`、`runtimeValue`、`executionVersion`、`executionScenario`、`loginChannel`、`serviceVersion` |
+| `profiles` | 可选档案列表（仅 `selectable: true` 的已核验版本） |
+| `upstream` | 最近一次检测结果，未检测时为 `null`；含 `status`（`up_to_date` / `update_available` / `verified_newer_available` / `error`）、`latestVersion`、`updateAvailable`、`selectable`、`activeDeprecated`、`checkedAt`、`source` |
+
+`POST /api/desktop/check-update` 在成功时返回 HTTP `200` 与 `{ok, data, result}`；`result.updateAvailable` 为真表示上游已发布高于默认已核验版本的新版本，该版本当前不可选择。`result.activeDeprecated` 为真表示当前生效版本已出现在上游 `drop_list` 或低于最低支持版本，需尽快核验并切换。上游两个来源都不可用时返回 HTTP `502`，`result` 仍会携带失败原因，且该失败同样写入 SQLite 供控制台展示。

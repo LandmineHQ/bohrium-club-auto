@@ -48,13 +48,13 @@ func (c *Client) PollWeChatQR(ctx context.Context, sceneID string) (*WeChatPollR
 
 	q := url.Values{}
 	q.Set("sceneId", sceneID)
-	q.Set("channel", DesktopLoginChannel)
+	q.Set("channel", c.ActiveDesktopProfile().Protocol.LoginChannel)
 	q.Set("device", devB64)
 	u := c.endpoints.PlatformBase + "/api/account/wechat/qr_code/check_login_status?" + q.Encode()
 
 	resp, err := c.http.DoJSON(ctx, http.MethodGet, u, nil, map[string]string{
 		"Origin":  c.endpoints.PlatformBase,
-		"Referer": c.endpoints.PlatformBase + "/login?business=Bohrium&channel=" + DesktopLoginChannel,
+		"Referer": c.ActiveDesktopProfile().PlatformDesktopReferer(c.endpoints.PlatformBase),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("poll wechat qr status: %w", err)
@@ -192,7 +192,7 @@ func (c *Client) VerifyOAuthCallback(ctx context.Context, provider, callbackInpu
 		"code":         code,
 		"businessLine": "bohrium",
 		"isOversea":    isOversea,
-		"channel":      DesktopLoginChannel,
+		"channel":      c.ActiveDesktopProfile().Protocol.LoginChannel,
 		"refer":        map[string]any{},
 	}
 	if state != "" {
@@ -204,7 +204,7 @@ func (c *Client) VerifyOAuthCallback(ctx context.Context, provider, callbackInpu
 
 	resp, err := c.http.DoJSON(ctx, http.MethodPost, c.endpoints.PlatformBase+"/api/oauth/verify", payload, map[string]string{
 		"Origin":  c.endpoints.PlatformBase,
-		"Referer": c.endpoints.PlatformBase + "/login?business=Bohrium&channel=" + DesktopLoginChannel,
+		"Referer": c.ActiveDesktopProfile().PlatformDesktopReferer(c.endpoints.PlatformBase),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("OAuth 验证请求失败: %w", err)

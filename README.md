@@ -77,6 +77,7 @@ Windows 直接运行 `bohrium-club-auto.exe`。默认监听 `http://127.0.0.1:87
   - 支持同步 `POST /v1/images/generations`（Base64 生图）与 `POST /v1/images/edits`（multipart 文件或 Base64 data URL 编辑，最多 5 张参考图），并支持工具格式的 `POST /v1/tools/search`（网页搜索，复用账号池与轮次光子结算）与 `POST /v1/tools/fetch`（抓取公网网页正文）；以上服务仅允许光子额度或未设消费额度的 Key 调用；
   - 支持轮次级光子结算与用量追踪（工具续跑同轮计费、同 Key 同轮仅累计一次），以及可选的会话镜像、首轮标题与 OTLP 轨迹上报（可通过环境变量分别开关）。
 - **资产与前端检测**：聚合展示光子余额、即将过期批次、流水、配额与知识库存储容量；提供 `recon pull` / `recon diff` 检测上游前端资源变化。
+- **桌面兼容版本档案**：上游客户端版本标识集中于内置档案注册表，系统设置中只能在已核验版本之间热切换；后台每 6 小时只读检测上游版本，发现新版本仅作提示、不自动启用，`desktop list` / `desktop diff` / `desktop check` 提供同等的命令行能力。
 
 ---
 
@@ -100,10 +101,11 @@ flowchart LR
 ### 目录结构
 
 ```text
-cmd/bohrium-club-auto/   CLI 入口（serve / recon pull / recon diff / version）
+cmd/bohrium-club-auto/   CLI 入口（serve / recon pull / recon diff / desktop list|diff|check / version）
 internal/chromehttp/     HTTP 客户端与流式传输封装
 internal/config/         config.json 持久化与环境变量覆盖
 internal/store/          纯 Go SQLite（多账号、7 天会话绑定、Responses 记录、日志）
+internal/desktopcompat/  桌面客户端兼容版本档案注册表与请求装配管线（go:embed）
 internal/prompts/        内置题库、文献目录与桌面端工具定义（go:embed）
 internal/bohrium/        多账号认证、任务执行、余额资产与上游协议客户端
 internal/openai/         /v1/* 网关、余额加权路由与协议桥接
@@ -132,6 +134,7 @@ docs-site/               VitePress 文档工程
 | `BOHRIUM_SCHEDULE_TIME` | `08:15` | 每日起始基准时间（`HH:MM`） |
 | `BOHRIUM_SCHEDULE_TZ` | `Asia/Shanghai` | 调度时区 |
 | `BOHRIUM_PROXY` | 空 | 可选出站代理 |
+| `BOHRIUM_DESKTOP_VERSION` | `0.11.0` | 桌面兼容版本；仅接受已核验档案，未核验值告警后回退默认版本 |
 | `BOHRIUM_GATEWAY_ENABLED` | `true` | 是否开启 `/v1/*` 网关 |
 | `BOHRIUM_API_KEYS` | 自动生成 | 逗号分隔的 `/v1/*` API Key |
 | `BOHRIUM_GATEWAY_DEFAULT_MODEL` | `dspro-high` | 默认模型 |
@@ -177,7 +180,9 @@ docs-site/               VitePress 文档工程
 | `POST` | `/api/bohrium/captcha/prepare` | 获取登录图形验证码初始化参数（供控制台弹出官方腾讯云人机验证组件） |
 | `POST` | `/api/bohrium/code/send` & `login/code` | 手机/邮箱验证码登录（支持传入人工验证票据） |
 | `POST` | `/api/bohrium/login/password` & `login/token` | 密码登录（支持传入人工验证票据）或导入 `brmToken` |
-| `GET` / `PUT` | `/api/settings` | 读取与更新调度及运行参数 |
+| `GET` / `PUT` | `/api/settings` | 读取与更新调度及运行参数；`desktopVersion` 仅接受已核验档案 |
+| `GET` | `/api/desktop/version` | 桌面兼容版本当前生效档案、可选档案与最近一次上游检测结果 |
+| `POST` | `/api/desktop/check-update` | 只读检测上游桌面客户端版本，结果落 SQLite；不会启用未核验版本 |
 | `GET` | `/api/logs` | 查询 SQLite 执行日志（支持 `accountId`、`limit`） |
 | `GET` / `POST` | `/api/recon/{status,pull,diff}` | 前端快照状态、拉取基线与漂移检测 |
 | `GET` / `PUT` | `/api/gateway/{status,settings,pool}` | 网关状态、配置（含数据保留天数）与路由池成员调整 |

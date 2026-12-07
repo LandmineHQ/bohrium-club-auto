@@ -1,0 +1,280 @@
+# 上游接口契约清单与桌面客户端版本升级规程
+
+本文件是本仓库维护上游兼容性的唯一契约台账。上游前端或桌面客户端发布新版本时，按第 7 节的规程逐项比对本文件的接口清单与 `internal/desktopcompat/data/profiles.json`，即可判定新版本是需要登记新档案、还是仅需更新版本标识。
+
+阅读顺序建议：第 1 节确定版本档案的字段与生效路径；第 2 至 6 节按调用面列出全部接口；第 7 节给出升级操作步骤。
+
+## 1. 版本注册表与配置映射总览
+
+### 1.1 分层继承结构
+
+`internal/desktopcompat/data/profiles.json` 以 `go:embed` 编译进二进制，运行时只读。文件由三层组成：
+
+- `defaultVersion`：默认选中的已核验版本。新建配置与所有回退分支都以它为准。
+- `base`：所有版本共享的协议基线，分为 `protocol`（22 个字段）、`telemetry`（基线 7 个字段，另加逐版本覆盖的 3 个版本属性）与 `updater`（4 个字段）三组。
+- `profiles[]`：逐版本档案。每项必须给出 `version`、`label`、`status` 与中文 `notes`，并按需覆盖 `base` 的任意字段；未被覆盖的字段继承 `base`。
+
+`status` 取值为 `verified` 或 `retired`，只有 `verified` 参与可选集合与默认版本解析。加载时 `registry.go` 用指针字段的中间结构做逐字段叠加，因此「未写」与「显式写零值」可以区分；`profiles[]` 按语义化版本倒序排列。
+
+### 1.2 字段与运行时消费者对照
+
+`protocol` 组：
+
+| 字段 | 含义 | 运行时消费者 |
+| --- | --- | --- |
+| `loginChannel` | 桌面登录渠道值 | `PlatformDesktopReferer`、`client_benefit.go` 的 `client-activity` 查询 |
+| `runtimeHeader` / `runtimeValue` | 原生运行时标识头 | `ApplyCatalogHeaders`、`ApplyPreflightHeaders`、`ApplyLLMHeaders` |
+| `executionHeader` | 执行信封头名 | `ApplyLLMHeaders`、`bohrium.SciXExecutionHeader` 调用方 |
+| `executionVersion` / `executionScenario` | 执行信封的 `version` 与 `scenario` | `ExecutionDefaults`，经 `BuildSciXExecutionHeader` 写入 |
+| `serviceExecutionHeader` | 检索服务的执行上下文头 | `ApplySearchHeaders` |
+| `mirrorRequestIdHeader` | 镜像写入的请求标识头 | `ApplyMirrorHeaders` |
+| `modelCatalogTag` | 模型目录与对话请求的 `tag` | `ModelsURL`、`LLMURL`、`bohrium.SciXModelCatalogTag` |
+| `sigmaLlmPathPrefix` | 原生 LLM 网关路径前缀 | `SigmaLLMBaseURL` |
+| `sigmaSearchPathPrefix` | 托管检索路径前缀 | `SearchURL` |
+| `membershipPathPrefix` | 首登礼包状态路径前缀 | `MembershipURL` |
+| `billingSessionsPath` | 计费会话查询路径 | `BillingSessionsURL` |
+| `finishRoundPath` | 轮次结算路径 | `FinishRoundURL` |
+| `mirrorPathPrefix` | 会话镜像路径前缀 | `MirrorURL` |
+| `tracesPath` | OTLP 上报路径 | `TracesURL` |
+| `billingMaxBatch` | 单次结算查询的 run 上限 | `BillingBatchSize` |
+| `billingPlatformHeader` / `billingPlatformValue` | 计费查询的平台标识头 | `BillingSessionsHeaders` |
+| `defaultDesktopModel` | 桌面任务默认模型 | `desktop_task.go` |
+| `desktopToolSet` / `desktopPromptSet` | 内嵌工具与提示词版本 | `internal/prompts` 装载与 `desktop_task.go` |
+
+`telemetry` 组：
+
+| 字段 | 含义 | 运行时消费者 |
+| --- | --- | --- |
+| `serviceName` | OTLP `service.name` | `OTLPResourceAttrs` |
+| `serviceVersion` | OTLP `service.version`，逐版本覆盖 | `OTLPResourceAttrs` |
+| `appVersion` | OTLP `scix.app.version`，逐版本覆盖 | `OTLPResourceAttrs` |
+| `appBuild` | OTLP `scix.app.build`，逐版本覆盖 | `OTLPResourceAttrs` |
+| `serviceNamespace` | OTLP `service.namespace` | `OTLPResourceAttrs` |
+| `deploymentEnvironment` | OTLP 两个部署环境属性 | `OTLPResourceAttrs` |
+| `serviceFeature` | `acs.arms.service.feature` | `OTLPResourceAttrs` |
+| `instrumentationSdk` | `gen_ai.instrumentation.sdk.name` | `OTLPResourceAttrs` |
+| `scopeName` / `scopeVersion` | 仪表化作用域 | `OTLPScope` |
+
+`updater` 组：
+
+| 字段 | 含义 | 运行时消费者 |
+| --- | --- | --- |
+| `endpointPath` | 更新清单路径 | `UpdaterURL` |
+| `releasesPath` | 匿名发布清单路径 | `ReleasesURL` |
+| `target` / `arch` | 更新清单的查询参数 | `UpdaterURL` |
+
+### 1.3 四道准入闸门
+
+「已核验」是唯一的选择条件，四个入口都不得放行未核验版本：
+
+1. `PUT /api/settings`：请求体含 `desktopVersion` 时先调用 `desktopcompat.IsSelectable`，不通过直接返回 HTTP `400` 与中文原因，且不写入任何字段。
+2. 环境变量 `BOHRIUM_DESKTOP_VERSION`：仅当 `IsSelectable` 为真才覆盖配置，否则打印告警并沿用配置文件的值。
+3. 手工编辑 `data/config.json`：`fillMissingDefaults` 对不可选值打印告警并回退到 `defaultVersion`。
+4. 控制台下拉框：只渲染 `buildDesktopSettingsView` 中 `selectable === true` 的档案。
+
+切换成功后立即调用 `InvalidateSciXCatalogCaches()` 清空模型目录缓存，下一次请求即按新档案装配，无需重启。
+
+## 2. Desktop 原生接口
+
+以下接口全部经 `internal/chromehttp` 的原生传输（`DoNative` / `DoNativeStream` / `DoNativeStreamNoRedirect`）发出，**不携带** Chrome `User-Agent` 与 `Sec-CH-UA*`。
+
+| 来源 | 域名 | 方法与路径 | 传输层 | 关键请求头与版本敏感字段 | 核心请求/响应参数 | profiles.json 映射字段 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 桌面客户端 | `www.bohrium.com` | `GET /bohrapi/v1/sigma-search/api/v1/scix/llm/models?tag={tag}` | `DoNative` | `Authorization: Bearer`、`Accept`、`x-scix-runtime`、`traceparent` | 返回模型数组，含 `id`、`api`（`chat_completions` / `responses`）、`hidden`、`presentation` | `sigmaLlmPathPrefix`、`modelCatalogTag`、`runtimeHeader`、`runtimeValue` |
+| 桌面客户端 | `www.bohrium.com` | `POST /bohrapi/v1/sigma-search/api/v1/scix/llm/billing/preflight` | `DoNative` | 同上，另加 `Content-Type: application/json` | 请求 `{"model":"<id>"}`；响应 `allowed`、`reason`、`message` | 同上 |
+| 桌面客户端 | `www.bohrium.com` | `POST /bohrapi/v1/sigma-search/api/v1/scix/llm/chat/completions?tag={tag}` | `DoNativeStream` | `Authorization`、`Content-Type`、`Accept: text/event-stream`、`x-scix-runtime`、`x-scix-execution`、`traceparent` | OpenAI 兼容消息体；`stream_options.include_usage` 回传用量 | `sigmaLlmPathPrefix`、`modelCatalogTag`、`executionHeader`、`executionVersion`、`executionScenario` |
+| 桌面客户端 | `www.bohrium.com` | `POST /bohrapi/v1/sigma-search/api/v1/scix/llm/responses?tag={tag}` | `DoNativeStream` | 同上 | Responses 原生请求体；上游未声明 `api` 的模型按无状态 `store: false` 处理 | 同上 |
+| 桌面客户端 | `www.bohrium.com` | `POST /bohrapi/v1/sigma-search/api/v1/scix/llm/images/generations` | `DoNativeStreamNoRedirect` | 同上，`x-scix-execution` 的 `purpose` 为 `generate_image` | `{model, prompt, n, size:"auto", quality, background:"auto", output_format}` | `sigmaLlmPathPrefix`、`executionHeader` |
+| 桌面客户端 | `www.bohrium.com` | `POST /bohrapi/v1/sigma-search/api/v1/scix/llm/images/edits` | `DoNativeStreamNoRedirect` | 同上 | 在生图字段基础上追加 `images: [{image_url: "data:image/…;base64,…"}]` | 同上 |
+| 桌面客户端 | `www.bohrium.com` | `POST /bohrapi/v1/sigma-search/api/v1/scix/llm/rounds/finish` | `DoNative` | `Authorization`、`Content-Type`、`Accept`、`traceparent` | `{rootRunId, sessionId, status, failedCallId}`；`failedCallId` 仅在 `status: "failed"` 时非空；`409` 且 `error.code == "finish_conflict"` 视为已终结；成功响应含 `accepted` | `finishRoundPath` |
+| 桌面客户端 | `www.bohrium.com` | `GET /bohrapi/v1/sigma-search/api/v1/scix/llm/billing/sessions?rootRunIds={csv}` | `DoJSON` | `X-Bohrium-Platform: web`、`Authorization`、`Accept` | `rootRunIds` 用字面逗号连接；单次最多 `billingMaxBatch` 个；`sceneType == 12` 才是可展示的轮次；`amount.status == 2` 为终态 | `billingSessionsPath`、`billingMaxBatch`、`billingPlatformHeader`、`billingPlatformValue` |
+| 桌面客户端 | `www.bohrium.com` | `POST /bohrapi/v1/sigma-search/api/v1/scix/search/{service}{path}` | `DoNativeStreamNoRedirect` | `Authorization`、`Content-Type`、`Accept`、`x-scix-service-execution` | 见 2.1；`x-scix-service-execution` 为五字段 base64url JSON | `sigmaSearchPathPrefix`、`serviceExecutionHeader` |
+| 桌面客户端 | `agent.bohrium.com` | `PUT /api/v1/scix-local-mirror/sessions/{sessionId}` | `DoNative` | `Authorization`、`Content-Type`、`Accept`、`traceparent`、`X-Scix-Request-Id` | `{id, title, createdAt, createOnly: true}` | `mirrorPathPrefix`、`mirrorRequestIdHeader` |
+| 桌面客户端 | `agent.bohrium.com` | `PUT /api/v1/scix-local-mirror/sessions/{sessionId}/events` | `DoNative` | 同上 | 单条会话事件对象 | 同上 |
+| 桌面客户端 | `agent.bohrium.com` | `POST /api/v1/scix-local-traces` | `DoNative` | `Authorization`、`Content-Type`、`Accept`、`traceparent` | OTLP/JSON `resourceSpans`，见 2.2 | `tracesPath`、`telemetry.*` |
+| 桌面客户端 | `www.bohrium.com` | `GET /bohrapi/v1/sigma-search/api/v1/scix/membership/client-activity?channel={loginChannel}` | `DoJSON` | `Authorization` | `isWithinActivityPeriod`、`isFirstLogin`、`hasOldActivityLogin` | `membershipPathPrefix`、`loginChannel` |
+| 桌面客户端 | `www.bohrium.com` | `GET /bohrapi/v1/sigma-search/api/v1/scix/membership/activate_application_status` | `DoJSON` | `Authorization` | `newUserBenefitHasReceived`、`hasReceivedTrialMembership` | 同上 |
+| 桌面客户端 | `www.bohrium.com` | `GET /bohrapi/v1/sigma-search/api/v1/scix/membership/info` | `DoJSON` | `Authorization` | `display`、`level`、`expireDate`、`photonNumber`、`nextBenefitDate` | 同上 |
+
+`x-scix-execution` 是不补位 base64url 编码的 JSON，固定写入 `version`、`scenario`、`storeId`、`rootSessionId`、`sessionId`、`callId`、`purpose`、`recoveryAttempt`、`rootRunId`、`runId`、`sessionCreatedAt`、`question`；其中 `storeId` 必须取当前账号持久化的 UUIDv4，`sessionCreatedAt` 固定为 `2006-01-02T15:04:05.000Z` 形式（毫秒三位），`recoveryAttempt` 限定 0 至 2。
+
+### 2.1 托管检索的固定尝试表
+
+`service` 与 `path` 只能取自下表，不接受调用方输入。每条尝试独立超时，总闸为 180 秒。
+
+| 服务 | 路径 | 适用请求 | 请求体关键字段 | 单次超时 |
+| --- | --- | --- | --- | --- |
+| `bohrium` | `/articlerag/pass/keyword` | 论文检索、中文语境 | `words`、`question`、`pageSize`、`rerank: 1`、`type: 3`、`classify: 0` | 60 秒 |
+| `bohrium` | `/rag/pass/keyword` | 论文检索、英文语境 | `words`、`question`、`pageSize`、`rerank: 1`、`type: 5`、`unPublicationIds: [2000000]` | 60 秒 |
+| `exa` | `/search` | 英文论文检索的兜底 | `query`、`type: "auto"`、`category: "publication"`、`numResults`、`contents.highlights` | 45 秒 |
+| `glm` | `/api/paas/v4/web_search` | 中文网页检索（`location=cn`） | `search_query`、`search_engine: "search_pro_sogou"`、`search_intent: false`、`content_size: "medium"`、`count: 10`、`search_recency_filter`、可选 `search_domain_filter` | 75 秒 |
+| `serper` | `/search` | 网页检索的最终兜底 | `q`、`num`、可选 `tbs: "qdr:d|w|m|y"`、`gl`、`hl` | 20 秒 |
+
+`x-scix-service-execution` 只承载 `rootSessionId`、`sessionId`、`rootRunId`、`runId`、`toolCallId` 五个字段；前四个必须是规范 UUID，缺少任一字段即返回 `service_context_required`。
+
+### 2.2 OTLP 上报的完整结构
+
+Resource 属性固定 9 项，顺序与桌面端一致，不得调整：
+
+| 序号 | 属性键 | 取值来源 |
+| --- | --- | --- |
+| 1 | `service.name` | `telemetry.serviceName` |
+| 2 | `service.version` | `telemetry.serviceVersion`（逐版本覆盖） |
+| 3 | `service.namespace` | `telemetry.serviceNamespace` |
+| 4 | `scix.app.version` | `telemetry.appVersion`（逐版本覆盖） |
+| 5 | `scix.app.build` | `telemetry.appBuild`（逐版本覆盖） |
+| 6 | `deployment.environment.name` | `telemetry.deploymentEnvironment` |
+| 7 | `deployment.environment` | `telemetry.deploymentEnvironment` |
+| 8 | `acs.arms.service.feature` | `telemetry.serviceFeature` |
+| 9 | `gen_ai.instrumentation.sdk.name` | `telemetry.instrumentationSdk` |
+
+作用域为 `{scopeName, scopeVersion}`，基线值为 `scix.agent_trace` 与 `1`。
+
+Span 分为五类，`openinference.span.kind`、`gen_ai.span.kind`、`gen_ai.operation.name` 三者必须成组出现：
+
+| Span 名称 | 层次 | 三元组 | 关键属性 |
+| --- | --- | --- | --- |
+| `enter_ai_application_system` | 根 | `ENTRY` / `ENTRY` / `enter` | `scix.status`、`scix.source`、`gen_ai.input.messages`、`gen_ai.output.messages` |
+| `default` | Agent | `AGENT` / `AGENT` / `invoke_agent` | 同上 |
+| `Step 1` | 步骤 | `CHAIN` / `STEP` / `react` | `scix.step`、`scix.source` |
+| `chat <model>` | 模型调用 | `LLM` / `LLM` / `chat` | `gen_ai.request.model`、`gen_ai.response.model`、`gen_ai.usage.input_tokens`、`gen_ai.usage.output_tokens`、`gen_ai.usage.total_tokens`、`gen_ai.usage.cache_read.input_tokens`、`scix.purpose` |
+| 工具名 | 工具 | `TOOL` / `TOOL` / `execute_tool` | `gen_ai.tool.name`、`gen_ai.tool.call.id`、`gen_ai.tool.call.arguments`、`gen_ai.tool.call.result`、`scix.tool_call_id` |
+
+所有 Span 共用 `session.id`、`gen_ai.session.id`、`gen_ai.conversation.id`、`scix.root_run_id`、`scix.run_id`、`gen_ai.agent.name`（固定 `default`）；已知用户 ID 时追加 `gen_ai.user.id` 与 `enduser.id`。
+
+## 3. Desktop 更新检测接口
+
+检测严格只读：只读取版本号与弃用信息，不下载、不安装、不启用。
+
+| 来源 | 域名 | 方法与路径 | 传输层 | 关键请求头与版本敏感字段 | 核心请求/响应参数 | profiles.json 映射字段 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 桌面更新器 | `www.bohrium.com` | `GET /api/scix/updater/prod/latest.json?current_version={version}&target={target}&arch={arch}` | `DoNativeStreamNoRedirect` | `Accept: application/json`；仅当存在未过期账号令牌时附加 `Authorization: Bearer` | HTTP `204` 表示当前已是最新；HTTP `200` 返回 `version`、`notes`、`pub_date`、`minimum_supported_version`、`drop_list`、`platforms`；读取上限 1 MiB | `updater.endpointPath`、`updater.target`、`updater.arch` |
+| 发布清单 | `cdn.bohrium.com` | `GET /scix/desktop/prod/releases.json` | `DoNativeStreamNoRedirect` | `Accept: application/json`；**永不**携带 `Authorization` | 接受 `latest` 为字符串或对象、顶层 `version`、或 `releases[]` / `entries[]` 的首项 | `updater.releasesPath` |
+
+派生字段在读写两侧都由 `ReconcileDesktopUpdateStatus` 重算，因此本地补登档案后，旧缓存不会继续宣称该版本不可用：
+
+- `status`：`up_to_date`（上游未给出更高版本）、`update_available`（上游版本高于本地默认且不可选）、`verified_newer_available`（上游版本已在本地核验且高于当前生效版本）、`error`（两个来源都失败）。
+- `updateAvailable`：仅当上游版本高于 `defaultVersion` 且 `IsSelectable` 为假时为真；已核验版本属于可直接切换的升级，不算待复核。
+- `activeDeprecated`：当前生效版本出现在 `drop_list`，或低于 `minimum_supported_version`。
+
+探测结果以 `desktop_update_status` 键写入 SQLite `meta` 表，控制台每次轮询只读缓存；后台调度每 6 小时触发一次，控制台与 CLI 亦可手动触发。
+
+## 4. Platform 认证与会话接口
+
+### 4.1 渠道分流
+
+| 登录方式 | 渠道值 | `Referer` | 适用接口 |
+| --- | --- | --- | --- |
+| 微信扫码（含手机号绑定） | `scix-desktop` | `https://platform.bohrium.com/login?business=Bohrium&channel=scix-desktop` | `/api/account/wechat/login_qrcode`、`/api/account/wechat/qr_code/check_login_status`、`/api/account/code/send_by_phone_v3`、`PUT /api/account/wechat/regist_and_bind` |
+| 第三方 OAuth | `scix-desktop` | 同上 | `/api/account/oauth_url`、`POST /api/oauth/verify` |
+| 手机/邮箱验证码、密码登录、验证码预检 | `pc` | `https://platform.bohrium.com/login` | `/api/account/code/send_by_phone_v3`、`/api/account/code/send_by_email_v3`、`/api/account/v2/login/phone_code`、`/api/account/v2/login/email_code`、`/api/account/v3/login`、`/api/captcha/check_user`、`/api/captcha/encrypt_appid` |
+
+两个 `Referer` 都不得追加追踪参数。控制台的官方登录入口固定为 `/login?lang=en-us`，只指定登录页语言（枚举 `zh-cn` / `en-us`），不附加 `business`、`channel`、`client_capabilities` 等渠道参数，也不附加 `parent_origin`、`redirect`、`insLogoUrl` 等仅对桌面内嵌 webview 有意义的参数。
+
+### 4.2 会话与续期
+
+| 来源 | 域名 | 方法与路径 | 传输层 | 关键请求头与版本敏感字段 | 核心请求/响应参数 | profiles.json 映射字段 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Web | `www.bohrium.com` | `POST /platform-gateway/v1/account/refresh_token` | `DoJSON` | `Cookie: brmToken=` | 新令牌与有效期 | — |
+| Web | `www.bohrium.com` | `GET /bohrapi/v1/account/info` | `DoJSON` | `Authorization`、`Cookie`、`Origin`、`Referer` | 昵称、UID、组织信息 | — |
+| 社区 | `club.bohrium.com` | `GET /api/platform/session` | `DoJSON` | `Cookie`、`Origin`、`Referer`、`X-Plaza-Daily-Task-Gateway` | `logged_in` | — |
+| 社区 | `club.bohrium.com` | `POST /api/enroll` | `DoJSON` | 同上 | 空对象请求，建立社区绑定 | — |
+
+密码登录只在 `/api/captcha/check_user` 明确返回 `data.skip == true` 时尝试；其余情况一律引导用户改用微信扫码或导入 `brmToken`。
+
+## 5. Web 社区、每日任务与文献阅读
+
+| 来源 | 域名 | 方法与路径 | 传输层 | 关键请求头与版本敏感字段 | 核心请求/响应参数 | profiles.json 映射字段 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 社区 | `club.bohrium.com` | `GET /api/plaza/tasks` | `DoJSON` | `Cookie: brmToken=`、`Origin`、`Referer`、`X-Plaza-Daily-Task-Gateway: production` | 任务列表，用于派生 4 项任务状态 | — |
+| 社区 | `club.bohrium.com` | `POST /api/plaza/tasks/claim` | `DoJSON` | 同上 | 领取结果 | — |
+| Web | `www.bohrium.com` | `POST /platform-gateway/v1/daily-task/list` | `DoJSON` | `Authorization`、`Cookie`、`Origin`、`Referer` | 社区列表不可用时的备用来源 | — |
+| 会话 | `sb-cloud.dp.tech` | `POST /api/v1/chat?historyCapabilities=sessionForkHistoryV1` | `DoJSON` | `Authorization`、`Origin`、`Referer`；**不发送** `x-shrimp-client-surface` 与 `Idempotency-Key` | 返回 `workflowId`、`sessionId`、`queryId` | — |
+| 会话 | `agent.bohrium.com` | `POST /api/v1/chat?historyCapabilities=sessionForkHistoryV1` | `DoJSON` | 同上，且**必须**附加 `x-shrimp-client-surface: shrimp-web` 与 `Idempotency-Key` | 主域 5xx 或网络失败时的兜底 | — |
+| 会话 | 同上（随主请求域名） | `POST /api/v1/chat/{workflowId}/cancel` | `DoJSON` | 与对应主请求一致 | `{"source":"api_request"}` | — |
+| 会话 | `sb-cloud.dp.tech` | `POST /api/v1/query-events` | `DoJSON` | `Authorization`、`Origin`、`Referer` | `userId`、`orgId`、`queryId`、`queryTime`、`eventKey`、`task_key`；失败重试 3 次 | — |
+| 阅读 | `sb-cloud.dp.tech` | `POST /api/v1/scix/reader/entries` | `DoJSON` | `Authorization`、`Origin`、`Referer` | `{"entries":[{"source":{"kind":"knowledge_base","userResourceId":"<id>"}}]}`；响应 `entry.id`、`entry.sourceRevision`、`retryable` | — |
+| 阅读 | `sb-cloud.dp.tech` | `POST /api/v1/scix/reader/entries/{id}/document` 与 `GET /api/v1/scix/reader/entries/{id}/document?status=1` | `DoJSON` | 同上 | 首次 `POST`（可选 `sourceRevision`）触发解析，随后 `GET …?status=1` 轮询，直到 `kind == "ready"` 或进入 `failed` / `unsupported` / `invalid` 等终态 | — |
+
+4 项每日任务的 `task_key` 取值固定为 `bohrium_science_space_web`、`bohrium_science_space_client`、`bohrium_literature_reading`、`bohrium_academic_writing`。
+
+## 6. Web 账号、资产配额与文献上传
+
+| 来源 | 域名 | 方法与路径 | 传输层 | 关键请求头与版本敏感字段 | 核心请求/响应参数 | profiles.json 映射字段 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Web | `www.bohrium.com` | `GET /bohrapi/v1/account/user/integral` | `DoJSON` | `Authorization`、`Cookie`、`Origin`、`Referer` | `balance`、`orgBalance`、`orgBalanceLimit` | — |
+| Web | `www.bohrium.com` | `GET /brm/v1/wallet/info` | `DoJSON` | 同上 | `balance` | — |
+| Web | `www.bohrium.com` | `GET /platform-gateway/v1/benefits/quota/info` | `DoJSON` | 同上 | `extraExpire7DayAmount` | — |
+| Web | `www.bohrium.com` | `GET /platform-gateway/v1/benefits/quota/expire_page?page=1&pageSize=20` | `DoJSON` | 同上 | `items` 或 `list`，每项含 `id`、`remaining`、创建时间、到期时间、`sourceType`、来源描述 | — |
+| Web | `www.bohrium.com` | `POST /bohrapi/v1/account/user/integral_page` | `DoJSON` | 同上 | `{page: 1, pageSize: 15, productLine: "Bohrium"}`；`eventType == 2` 表示支出，需取负 | — |
+| Web | `www.bohrium.com` | `GET /bohrapi/v1/literature-sage/api/v1/file/capacity` | `DoJSON` | 同上 | `remainingCapacity` | — |
+| Web | `www.bohrium.com` | `GET /platform-gateway/v1/membership/info` | `DoJSON` | 同上 | 会员等级与到期日 | — |
+| Web | `www.bohrium.com` | `GET /platform-gateway/v1/benefits/seat/info` | `DoJSON` | 同上 | 席位配额；缺失时回退 `benefits/package/info` | — |
+
+文献上传为四步链路：
+
+| 步骤 | 方法与路径 | 关键参数 |
+| --- | --- | --- |
+| 1. 建目录 | `POST /bohrapi/v1/literature-sage/api/v1/folder/create` | `{scene: "reader", parentId: 0, folderName: "文献阅读"}`；响应 `folderId` 或 `id`，失败时退回 `parentId = 0` |
+| 2. 预检 | `GET /bohrapi/v1/literature-sage/api/v1/file/multipart?scene=reader&parentId=&fileName=&md5=&size=` | 响应 `alreadyInFolder`、`fileExist`、`host`、`token`、`path` |
+| 3. 上传 | `POST {host}/api/upload/binary` | `X-Storage-Param` 为 `{path, option:{contentDisposition:"inline; filename=…", contentType:"application/pdf"}}` 的 base64；`Authorization: Bearer <上传令牌>`；`Origin`；`Referer: <www>/agent/chat-with-paper` |
+| 4. 提交 | `POST /bohrapi/v1/literature-sage/api/v1/file/submit` | `scene`、`parentId`、`fileName`、`md5`、`size`、`mimeType: "pdf"`、`url`，或复用分支 `sourceUserResourceId`；响应 `userResourceId` |
+
+`alreadyInFolder` 为真时直接走第 4 步的 `sourceUserResourceId` 分支复用既有资源；`fileExist` 为真时跳过第 3 步。全链路最多重试 3 次，`400` / `401` / `403` / `404` 不重试。
+
+已废弃的旧版签到接口 `/bohrapi/v1/account/user/integral_receive` 不得调用或重新引入。
+
+## 7. 版本升级逐项核验规程
+
+当控制台、`desktop check` 或后台探测报告 `update_available` 时，按以下顺序执行：
+
+1. **确认上游版本与弃用信息**。执行 `bohrium-club-auto desktop check`，记录 `latestVersion`、`minimumSupportedVersion` 与 `dropList`；若 `activeDeprecated` 为真，本次升级为必须完成项。
+2. **比对第 2 至 6 节的接口清单**。逐项确认路径、方法、请求头、查询参数与响应字段是否仍然成立，重点是 `modelCatalogTag`、`x-scix-execution` 的 `version` 与 `scenario`、`x-scix-service-execution` 的字段集、`rounds/finish` 的终态语义、`billing/sessions` 的 `sceneType` 与 `amount.status`。
+3. **判定变更性质**。仅版本标识与遥测版本属性变化时，记作「身份型升级」，只需新增档案条目；任一协议字段变化时，记作「协议型升级」，需在 `base` 或该档案中显式覆盖对应字段，并在 `notes` 中写明变化点。
+4. **登记档案**。在 `profiles` 数组新增一项，`status` 先写 `verified` 仅在本地已逐项核验后使用；同时评估是否把 `defaultVersion` 前移到新版本。身份型升级的最小增量如下：
+
+```json
+{
+  "version": "0.12.0",
+  "label": "v0.12.0",
+  "status": "verified",
+  "telemetry": {
+    "serviceVersion": "0.12.0",
+    "appVersion": "0.12.0",
+    "appBuild": "<build-identity>"
+  },
+  "notes": "身份型升级：协议字段与 v0.11.0 一致，仅客户端版本标识与遥测版本属性变化。"
+}
+```
+
+协议型升级在同一位置追加需要覆盖的字段，例如：
+
+```json
+{
+  "version": "0.13.0",
+  "label": "v0.13.0",
+  "status": "verified",
+  "protocol": {
+    "modelCatalogTag": "<new-tag>",
+    "executionVersion": 2
+  },
+  "telemetry": {
+    "serviceVersion": "0.13.0",
+    "appVersion": "0.13.0",
+    "appBuild": "<build-identity>"
+  },
+  "notes": "协议型升级：目录 tag 与执行信封版本同时变化。"
+}
+```
+
+5. **运行校验**。
+
+```bash
+bohrium-club-auto desktop list
+bohrium-club-auto desktop diff --from 0.11.0 --to 0.13.0
+go test -count=1 ./internal/desktopcompat/ ./internal/bohrium/ ./internal/openai/ ./internal/server/
+```
+
+`desktop diff` 的输出应当只包含有意变更的字段；身份型升级应恰好四行（`version`、`telemetry.serviceVersion`、`telemetry.appVersion`、`telemetry.appBuild`）。测试通过后再启动服务，用 `PUT /api/settings` 或控制台切换到新版本，并以 `GET /api/desktop/version` 确认 `effectiveVersion`。
+
+6. **同步文档与本文件**。若新增或变更了接口、请求头或参数，先更新本文件对应小节，再更新 `README.md`、`docs-site/` 与 `AGENTS.md` 中受影响的部分，最后提交。

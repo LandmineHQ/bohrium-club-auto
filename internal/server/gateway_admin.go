@@ -81,9 +81,16 @@ func (s *Server) handleGatewayStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pgPrompts, _ := prompts.PlaygroundPrompts()
+	desktopProfile := s.mgr.ActiveDesktopProfile()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":              true,
 		"bohriumLoggedIn": len(allViews) > 0,
+		"desktopProfile": map[string]any{
+			"version":         desktopProfile.Version,
+			"label":           desktopProfile.Label,
+			"modelCatalogTag": desktopProfile.Protocol.ModelCatalogTag,
+			"runtimeValue":    desktopProfile.Protocol.RuntimeValue,
+		},
 		"config": map[string]any{
 			"enabled":                   gwCfg.Enabled,
 			"defaultModel":              gwCfg.DefaultModel,

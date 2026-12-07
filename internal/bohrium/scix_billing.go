@@ -227,8 +227,9 @@ func (c *Client) GetSciXBillingRounds(ctx context.Context, rootRunIDs []string) 
 	if c == nil || c.http == nil {
 		return nil, fmt.Errorf("bohrium client is not initialized")
 	}
-	ids := make([]string, 0, SciXBillingMaxBatch)
-	seen := make(map[string]struct{}, SciXBillingMaxBatch)
+	ids := make([]string, 0, c.ActiveDesktopProfile().BillingBatchSize())
+	seen := make(map[string]struct{}, c.ActiveDesktopProfile().BillingBatchSize())
+	maxBatch := c.ActiveDesktopProfile().BillingBatchSize()
 	for _, raw := range rootRunIDs {
 		id := strings.TrimSpace(raw)
 		if id == "" {
@@ -239,7 +240,7 @@ func (c *Client) GetSciXBillingRounds(ctx context.Context, rootRunIDs []string) 
 		}
 		seen[id] = struct{}{}
 		ids = append(ids, url.QueryEscape(id))
-		if len(ids) >= SciXBillingMaxBatch {
+		if len(ids) >= maxBatch {
 			break
 		}
 	}
@@ -252,12 +253,9 @@ func (c *Client) GetSciXBillingRounds(ctx context.Context, rootRunIDs []string) 
 	}
 	// The endpoint requires literal commas between run IDs; percent-encoding the
 	// separator is rejected with HTTP 400.
-	target := c.endpoints.WWWBase + "/bohrapi/v1/sigma-search/api/v1/scix/llm/billing/sessions?rootRunIds=" + strings.Join(ids, ",")
-	resp, err := c.http.DoJSON(ctx, http.MethodGet, target, nil, map[string]string{
-		"Authorization":      "Bearer " + auth.Token,
-		"X-Bohrium-Platform": "web",
-		"Accept":             "application/json",
-	})
+	prof := c.ActiveDesktopProfile()
+	target := prof.BillingSessionsURL(c.endpoints.WWWBase, strings.Join(ids, ","))
+	resp, err := c.http.DoJSON(ctx, http.MethodGet, target, nil, prof.BillingSessionsHeaders(auth.Token))
 	if err != nil {
 		return nil, err
 	}
@@ -313,17 +311,13 @@ func (c *Client) FinishSciXRound(ctx context.Context, rootRunID, sessionID, call
 	if err != nil {
 		return false, err
 	}
+	prof := c.ActiveDesktopProfile()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		c.endpoints.WWWBase+"/bohrapi/v1/sigma-search/api/v1/scix/llm/rounds/finish", bytes.NewReader(payload))
+		prof.FinishRoundURL(c.endpoints.WWWBase), bytes.NewReader(payload))
 	if err != nil {
 		return false, err
 	}
-	req.Header.Set("Authorization", "Bearer "+auth.Token)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	if tp := TraceparentForRun(rootRunID); tp != "" {
-		req.Header.Set("traceparent", tp)
-	}
+	prof.ApplyFinishRoundHeaders(req, auth.Token, TraceparentForRun(rootRunID))
 	resp, err := c.http.DoNative(req)
 	if err != nil {
 		return false, err

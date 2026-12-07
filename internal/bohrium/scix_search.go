@@ -279,7 +279,8 @@ func (c *Client) sendSciXSearch(ctx context.Context, attempt sciXSearchAttempt, 
 		return nil, "", nil, err
 	}
 	// Both service and path come exclusively from sciXSearchAttempts above.
-	target := strings.TrimRight(c.endpoints.WWWBase, "/") + "/bohrapi/v1/sigma-search/api/v1/scix/search/" + attempt.service + attempt.path
+	prof := c.ActiveDesktopProfile()
+	target := prof.SearchURL(c.endpoints.WWWBase, attempt.service, attempt.path)
 	ids := make([]string, 0)
 	requestID := ""
 	var lastErr error
@@ -297,10 +298,7 @@ func (c *Client) sendSciXSearch(ctx context.Context, attempt sciXSearchAttempt, 
 			if err != nil {
 				return nil, err
 			}
-			r.Header.Set("Authorization", "Bearer "+token)
-			r.Header.Set("Content-Type", "application/json")
-			r.Header.Set("Accept", "application/json")
-			r.Header.Set("x-scix-service-execution", serviceHeader)
+			prof.ApplySearchHeaders(r, token, serviceHeader)
 			return c.http.DoNativeStreamNoRedirect(r)
 		}
 		token := strings.TrimSpace(c.store.GetAuth().Token)

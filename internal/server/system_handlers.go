@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"bohrium-club-auto/internal/bohrium"
 	"bohrium-club-auto/internal/config"
+	"bohrium-club-auto/internal/desktopcompat"
 	"bohrium-club-auto/internal/prompts"
 	"bohrium-club-auto/internal/recon"
 	"bohrium-club-auto/internal/store"
@@ -82,6 +84,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			"custom": customPDFs,
 		},
 		"reconDir": cfg.ReconDir,
+		"desktop":  s.buildDesktopSettingsView(),
 		"logs":     s.store.GetLogs(40),
 	})
 }
@@ -143,6 +146,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 			"taskDelaySec":  cfg.TaskDelaySec,
 			"cancelAfterMs": cfg.CancelAfterMs,
 			"reconDir":      cfg.ReconDir,
+			"desktop":       s.buildDesktopSettingsView(),
 		},
 	})
 }
@@ -154,11 +158,27 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		TaskDelaySec     *int                   `json:"taskDelaySec"`
 		CancelAfterMs    *int                   `json:"cancelAfterMs"`
 		Schedule         *config.ScheduleConfig `json:"schedule"`
+		DesktopVersion   *string                `json:"desktopVersion"`
 		NewAdminPassword string                 `json:"newAdminPassword"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
 		return
+	}
+
+	// The desktop version gate runs before any field is written: a version that has
+	// not been verified locally must never reach config.json, whatever else the
+	// request carries.
+	requestedDesktopVersion := ""
+	if body.DesktopVersion != nil {
+		requestedDesktopVersion = strings.TrimSpace(*body.DesktopVersion)
+		if !desktopcompat.IsSelectable(requestedDesktopVersion) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": fmt.Sprintf("桌面客户端版本 %q 尚未通过本地接口核验，不可选择", requestedDesktopVersion),
+			})
+			return
+		}
 	}
 
 	pwChanged := false
@@ -192,6 +212,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			c.Schedule.AutoClaim = body.Schedule.AutoClaim
 			c.Schedule.AutoRefresh = body.Schedule.AutoRefresh
 		}
+		if requestedDesktopVersion != "" {
+			c.DesktopVersion = requestedDesktopVersion
+		}
 		if strings.TrimSpace(body.NewAdminPassword) != "" {
 			if len(body.NewAdminPassword) < 6 {
 				return &badInputError{"新管理员密码至少需要 6 个字符"}
@@ -204,6 +227,19 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
+	}
+	// A desktop version switch changes the catalog tag and the emitted telemetry
+	// identity, so a catalog cached under the previous profile must be dropped
+	// before the next request is served.
+	if requestedDesktopVersion != "" {
+		s.mgr.InvalidateSciXCatalogCaches()
+		_ = s.store.AppendLog(store.RunLog{
+			Trigger: "manual",
+			Action:  "desktop_version",
+			Success: true,
+			Message: fmt.Sprintf("桌面客户端兼容版本切换为 v%s", updated.EffectiveDesktopVersion()),
+			Meta:    map[string]any{"desktopVersion": updated.EffectiveDesktopVersion()},
+		})
 	}
 
 	if pwChanged {
@@ -223,6 +259,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"scheduler": s.scheduler.Status(),
+		"desktop":   s.buildDesktopSettingsView(),
 		"message":   "配置已保存（修改代理或 UA 需重启服务生效）",
 	})
 }

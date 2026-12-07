@@ -146,7 +146,7 @@ func (c *Client) platformHeaders(isOversea bool) map[string]string {
 // desktop login origin; OTP and password login use platformHeaders instead.
 func (c *Client) desktopPlatformHeaders(isOversea bool) map[string]string {
 	headers := c.platformHeaders(isOversea)
-	headers["Referer"] = c.endpoints.PlatformBase + "/login?business=Bohrium&channel=" + DesktopLoginChannel
+	headers["Referer"] = c.ActiveDesktopProfile().PlatformDesktopReferer(c.endpoints.PlatformBase)
 	return headers
 }
 

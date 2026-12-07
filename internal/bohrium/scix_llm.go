@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -116,8 +115,9 @@ func (c *Client) BuildSciXExecutionHeader(opts SciXExecOptions) string {
 
 	// Always enforce the routed account's isolated storeId and the desktop scenario,
 	// regardless of what a downstream caller placed in an incoming header.
-	p.Version = 1
-	p.Scenario = SciXExecutionScenario
+	execVersion, execScenario := c.ActiveDesktopProfile().ExecutionDefaults()
+	p.Version = execVersion
+	p.Scenario = execScenario
 	p.StoreID = storeID
 	sessionID := strings.TrimSpace(p.SessionID)
 	if !isCanonicalUUID(sessionID) {
@@ -230,17 +230,14 @@ func (c *Client) SciXBillingPreflight(ctx context.Context, modelID, traceparent 
 	if !IsValidTraceparent(traceparent) {
 		traceparent = NewTraceparent()
 	}
-	targetURL := c.endpoints.SigmaLLMBase + "/billing/preflight"
+	prof := c.ActiveDesktopProfile()
+	targetURL := prof.PreflightURL(c.endpoints.SigmaLLMBase)
 	doPreflight := func(tok string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Authorization", "Bearer "+tok)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("traceparent", traceparent)
-		req.Header.Set(SciXRuntimeHeader, SciXRuntimeValue)
+		prof.ApplyPreflightHeaders(req, tok, traceparent)
 		return c.http.DoNative(req)
 	}
 	resp, err := doPreflight(token)
@@ -336,31 +333,17 @@ func (c *Client) DoSciXLLM(ctx context.Context, subPath string, payload []byte, 
 		execHeader = c.BuildSciXExecutionHeader(SciXExecOptions{})
 	}
 	cleanPath := strings.TrimLeft(subPath, "/")
-	targetURL := c.endpoints.SigmaLLMBase + "/" + cleanPath
-	// The desktop client tags model calls with its catalog version so the server
-	// resolves the same model set; mirror that for byte-level parity.
-	switch cleanPath {
-	case "chat/completions", "responses":
-		if !strings.Contains(targetURL, "?") {
-			targetURL += "?tag=" + url.QueryEscape(SciXModelCatalogTag)
-		}
-	}
+	// The catalog tag is part of the active desktop profile, so the target URL is
+	// rebuilt per call rather than cached at process start.
+	prof := c.ActiveDesktopProfile()
+	targetURL := prof.LLMURL(c.endpoints.SigmaLLMBase, cleanPath)
 
 	doReq := func(tok string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Authorization", "Bearer "+tok)
-		req.Header.Set("Content-Type", "application/json")
-		if stream {
-			req.Header.Set("Accept", "text/event-stream")
-		} else {
-			req.Header.Set("Accept", "application/json")
-		}
-		req.Header.Set("traceparent", traceparent)
-		req.Header.Set(SciXExecutionHeader, execHeader)
-		req.Header.Set(SciXRuntimeHeader, SciXRuntimeValue)
+		prof.ApplyLLMHeaders(req, tok, execHeader, traceparent, stream)
 		if cleanPath == "images/generations" || cleanPath == "images/edits" {
 			return c.http.DoNativeStreamNoRedirect(req)
 		}

@@ -32,7 +32,7 @@ func (c *Client) MirrorSciXSession(ctx context.Context, sessionID, title string,
 	if title = strings.TrimSpace(title); title != "" {
 		payload["title"] = title
 	}
-	return c.putSciXMirror(ctx, "/api/v1/scix-local-mirror/sessions/"+url.PathEscape(sessionID), payload)
+	return c.putSciXMirror(ctx, "/sessions/"+url.PathEscape(sessionID), payload)
 }
 
 // MirrorSciXSessionEvent appends one conversation event to the mirrored session.
@@ -44,7 +44,7 @@ func (c *Client) MirrorSciXSessionEvent(ctx context.Context, sessionID string, e
 	if len(event) == 0 {
 		return fmt.Errorf("event is required")
 	}
-	return c.putSciXMirror(ctx, "/api/v1/scix-local-mirror/sessions/"+url.PathEscape(sessionID)+"/events", event)
+	return c.putSciXMirror(ctx, "/sessions/"+url.PathEscape(sessionID)+"/events", event)
 }
 
 func (c *Client) putSciXMirror(ctx context.Context, path string, payload map[string]any) error {
@@ -60,15 +60,13 @@ func (c *Client) putSciXMirror(ctx context.Context, path string, payload map[str
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.endpoints.AgentBase+path, bytes.NewReader(body))
+	prof := c.ActiveDesktopProfile()
+	target := prof.MirrorURL(c.endpoints.AgentBase, path)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("traceparent", NewTraceparent())
-	req.Header.Set("X-Scix-Request-Id", newUUIDv4())
+	prof.ApplyMirrorHeaders(req, token, NewTraceparent(), newUUIDv4())
 	resp, err := c.http.DoNative(req)
 	if err != nil {
 		return err

@@ -17,6 +17,10 @@ import (
 const (
 	poolBalanceRefreshInterval = 15 * time.Minute
 	bindingPurgeInterval       = 1 * time.Hour
+	// desktopUpdateCheckInterval is the cadence of the read-only upstream version
+	// probe. A desktop release is a rare event, so six hours keeps the console
+	// informative without polling a release feed continuously.
+	desktopUpdateCheckInterval = 6 * time.Hour
 	minInterAccountGapSec      = 20
 	maxInterAccountGapSec      = 60
 )
@@ -93,6 +97,7 @@ type Scheduler struct {
 	maintMu              sync.Mutex
 	lastPurgeAt          time.Time
 	lastBalanceSyncAt    time.Time
+	lastDesktopCheckAt   time.Time
 	nextAllowedCheckinAt time.Time
 
 	stopCh chan struct{}
@@ -161,6 +166,11 @@ func (s *Scheduler) tick() {
 		s.lastBalanceSyncAt = nowUTC
 	}
 	s.maintMu.Unlock()
+
+	// 1b. Periodic read-only probe of the upstream desktop version. A newer build
+	// is reported to the console but never activated: only a locally verified
+	// profile may be selected.
+	s.maybeCheckDesktopUpdate(nowUTC)
 
 	if doPurge {
 		if purged, err := s.store.PurgeExpiredSessionBindings(nowUTC); err == nil && purged > 0 {

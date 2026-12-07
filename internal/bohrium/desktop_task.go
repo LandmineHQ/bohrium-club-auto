@@ -146,8 +146,11 @@ func (c *Client) runScienceSpaceClientTask(ctx context.Context, task DailyTask) 
 	}
 	res.PromptPreview = truncateText(promptText, 72)
 
-	// Step 1: Resolve default desktop chat_completions model from live SciX catalog (fallback dspro-high).
-	modelID := "dspro-high"
+	// Step 1: Resolve default desktop chat_completions model from live SciX catalog
+	// (fallback: the active profile's default desktop model).
+	prof := c.ActiveDesktopProfile()
+	fallbackModel := nonEmpty(strings.TrimSpace(prof.Protocol.DefaultDesktopModel), "dspro-high")
+	modelID := fallbackModel
 	reasoningEffort := "high"
 	if cat, catErr := c.GetSciXModelCatalog(ctx, false); catErr == nil && cat != nil {
 		picked := ""
@@ -159,7 +162,7 @@ func (c *Client) runScienceSpaceClientTask(ctx context.Context, task DailyTask) 
 			}
 		}
 		if picked == "" {
-			if defID := cat.DefaultModelID("dspro-high"); defID != "" {
+			if defID := cat.DefaultModelID(fallbackModel); defID != "" {
 				if m, ok := cat.FindModel(defID); ok && m.EffectiveAPI() == "chat_completions" {
 					picked = m.ID
 					reasoningEffort = m.ClampReasoningEffort(m.ReasoningEffort)

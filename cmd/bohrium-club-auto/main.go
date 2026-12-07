@@ -55,6 +55,8 @@ func main() {
 			return
 		case "recon":
 			os.Exit(runReconCLI(os.Args[2:]))
+		case "desktop":
+			os.Exit(runDesktopCLI(os.Args[2:]))
 		case "serve":
 			runServer()
 			return
@@ -73,6 +75,9 @@ Usage:
   bohrium-club-auto [serve]               Start Web Dashboard & daily scheduler
   bohrium-club-auto recon pull [flags]    Pull live Bohrium frontend snapshot into recon/
   bohrium-club-auto recon diff [flags]    Compare live Bohrium frontend against local recon/ baseline
+  bohrium-club-auto desktop list [--json] Show desktop client compatibility profiles
+  bohrium-club-auto desktop diff [flags]  Show fields differing between two profiles
+  bohrium-club-auto desktop check [flags] Probe the upstream updater for a newer client (read-only)
   bohrium-club-auto version               Print build version
 
 Environment Variables:
@@ -82,6 +87,7 @@ Environment Variables:
   BOHRIUM_ADMIN_PASSWORD       Admin password for Dashboard (auto-generated on first boot if unset)
   BOHRIUM_USER_AGENT           Outgoing Chrome User-Agent override
   BOHRIUM_PROXY                Optional HTTP/HTTPS proxy URL
+  BOHRIUM_DESKTOP_VERSION      Desktop client compatibility profile (default: newest verified)
   BOHRIUM_SCHEDULE_ENABLED     Enable daily auto-run (default true)
   BOHRIUM_SCHEDULE_TIME        Daily run time HH:MM in TZ (default 08:15)
   BOHRIUM_SCHEDULE_TZ          Schedule timezone (default Asia/Shanghai)
@@ -153,6 +159,8 @@ func runServer() {
 	log.Printf("Data Dir:       %s (SQLite: %s)", cfg.DataDir, st.DBPath())
 	log.Printf("Accounts:       %d total, %d in OpenAI routing pool (new accounts opt-in manually)", len(allAccs), len(poolAccs))
 	log.Printf("Chrome UA:      %s", httpCli.UserAgent())
+	desktopProf := acctMgr.ActiveDesktopProfile()
+	log.Printf("Desktop Compat: %s (tag=%s)", desktopProf.Label, desktopProf.Protocol.ModelCatalogTag)
 	log.Printf("Prompt Corpus:  SciSpace=%d, Writing=%d, Reading=%d, Papers=%d",
 		pStats.ScienceSpacePrompts, pStats.AcademicWritingPrompts, pStats.LiteratureReadingPrompts, pStats.PaperCatalogCount)
 	if pw := cfgMgr.GeneratedPassword(); pw != "" {

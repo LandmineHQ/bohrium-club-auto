@@ -1,0 +1,58 @@
+{
+  "defaultVersion": "0.11.0",
+  "base": {
+    "protocol": {
+      "loginChannel": "scix-desktop",
+      "runtimeHeader": "x-scix-runtime",
+      "runtimeValue": "scix_local",
+      "executionHeader": "x-scix-execution",
+      "executionVersion": 1,
+      "executionScenario": "local_agent",
+      "serviceExecutionHeader": "x-scix-service-execution",
+      "mirrorRequestIdHeader": "X-Scix-Request-Id",
+      "modelCatalogTag": "shrimp-brain-v2",
+      "sigmaLlmPathPrefix": "/bohrapi/v1/sigma-search/api/v1/scix/llm",
+      "sigmaSearchPathPrefix": "/bohrapi/v1/sigma-search/api/v1/scix/search",
+      "membershipPathPrefix": "/bohrapi/v1/sigma-search/api/v1/scix/membership",
+      "billingSessionsPath": "/bohrapi/v1/sigma-search/api/v1/scix/llm/billing/sessions",
+      "finishRoundPath": "/bohrapi/v1/sigma-search/api/v1/scix/llm/rounds/finish",
+      "mirrorPathPrefix": "/api/v1/scix-local-mirror",
+      "tracesPath": "/api/v1/scix-local-traces",
+      "billingMaxBatch": 20,
+      "billingPlatformHeader": "X-Bohrium-Platform",
+      "billingPlatformValue": "web",
+      "defaultDesktopModel": "dspro-high",
+      "desktopToolSet": "v1",
+      "desktopPromptSet": "v1"
+    },
+    "telemetry": {
+      "serviceName": "scix-local-agent",
+      "serviceNamespace": "shrimp",
+      "deploymentEnvironment": "prod",
+      "serviceFeature": "genai_app",
+      "instrumentationSdk": "loongsuite-genai-utils",
+      "scopeName": "scix.agent_trace",
+      "scopeVersion": "1"
+    },
+    "updater": {
+      "endpointPath": "/api/scix/updater/prod/latest.json",
+      "releasesPath": "/scix/desktop/prod/releases.json",
+      "target": "windows",
+      "arch": "x86_64"
+    }
+  },
+  "profiles": [
+    {
+      "version": "0.10.26",
+      "label": "v0.10.26",
+      "status": "verified",
+      "notes": "已核验兼容版本。与 v0.11.0 共享同一套 SciX LLM、检索、计费、镜像与 OTLP 协议，差异仅在客户端版本标识及由其派生的遥测版本属性。"
+    },
+    {
+      "version": "0.11.0",
+      "label": "v0.11.0",
+      "status": "verified",
+      "notes": "当前默认已核验兼容版本。"
+    }
+  ]
+}
