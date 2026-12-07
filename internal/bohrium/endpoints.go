@@ -62,6 +62,13 @@ const (
 	TaskKeyLiteratureReading  = "bohrium_literature_reading"
 	TaskKeyAcademicWriting    = "bohrium_academic_writing"
 	TaskKeyClientSkipped      = TaskKeyScienceSpaceClient // Deprecated alias retained for backward compatibility
+
+	// The reader page binds its chat turn to a specific agent and attaches the selected
+	// PDF through the top-level knowledge channel; these are web-session values, not
+	// desktop-version shaping values, so they stay compile-time constants.
+	ReaderChatAgentID        = "multi_turn"
+	ReaderKnowledgeEntry     = "main_agent"
+	ReaderKnowledgeScopeMode = "selected_pdf"
 )
 
 // Endpoints allows overriding upstream base URLs (e.g., for httptest unit tests).

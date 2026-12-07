@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -58,6 +59,8 @@ func (c *Client) executeClassifiedTask(ctx context.Context, task DailyTask, trig
 		"paperSource":   res.PaperSource,
 		"queryReported": res.QueryReported,
 		"cancelled":     res.Cancelled,
+		"cancelStatus":  res.CancelStatus,
+		"cancelNote":    res.CancelNote,
 		"promptPreview": res.PromptPreview,
 	}
 	for k, v := range res.Meta {
@@ -106,10 +109,16 @@ func (c *Client) runScienceSpaceWebTask(ctx context.Context, task DailyTask) Tas
 	chatOut, err := c.submitChatAndCancel(ctx, payload, "", TaskKeyScienceSpaceWeb, queryID)
 	if err != nil {
 		res.Message = "科学空间 Web 提问失败: " + err.Error()
+		applyChatOutcome(&res, chatOut)
 		return res
 	}
 	applyChatOutcome(&res, chatOut)
-	res.Success = true
+	res.Success = !chatOut.CancelFailed
+	if !res.Success {
+		res.Message = fmt.Sprintf("科学空间 Web 工作流未能终止（workflow=%s, status=%d, note=%s）",
+			nonEmpty(res.WorkflowID, "n/a"), res.CancelStatus, res.CancelNote)
+		return res
+	}
 	res.Message = fmt.Sprintf("科学空间 Web 提问已提交并立即终止（workflow=%s, reported=%v, cancelled=%v）",
 		nonEmpty(res.WorkflowID, "n/a"), res.QueryReported, res.Cancelled)
 	return res
@@ -144,10 +153,16 @@ func (c *Client) runAcademicWritingTask(ctx context.Context, task DailyTask) Tas
 	chatOut, err := c.submitChatAndCancel(ctx, payload, "academic-writing", TaskKeyAcademicWriting, queryID)
 	if err != nil {
 		res.Message = "学术写作提问失败: " + err.Error()
+		applyChatOutcome(&res, chatOut)
 		return res
 	}
 	applyChatOutcome(&res, chatOut)
-	res.Success = true
+	res.Success = !chatOut.CancelFailed
+	if !res.Success {
+		res.Message = fmt.Sprintf("学术写作工作流未能终止（workflow=%s, status=%d, note=%s）",
+			nonEmpty(res.WorkflowID, "n/a"), res.CancelStatus, res.CancelNote)
+		return res
+	}
 	res.Message = fmt.Sprintf("学术写作提问已提交并立即终止（workflow=%s, reported=%v, cancelled=%v）",
 		nonEmpty(res.WorkflowID, "n/a"), res.QueryReported, res.Cancelled)
 	return res
@@ -196,11 +211,26 @@ func (c *Client) runLiteratureReadingTask(ctx context.Context, task DailyTask) T
 		return res
 	}
 
-	// Step 4: Submit PDF reading question & immediately cancel workflow + report query-events.
+	// Step 4: Reference the uploaded PDF through the knowledge channel and immediately
+	// cancel workflow + report query-events. The web reader never sends a reader entry id:
+	// it binds the agent and scopes the selected PDF as a knowledge base selection.
+	knowledgeBaseID, err := c.resolveReaderKnowledgeScope(ctx, userResourceID)
+	if err != nil {
+		res.Message = fmt.Sprintf("解析文献知识库范围失败 (entry=%s): %v", entryID, err)
+		return res
+	}
 	queryID := newUUIDv4()
 	payload := map[string]any{
-		"text":                promptText,
-		"readerEntryId":       entryID,
+		"text":    promptText,
+		"agentId": ReaderChatAgentID,
+		"knowledge": map[string]any{
+			"entry": ReaderKnowledgeEntry,
+			"knowledge_scopes": []map[string]any{{
+				"knowledge_base_id": knowledgeBaseID,
+				"scope_mode":        ReaderKnowledgeScopeMode,
+				"selected_file_ids": []string{userResourceID},
+			}},
+		},
 		"queryId":             queryID,
 		"invocationRequestId": newUUIDv4(),
 		"clientTimeZone":      "Asia/Shanghai",
@@ -208,10 +238,16 @@ func (c *Client) runLiteratureReadingTask(ctx context.Context, task DailyTask) T
 	chatOut, err := c.submitChatAndCancel(ctx, payload, "agent/chat-with-paper", TaskKeyLiteratureReading, queryID)
 	if err != nil {
 		res.Message = fmt.Sprintf("文献阅读提问失败 (entry=%s): %v", entryID, err)
+		applyChatOutcome(&res, chatOut)
 		return res
 	}
 	applyChatOutcome(&res, chatOut)
-	res.Success = true
+	res.Success = !chatOut.CancelFailed
+	if !res.Success {
+		res.Message = fmt.Sprintf("文献阅读工作流未能终止 (entry=%s, workflow=%s, status=%d, note=%s)",
+			entryID, nonEmpty(res.WorkflowID, "n/a"), res.CancelStatus, res.CancelNote)
+		return res
+	}
 	res.Message = fmt.Sprintf("文献《%s》已上传并提问后立即终止（entry=%s, workflow=%s, reported=%v, cancelled=%v）",
 		truncateText(pdf.Title, 32), entryID, nonEmpty(res.WorkflowID, "n/a"), res.QueryReported, res.Cancelled)
 	return res
@@ -223,14 +259,22 @@ type chatOutcome struct {
 	SessionID     string
 	QueryReported bool
 	Cancelled     bool
+	CancelStatus  int
+	CancelNote    string
+	CancelFailed  bool
 }
 
 func applyChatOutcome(dst *TaskExecutionResult, out *chatOutcome) {
+	if out == nil {
+		return
+	}
 	dst.QueryID = out.QueryID
 	dst.WorkflowID = out.WorkflowID
 	dst.SessionID = out.SessionID
 	dst.QueryReported = out.QueryReported
 	dst.Cancelled = out.Cancelled
+	dst.CancelStatus = out.CancelStatus
+	dst.CancelNote = out.CancelNote
 }
 
 // submitChatAndCancel sends a real chat turn to sb-cloud.dp.tech (with agent.bohrium.com fallback),
@@ -282,6 +326,22 @@ func (c *Client) submitChatAndCancel(ctx context.Context, payload map[string]any
 	// Report official query-events telemetry (identical to frontend noteWidgetChatResponse -> reportUserQuery).
 	reported := c.reportQueryEvent(ctx, auth, queryID, taskKey)
 
+	// Observe the workflow the way the web client does: an accepted submit is followed by
+	// opening its SSE stream, and only then is the turn cancelled. Cancelling a workflow
+	// nobody observed start races the server and can leave it running.
+	if workflowID != "" {
+		if err := c.openChatStream(ctx, chatBase, workflowID, headers); err != nil {
+			return &chatOutcome{
+				QueryID:       queryID,
+				WorkflowID:    workflowID,
+				SessionID:     sessionID,
+				QueryReported: reported,
+				CancelNote:    "stream_failed: " + err.Error(),
+				CancelFailed:  true,
+			}, err
+		}
+	}
+
 	// Wait brief configured interval (default 450ms) and immediately cancel the workflow to save tokens/photons!
 	cancelDelay := c.cfg.Get().CancelAfterMs
 	if cancelDelay > 0 {
@@ -291,24 +351,116 @@ func (c *Client) submitChatAndCancel(ctx context.Context, payload map[string]any
 		}
 	}
 
-	cancelled := false
-	if workflowID != "" {
-		cancelURL := fmt.Sprintf("%s/api/v1/chat/%s/cancel", chatBase, url.PathEscape(workflowID))
-		cancelResp, cancelErr := c.http.DoJSON(ctx, http.MethodPost, cancelURL, map[string]any{
-			"source": "api_request",
-		}, headers)
-		if cancelErr == nil && cancelResp.StatusCode >= 200 && cancelResp.StatusCode < 300 {
-			cancelled = true
-		}
-	}
-
-	return &chatOutcome{
+	out := &chatOutcome{
 		QueryID:       queryID,
 		WorkflowID:    workflowID,
 		SessionID:     sessionID,
 		QueryReported: reported,
-		Cancelled:     cancelled,
-	}, nil
+	}
+	if workflowID != "" {
+		status, note, cancelled := c.cancelChatWorkflow(ctx, chatBase, workflowID, headers)
+		out.CancelStatus = status
+		out.CancelNote = note
+		out.Cancelled = cancelled
+		// A cancel the server rejected means the turn keeps running and spending photons,
+		// so the task must not report success.
+		out.CancelFailed = !cancelled
+	}
+	return out, nil
+}
+
+// openChatStream opens the accepted workflow's SSE stream and reads just enough to
+// observe the run, then closes it. The web client always makes this call after a
+// successful submit; it is what advances the workflow.
+func (c *Client) openChatStream(ctx context.Context, chatBase, workflowID string, headers map[string]string) error {
+	streamURL := fmt.Sprintf("%s/api/v1/chat/stream?workflowId=%s", chatBase, url.QueryEscape(workflowID))
+	const maxAttempts = 2
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
+		if err != nil {
+			return err
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Del("Content-Type")
+		resp, err := c.http.DoStream(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			lastErr = fmt.Errorf("chat stream failed: %w", err)
+		} else {
+			switch {
+			case resp.StatusCode >= 200 && resp.StatusCode < 300:
+				// Read one bounded chunk so the server registers the subscription, then
+				// drop the stream: this task cancels the turn immediately afterwards. A
+				// single Read returns as soon as any bytes arrive, whereas draining to a
+				// fixed size would block on a stream the server keeps open.
+				_, _ = resp.Body.Read(make([]byte, 1024))
+				_ = resp.Body.Close()
+				return nil
+			case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+				_ = resp.Body.Close()
+				return fmt.Errorf("chat stream HTTP %d", resp.StatusCode)
+			case resp.StatusCode == http.StatusNotFound:
+				_ = resp.Body.Close()
+				return fmt.Errorf("chat stream HTTP 404: workflow not found")
+			default:
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+				_ = resp.Body.Close()
+				lastErr = fmt.Errorf("chat stream HTTP %d: %s", resp.StatusCode, truncateText(string(body), 180))
+			}
+		}
+		if attempt < maxAttempts-1 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+	}
+	return lastErr
+}
+
+// cancelChatWorkflow cancels an accepted workflow and reports the observed status.
+// A 404 means the workflow already reached a terminal state, which is success from
+// this task's point of view: there is nothing left to cancel.
+func (c *Client) cancelChatWorkflow(ctx context.Context, chatBase, workflowID string, headers map[string]string) (int, string, bool) {
+	cancelURL := fmt.Sprintf("%s/api/v1/chat/%s/cancel", chatBase, url.PathEscape(workflowID))
+	const maxAttempts = 2
+	status := 0
+	note := ""
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		resp, err := c.http.DoJSON(ctx, http.MethodPost, cancelURL, map[string]any{
+			"source": "api_request",
+		}, headers)
+		if err == nil {
+			status = resp.StatusCode
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return status, "", true
+			}
+			if resp.StatusCode == http.StatusNotFound {
+				return status, "already_terminal", true
+			}
+			note = truncateText(string(resp.Body), 180)
+		} else {
+			note = err.Error()
+		}
+		if attempt < maxAttempts-1 {
+			select {
+			case <-ctx.Done():
+				return status, "cancelled by caller", false
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+	}
+	if note == "" {
+		note = "cancel rejected"
+	}
+	return status, note, false
 }
 
 func (c *Client) reportQueryEvent(ctx context.Context, auth store.AuthState, queryID, taskKey string) bool {

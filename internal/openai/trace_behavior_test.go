@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -177,36 +178,75 @@ func TestEmitTraceRegistersCallsBeforeHTTP(t *testing.T) {
 }
 
 func TestToolSpansAreIsolatedByKeyAccountAndRun(t *testing.T) {
-	var uploads atomic.Int32
+	var mu sync.Mutex
+	var uploaded []bohrium.OTLPPacket
 	tracker, client, accountID := traceTestTracker(t, func(w http.ResponseWriter, r *http.Request) {
 		var packet bohrium.OTLPPacket
 		if err := json.NewDecoder(r.Body).Decode(&packet); err != nil {
 			t.Error(err)
 		}
-		span := packet.ResourceSpans[0].ScopeSpans[0].Spans[0]
-		if got := traceAttrValue(span.Attributes, "session.id"); got != traceTestSession {
-			t.Errorf("local namespace leaked to upstream: %q", got)
-		}
-		if !strings.Contains(r.Header.Get("traceparent"), span.TraceID) {
-			t.Errorf("tool HTTP trace not correlated: %v", r.Header)
-		}
-		uploads.Add(1)
+		mu.Lock()
+		uploaded = append(uploaded, packet)
+		mu.Unlock()
 		_, _ = io.WriteString(w, `{}`)
 	})
-	item := &photonPending{APIKeyID: "key-a", AccountID: accountID, SessionID: traceTestSession, RunID: traceTestRun, ToolCalls: []ToolCallRecord{{ID: "call_1", Name: "weather"}}, ToolResults: []ToolResult{{CallID: "call_1", Content: "result"}}}
-	tracker.registerToolCalls(item, traceSpanIDs{TraceID: strings.ReplaceAll(traceTestRun, "-", ""), StepSpanID: "34f5d94c5ca6c105"}, "42")
+	toolSpanCount := func(packet bohrium.OTLPPacket) int {
+		n := 0
+		for _, span := range packet.ResourceSpans[0].ScopeSpans[0].Spans {
+			if traceAttrValue(span.Attributes, "gen_ai.span.kind") == "TOOL" {
+				n++
+			}
+		}
+		return n
+	}
+
+	// A registered call is completed by a request that belongs to the same run only.
+	seed := &photonPending{APIKeyID: "key-a", AccountID: accountID, SessionID: traceTestSession, RunID: traceTestRun, StepIndex: 1, ToolCalls: []ToolCallRecord{{ID: "call_1", Name: "weather"}}}
+	tracker.emitTrace(client, seed)
 	for _, change := range []func(*photonPending){func(i *photonPending) { i.APIKeyID = "key-b" }, func(i *photonPending) { i.AccountID = "other-account" }, func(i *photonPending) { i.RunID = "another-run" }} {
-		other := *item
+		other := *seed
+		other.ToolCalls = nil
+		other.ToolResults = []ToolResult{{CallID: "call_1", Content: "result"}}
 		change(&other)
-		tracker.reportToolSpans(client, &other, tracker.activeDesktopProfile())
+		before := len(uploaded)
+		tracker.emitTrace(client, &other)
+		mu.Lock()
+		for _, packet := range uploaded[before:] {
+			if n := toolSpanCount(packet); n != 0 {
+				t.Fatalf("foreign key/account/run completed tool call: %d tool span(s)", n)
+			}
+		}
+		mu.Unlock()
 	}
-	if uploads.Load() != 0 {
-		t.Fatal("foreign key/account/run completed tool call")
+
+	mu.Lock()
+	before := len(uploaded)
+	mu.Unlock()
+	continuing := *seed
+	continuing.ToolCalls = nil
+	continuing.ToolResults = []ToolResult{{CallID: "call_1", Content: "result"}}
+	tracker.emitTrace(client, &continuing)
+	mu.Lock()
+	newPackets := uploaded[before:]
+	mu.Unlock()
+	if len(newPackets) != 1 {
+		t.Fatalf("uploads=%d, want one packet for the run", len(newPackets))
 	}
-	tracker.reportToolSpans(client, item, tracker.activeDesktopProfile())
-	tracker.reportToolSpans(client, item, tracker.activeDesktopProfile())
-	if uploads.Load() != 1 {
-		t.Fatalf("uploads=%d want 1", uploads.Load())
+	if n := toolSpanCount(newPackets[0]); n != 1 {
+		t.Fatalf("tool spans = %d, want 1", n)
+	}
+	spans := newPackets[0].ResourceSpans[0].ScopeSpans[0].Spans
+	wantStep := derivedSpanID(runTraceID(traceTestRun), "step-1")
+	for _, span := range spans {
+		if traceAttrValue(span.Attributes, "gen_ai.span.kind") != "TOOL" {
+			continue
+		}
+		if span.ParentSpanID != wantStep {
+			t.Fatalf("tool parent = %q, want the issuing step %q", span.ParentSpanID, wantStep)
+		}
+		if got := traceAttrValue(span.Attributes, "session.id"); got != traceTestSession {
+			t.Fatalf("local namespace leaked to upstream: %q", got)
+		}
 	}
 }
 

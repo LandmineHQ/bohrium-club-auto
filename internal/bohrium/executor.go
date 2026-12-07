@@ -25,6 +25,8 @@ type TaskExecutionResult struct {
 	SessionID     string         `json:"sessionId,omitempty"`
 	QueryReported bool           `json:"queryReported"`
 	Cancelled     bool           `json:"cancelled"`
+	CancelStatus  int            `json:"cancelStatus,omitempty"`
+	CancelNote    string         `json:"cancelNote,omitempty"`
 	DurationMs    int64          `json:"durationMs"`
 	Meta          map[string]any `json:"meta,omitempty"`
 }

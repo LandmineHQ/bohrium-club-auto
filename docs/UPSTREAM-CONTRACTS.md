@@ -138,11 +138,13 @@ Span 分为五类，`openinference.span.kind`、`gen_ai.span.kind`、`gen_ai.ope
 | --- | --- | --- | --- |
 | `enter_ai_application_system` | 根 | `ENTRY` / `ENTRY` / `enter` | `scix.status`、`scix.source`、`gen_ai.input.messages`、`gen_ai.output.messages` |
 | `default` | Agent | `AGENT` / `AGENT` / `invoke_agent` | 同上 |
-| `Step 1` | 步骤 | `CHAIN` / `STEP` / `react` | `scix.step`、`scix.source` |
+| `Step N` | 步骤 | `CHAIN` / `STEP` / `react` | `scix.step`（值等于 N，按运行内递增的 Step 序号生成；首步为 1）、`scix.source` |
 | `chat <model>` | 模型调用 | `LLM` / `LLM` / `chat` | `gen_ai.request.model`、`gen_ai.response.model`、`gen_ai.usage.input_tokens`、`gen_ai.usage.output_tokens`、`gen_ai.usage.total_tokens`、`gen_ai.usage.cache_read.input_tokens`、`scix.purpose` |
 | 工具名 | 工具 | `TOOL` / `TOOL` / `execute_tool` | `gen_ai.tool.name`、`gen_ai.tool.call.id`、`gen_ai.tool.call.arguments`、`gen_ai.tool.call.result`、`scix.tool_call_id` |
 
 所有 Span 共用 `session.id`、`gen_ai.session.id`、`gen_ai.conversation.id`、`scix.root_run_id`、`scix.run_id`、`gen_ai.agent.name`（固定 `default`）；已知用户 ID 时追加 `gen_ai.user.id` 与 `enduser.id`。
+
+一个 run 的 agent 树使用单一 trace：trace id 由 run id 派生（去连字符小写），`entry`、`agent`、`step-N` 各角色的 span id 也由该 trace id 确定性派生，因此同一 run 分次上传的包能彼此接续。每个 run 的工具 span 与其 Step span 合并为同一个包上传：工具 span 的父 span 是**发起该调用**的 `Step N`，而不是收到结果的续轮 Step。非主模型（如摘要、标题）始终单独一包，仅含一个 `chat <model>` span。
 
 ## 3. Desktop 更新检测接口
 
@@ -193,10 +195,14 @@ Span 分为五类，`openinference.span.kind`、`gen_ai.span.kind`、`gen_ai.ope
 | Web | `www.bohrium.com` | `POST /platform-gateway/v1/daily-task/list` | `DoJSON` | `Authorization`、`Cookie`、`Origin`、`Referer` | 社区列表不可用时的备用来源 | — |
 | 会话 | `sb-cloud.dp.tech` | `POST /api/v1/chat?historyCapabilities=sessionForkHistoryV1` | `DoJSON` | `Authorization`、`Origin`、`Referer`；**不发送** `x-shrimp-client-surface` 与 `Idempotency-Key` | 返回 `workflowId`、`sessionId`、`queryId` | — |
 | 会话 | `agent.bohrium.com` | `POST /api/v1/chat?historyCapabilities=sessionForkHistoryV1` | `DoJSON` | 同上，且**必须**附加 `x-shrimp-client-surface: shrimp-web` 与 `Idempotency-Key` | 主域 5xx 或网络失败时的兜底 | — |
-| 会话 | 同上（随主请求域名） | `POST /api/v1/chat/{workflowId}/cancel` | `DoJSON` | 与对应主请求一致 | `{"source":"api_request"}` | — |
+| 会话 | 同上（随主请求域名） | `POST /api/v1/chat/{workflowId}/cancel` | `DoJSON` | 与对应主请求一致 | `{"source":"api_request"}`；`404` 视为已终态（`already_terminal`），其余非 2xx 重试一次后判失败 | — |
+| 会话 | 同上（随主请求域名） | `GET /api/v1/chat/stream?workflowId=<id>` | `DoStream` | `Accept: text/event-stream`，**不带** `Content-Type`；与对应主请求一致的认证头 | 提交成功后打开、读到一帧即可关闭；这是 Web 客户端的固定动作，未观察即取消会与服务端竞争并可能让工作流继续运行 | — |
 | 会话 | `sb-cloud.dp.tech` | `POST /api/v1/query-events` | `DoJSON` | `Authorization`、`Origin`、`Referer` | `userId`、`orgId`、`queryId`、`queryTime`、`eventKey`、`task_key`；失败重试 3 次 | — |
 | 阅读 | `sb-cloud.dp.tech` | `POST /api/v1/scix/reader/entries` | `DoJSON` | `Authorization`、`Origin`、`Referer` | `{"entries":[{"source":{"kind":"knowledge_base","userResourceId":"<id>"}}]}`；响应 `entry.id`、`entry.sourceRevision`、`retryable` | — |
 | 阅读 | `sb-cloud.dp.tech` | `POST /api/v1/scix/reader/entries/{id}/document` 与 `GET /api/v1/scix/reader/entries/{id}/document?status=1` | `DoJSON` | 同上 | 首次 `POST`（可选 `sourceRevision`）触发解析，随后 `GET …?status=1` 轮询，直到 `kind == "ready"` 或进入 `failed` / `unsupported` / `invalid` 等终态 | — |
+| 阅读 | `sb-cloud.dp.tech` | `POST /api/v1/chat`（文献提问体） | `DoJSON` | 与普通提问一致 | 必须携带 `agentId: "multi_turn"` 与顶层 `knowledge` 通道：`{"entry":"main_agent","knowledge_scopes":[{"knowledge_base_id":"<rootFolderId>","scope_mode":"selected_pdf","selected_file_ids":["<userResourceId>"]}]}`。`knowledge_base_id` 取所上传文件自身的 `rootFolderId`（见 §6 的 `file/detail` 查询），不是本服务新建的目录；`readerEntryId` 与 `target` 均不得出现 | — |
+
+`GET /api/v1/chat/stream?workflowId=` 是 Web 任务「立即终止」链路的必需环节：提交 → 上报 `query-events` → 打开并观察 SSE 流 → 在 `cancelAfterMs` 内取消。取消持续失败或流无法打开时，任务必须记为失败，不得静默报成功。
 
 4 项每日任务的 `task_key` 取值固定为 `bohrium_science_space_web`、`bohrium_science_space_client`、`bohrium_literature_reading`、`bohrium_academic_writing`。
 
@@ -213,7 +219,7 @@ Span 分为五类，`openinference.span.kind`、`gen_ai.span.kind`、`gen_ai.ope
 | Web | `www.bohrium.com` | `GET /platform-gateway/v1/membership/info` | `DoJSON` | 同上 | 会员等级与到期日 | — |
 | Web | `www.bohrium.com` | `GET /platform-gateway/v1/benefits/seat/info` | `DoJSON` | 同上 | 席位配额；缺失时回退 `benefits/package/info` | — |
 
-文献上传为四步链路：
+文献上传为五步链路：
 
 | 步骤 | 方法与路径 | 关键参数 |
 | --- | --- | --- |
@@ -221,6 +227,7 @@ Span 分为五类，`openinference.span.kind`、`gen_ai.span.kind`、`gen_ai.ope
 | 2. 预检 | `GET /bohrapi/v1/literature-sage/api/v1/file/multipart?scene=reader&parentId=&fileName=&md5=&size=` | 响应 `alreadyInFolder`、`fileExist`、`host`、`token`、`path` |
 | 3. 上传 | `POST {host}/api/upload/binary` | `X-Storage-Param` 为 `{path, option:{contentDisposition:"inline; filename=…", contentType:"application/pdf"}}` 的 base64；`Authorization: Bearer <上传令牌>`；`Origin`；`Referer: <www>/agent/chat-with-paper` |
 | 4. 提交 | `POST /bohrapi/v1/literature-sage/api/v1/file/submit` | `scene`、`parentId`、`fileName`、`md5`、`size`、`mimeType: "pdf"`、`url`，或复用分支 `sourceUserResourceId`；响应 `userResourceId` |
+| 5. 查知识库 | `GET /bohrapi/v1/literature-sage/api/v1/file/detail?resourceId=<userResourceId>` | 响应 `data.list[]`（兼容 `items`）中该文件的 `rootFolderId`，作为文献提问 `knowledge_scopes[0].knowledge_base_id`。非数字或缺失时该轮文献任务必须失败，不得发送 chat |
 
 `alreadyInFolder` 为真时直接走第 4 步的 `sourceUserResourceId` 分支复用既有资源；`fileExist` 为真时跳过第 3 步。全链路最多重试 3 次，`400` / `401` / `403` / `404` 不重试。
 

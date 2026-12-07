@@ -82,6 +82,15 @@ func (p *photonTracker) finishRound(item *photonPending) {
 			log.Printf("[billing] run=%s clear finished round failed: %v", item.RunID, err)
 		}
 	}
+	// The authoritative five-minute settlement window starts here, after the finish
+	// attempt returned, and not when the request completed: a tool round stays open for
+	// its continuation, so a window armed at completion would expire while upstream
+	// still holds the round. It is armed even when the finish failed: the row is now
+	// unarmed and the stale-round sweep does not cover a plain request row, so leaving
+	// it unarmed would poll it forever. The row being replaced is dropped first,
+	// because enqueueSettlementPoll may reuse the same request ID as the pending key.
+	p.dropPending(item)
+	p.enqueueSettlementPoll(item.APIKeyID, item.AccountID, item.RunID, item.RequestID)
 	if p.mirrorEnabled() && !item.SkipMirror {
 		p.mirrorSessionEnd(client, item)
 	}

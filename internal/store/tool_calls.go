@@ -111,3 +111,43 @@ func (s *Store) CompleteToolCall(sessionID, callID, result string, runIDs ...str
 	call.CompletedAt = time.UnixMilli(completedAt).UTC()
 	return call, true, nil
 }
+
+// CompletedToolCallsForRun returns every completed call of one run, oldest first.
+// The rows are the durable source of a run's tool spans: the agent tree is rebuilt
+// from them at close time, so it survives a restart between the step that issued a
+// call and the continuation that supplied its result.
+func (s *Store) CompletedToolCallsForRun(sessionID, runID string) ([]PendingToolCall, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	runID = strings.TrimSpace(runID)
+	if sessionID == "" || runID == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT session_id, call_id, trace_id, parent_span_id, run_id, user_id, name, arguments, result, created_at, completed_at
+		FROM gateway_tool_calls
+		WHERE session_id = ? AND run_id = ? AND completed = 1
+		ORDER BY created_at ASC, call_id ASC`, sessionID, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var calls []PendingToolCall
+	for rows.Next() {
+		var (
+			call                   PendingToolCall
+			createdAt, completedAt int64
+		)
+		if err := rows.Scan(&call.SessionID, &call.CallID, &call.TraceID, &call.ParentSpanID,
+			&call.RunID, &call.UserID, &call.Name, &call.Arguments, &call.Result, &createdAt, &completedAt); err != nil {
+			return nil, err
+		}
+		call.Completed = true
+		call.CreatedAt = time.UnixMilli(createdAt).UTC()
+		call.CompletedAt = time.UnixMilli(completedAt).UTC()
+		calls = append(calls, call)
+	}
+	return calls, rows.Err()
+}

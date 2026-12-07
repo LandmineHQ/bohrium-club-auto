@@ -175,6 +175,66 @@ func (c *Client) uploadReaderPDF(ctx context.Context, fileName string, data []by
 	return userResourceID, nil
 }
 
+// resolveReaderKnowledgeScope resolves the knowledge-base root ("rootFolderId") of an
+// uploaded reader file. The reader chat turn references the PDF through the top-level
+// knowledge channel, which needs the resource's knowledge-base id rather than the
+// per-entry reader id, so the web client looks it up from the file metadata before
+// submitting the question.
+func (c *Client) resolveReaderKnowledgeScope(ctx context.Context, userResourceID string) (string, error) {
+	userResourceID = strings.TrimSpace(userResourceID)
+	if userResourceID == "" {
+		return "", fmt.Errorf("userResourceId is required")
+	}
+	auth := c.store.GetAuth()
+	u := fmt.Sprintf("%s/bohrapi/v1/literature-sage/api/v1/file/detail?resourceId=%s",
+		c.endpoints.WWWBase, url.QueryEscape(userResourceID))
+	data, err := c.fetchBohriumData(ctx, http.MethodGet, u, nil, c.wwwHeaders(auth.Token, "agent/chat-with-paper"))
+	if err != nil {
+		return "", fmt.Errorf("file/detail 查询失败: %w", err)
+	}
+	// The response is a list; prefer the entry whose id matches the resource, and
+	// fall back to the only entry when the server omits the id.
+	items, _ := data["list"].([]any)
+	if len(items) == 0 {
+		items, _ = data["items"].([]any)
+	}
+	var rootFolderID string
+	for _, item := range items {
+		entry := asMap(item)
+		if entry == nil {
+			continue
+		}
+		if id := firstStringField(entry, "id", "userResourceId", "resourceId"); id != "" && id != userResourceID {
+			continue
+		}
+		if rootFolderID = firstStringField(entry, "rootFolderId", "knowledgeBaseId", "knowledge_base_id"); rootFolderID != "" {
+			break
+		}
+	}
+	if rootFolderID == "" && len(items) == 1 {
+		rootFolderID = firstStringField(asMap(items[0]), "rootFolderId", "knowledgeBaseId", "knowledge_base_id")
+	}
+	if !isPositiveDecimal(rootFolderID) {
+		return "", fmt.Errorf("file/detail 未返回可用的 rootFolderId (resource=%s)", userResourceID)
+	}
+	return rootFolderID, nil
+}
+
+// isPositiveDecimal reports whether s is a plain base-10 integer without a sign,
+// leading zero, or fraction — the shape the knowledge channel accepts.
+func isPositiveDecimal(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || s[0] == '0' || s[0] == '-' || s[0] == '+' {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func isNonRetryableUploadErr(err error) bool {
 	if err == nil {
 		return false

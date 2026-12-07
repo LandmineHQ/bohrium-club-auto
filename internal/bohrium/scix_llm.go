@@ -88,8 +88,9 @@ func ParseSciXExecutionHeader(raw string) (SciXExecutionPayload, bool) {
 }
 
 // BuildSciXExecutionHeader produces an authentic unpadded-base64url x-scix-execution header matching scix.exe.
-// If opts.IncomingHeader is provided (e.g. from brain.mjs), it preserves caller metadata while ensuring
-// scenario="local_agent" and canonical UUIDs, mirroring scix.exe's src/llm/execution.rs behavior.
+// An incoming header (e.g. from brain.mjs or a gateway caller) contributes only the conversation identity
+// (rootSessionId/sessionId); scenario, storeId and every billed or attributed field come from SciXExecOptions,
+// mirroring scix.exe's src/llm/execution.rs behavior.
 func (c *Client) BuildSciXExecutionHeader(opts SciXExecOptions) string {
 	storeID := ""
 	if c.store != nil {
@@ -112,6 +113,20 @@ func (c *Client) BuildSciXExecutionHeader(opts SciXExecOptions) string {
 	}
 
 	p, _ := ParseSciXExecutionHeader(opts.IncomingHeader)
+
+	// A caller header may only declare which conversation it belongs to. Every
+	// billed or attributed field is derived from SciXExecOptions, so an external
+	// caller cannot relabel a primary round as an auxiliary one, point settlement
+	// at a run it does not own, or inject an arbitrary question.
+	p.Purpose = ""
+	p.Visibility = ""
+	p.KnowledgeContextID = ""
+	p.Question = ""
+	p.RecoveryAttempt = 0
+	p.RunID = ""
+	p.RootRunID = ""
+	p.CallID = ""
+	p.SessionCreatedAt = ""
 
 	// Always enforce the routed account's isolated storeId and the desktop scenario,
 	// regardless of what a downstream caller placed in an incoming header.
@@ -137,40 +152,26 @@ func (c *Client) BuildSciXExecutionHeader(opts SciXExecOptions) string {
 			p.RootSessionID = sessionID
 		}
 	}
-	if !isCanonicalUUID(p.CallID) {
-		p.CallID = newUUIDv4()
-	}
-	if strings.TrimSpace(p.Purpose) == "" {
-		p.Purpose = purpose
-	}
-	if p.RecoveryAttempt < 0 || p.RecoveryAttempt > 2 {
-		p.RecoveryAttempt = 0
-	}
-	runID := strings.TrimSpace(p.RunID)
-	if !isCanonicalUUID(runID) {
-		if isCanonicalUUID(opts.RunID) {
-			runID = strings.ToLower(strings.TrimSpace(opts.RunID))
-		} else {
-			runID = newUUIDv4()
-		}
+	p.CallID = newUUIDv4()
+	p.Purpose = purpose
+	runID := ""
+	if isCanonicalUUID(opts.RunID) {
+		runID = strings.ToLower(strings.TrimSpace(opts.RunID))
+	} else {
+		runID = newUUIDv4()
 	}
 	p.RunID = runID
-	if !isCanonicalUUID(p.RootRunID) {
-		if isCanonicalUUID(opts.RootRunID) {
-			p.RootRunID = strings.ToLower(strings.TrimSpace(opts.RootRunID))
-		} else {
-			p.RootRunID = runID
-		}
+	if isCanonicalUUID(opts.RootRunID) {
+		p.RootRunID = strings.ToLower(strings.TrimSpace(opts.RootRunID))
+	} else {
+		p.RootRunID = runID
 	}
 	if p.ToolCallID == "" && strings.TrimSpace(opts.ToolCallID) != "" {
 		p.ToolCallID = strings.TrimSpace(opts.ToolCallID)
 	}
-	createdAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(p.SessionCreatedAt))
+	createdAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(opts.SessionCreatedAt))
 	if err != nil {
-		createdAt, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(opts.SessionCreatedAt))
-		if err != nil {
-			createdAt = time.Now()
-		}
+		createdAt = time.Now()
 	}
 	p.SessionCreatedAt = createdAt.UTC().Format("2006-01-02T15:04:05.000Z")
 	p.SessionID = strings.ToLower(strings.TrimSpace(p.SessionID))
@@ -178,9 +179,7 @@ func (c *Client) BuildSciXExecutionHeader(opts SciXExecOptions) string {
 	p.CallID = strings.ToLower(strings.TrimSpace(p.CallID))
 	p.RunID = strings.ToLower(strings.TrimSpace(p.RunID))
 	p.RootRunID = strings.ToLower(strings.TrimSpace(p.RootRunID))
-	if p.Question == "" && strings.TrimSpace(opts.Question) != "" {
-		p.Question = clampRunes(strings.TrimSpace(opts.Question), 512)
-	}
+	p.Question = clampRunes(strings.TrimSpace(opts.Question), 512)
 
 	b, _ := json.Marshal(p)
 	return base64.RawURLEncoding.EncodeToString(b)
@@ -330,7 +329,7 @@ func (c *Client) DoSciXLLM(ctx context.Context, subPath string, payload []byte, 
 		traceparent = NewTraceparent()
 	}
 	if execHeader == "" {
-		execHeader = c.BuildSciXExecutionHeader(SciXExecOptions{})
+		return nil, fmt.Errorf("scix llm: x-scix-execution is required")
 	}
 	cleanPath := strings.TrimLeft(subPath, "/")
 	// The catalog tag is part of the active desktop profile, so the target URL is

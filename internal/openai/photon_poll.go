@@ -87,7 +87,10 @@ func (p *photonTracker) pollDue() {
 			delete(p.pending, id)
 			continue
 		}
-		if now.After(item.Deadline) {
+		// A zero deadline is an unarmed row: its settlement window has not opened
+		// yet because rounds/finish has not been acknowledged, so it stays pollable
+		// and never counts as expired.
+		if !item.Deadline.IsZero() && now.After(item.Deadline) {
 			if item.PricedOnly {
 				if now.Before(item.NextAt) {
 					item.Done = true
@@ -239,7 +242,9 @@ func (p *photonTracker) scheduleRetryWith(items []*photonPending, now time.Time,
 		settled = p.finalRoundLookup(items, now)
 	}
 	for _, item := range items {
-		if now.After(item.Deadline) {
+		// An unarmed row has not finished its round yet; expiring it here would
+		// settle a tool round that upstream is still holding open.
+		if !item.Deadline.IsZero() && now.After(item.Deadline) {
 			if item.PricedOnly {
 				p.dropPending(item)
 				continue
@@ -309,7 +314,7 @@ func (p *photonTracker) finalRoundLookup(items []*photonPending, now time.Time) 
 	baseCtx := pollContext(p.ctx)
 	byAccount := make(map[string][]string)
 	for _, item := range items {
-		if item == nil || item.PricedOnly || item.AccountID == "" || !now.After(item.Deadline) {
+		if item == nil || item.PricedOnly || item.AccountID == "" || item.Deadline.IsZero() || !now.After(item.Deadline) {
 			continue
 		}
 		runID := strings.TrimSpace(item.RunID)
