@@ -186,6 +186,8 @@ export function App() {
               activeTab={activeTab}
               taskDate={overview?.tasks?.taskDate}
               scheduler={overview?.scheduler}
+              desktop={settings?.desktop ?? overview?.desktop}
+              onOpenSettings={() => setActiveTab("settings")}
             />
 
             <main className="mx-auto w-full max-w-7xl flex-1 p-5">
@@ -237,13 +239,22 @@ export function App() {
                 />
               )}
 
-              {activeTab === "recon" && <ReconTab status={reconStatus} onRefresh={loadRecon} />}
+              {activeTab === "recon" && (
+                <ReconTab
+                  status={reconStatus}
+                  onRefresh={loadRecon}
+                  desktop={settings?.desktop ?? overview?.desktop}
+                  onDesktopChecked={async () => {
+                    await Promise.all([loadSettings(), loadOverview()])
+                  }}
+                />
+              )}
 
               {activeTab === "settings" && (
                 <SettingsTab
                   settings={settings}
                   onSaved={async () => {
-                    await Promise.all([loadSettings(), loadOverview()])
+                    await Promise.all([loadSettings(), loadOverview(), loadGateway()])
                   }}
                 />
               )}

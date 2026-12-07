@@ -98,17 +98,16 @@ func (c *Client) UploadSciXTracePayload(ctx context.Context, payload any, tracep
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoints.AgentBase+"/api/v1/scix-local-traces", bytes.NewReader(body))
+	prof := c.ActiveDesktopProfile()
+	target := prof.TracesURL(c.endpoints.AgentBase)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
 	if !IsValidTraceparent(traceparent) {
 		traceparent = NewTraceparent()
 	}
-	req.Header.Set("traceparent", traceparent)
+	prof.ApplyTraceHeaders(req, token, traceparent)
 	resp, err := c.http.DoNative(req)
 	if err != nil {
 		return err

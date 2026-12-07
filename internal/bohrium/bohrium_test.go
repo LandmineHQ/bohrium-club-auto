@@ -186,6 +186,11 @@ func TestRunAllTasksIncludingDesktopClientAndImmediateCancel(t *testing.T) {
 		claimedAll         bool
 		chatCalls          int
 		cancelCalls        int
+		streamCalls        int
+		streamBeforeCancel bool
+		streamSawAuth      bool
+		streamSawAccept    bool
+		streamSawNoCT      bool
 		binaryUploaded     bool
 		reportedKeys       = map[string]bool{}
 		deprecatedHit      bool
@@ -369,7 +374,10 @@ func TestRunAllTasksIncludingDesktopClientAndImmediateCancel(t *testing.T) {
 			var b map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&b)
 			addSchemaErr(checkExactKeys("file/submit body", mapKeys(b), []string{"fileName", "md5", "mimeType", "parentId", "scene", "size", "url"}))
-			_, _ = w.Write([]byte(`{"code":0,"data":{"userResourceId":"res-888"}}`))
+			_, _ = w.Write([]byte(`{"code":0,"data":{"userResourceId":"888001"}}`))
+		case "/bohrapi/v1/literature-sage/api/v1/file/detail":
+			addSchemaErr(checkExactKeys("file/detail query", queryKeys(r.URL.Query()), []string{"resourceId"}))
+			_, _ = w.Write([]byte(`{"code":0,"data":{"list":[{"id":"888001","rootFolderId":"301"}]}}`))
 		case "/api/v1/scix/reader/entries":
 			var b map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&b)
@@ -395,10 +403,41 @@ func TestRunAllTasksIncludingDesktopClientAndImmediateCancel(t *testing.T) {
 			addSchemaErr(checkExactKeys("POST /api/v1/chat query", queryKeys(r.URL.Query()), []string{"historyCapabilities"}))
 			var b map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&b)
-			if _, isReader := b["readerEntryId"]; isReader {
+			if _, isReader := b["knowledge"]; isReader {
 				addSchemaErr(checkExactKeys("POST /api/v1/chat(reader) body", mapKeys(b), []string{
-					"clientTimeZone", "invocationRequestId", "queryId", "readerEntryId", "text",
+					"agentId", "clientTimeZone", "invocationRequestId", "knowledge", "queryId", "text",
 				}))
+				if _, hasTarget := b["target"]; hasTarget {
+					addSchemaErr("POST /api/v1/chat(reader) must not send target")
+				}
+				if _, hasEntry := b["readerEntryId"]; hasEntry {
+					addSchemaErr("POST /api/v1/chat(reader) must not send readerEntryId")
+				}
+				if got := asString(b["agentId"]); got != ReaderChatAgentID {
+					addSchemaErr("POST /api/v1/chat(reader) agentId=" + got + ", want " + ReaderChatAgentID)
+				}
+				knowledge := asMap(b["knowledge"])
+				addSchemaErr(checkExactKeys("POST /api/v1/chat(reader) knowledge", mapKeys(knowledge), []string{"entry", "knowledge_scopes"}))
+				if got := asString(knowledge["entry"]); got != ReaderKnowledgeEntry {
+					addSchemaErr("POST /api/v1/chat(reader) knowledge.entry=" + got + ", want " + ReaderKnowledgeEntry)
+				}
+				scopes, _ := knowledge["knowledge_scopes"].([]any)
+				if len(scopes) != 1 {
+					addSchemaErr(fmt.Sprintf("POST /api/v1/chat(reader) knowledge_scopes=%d, want 1", len(scopes)))
+				} else {
+					scope := asMap(scopes[0])
+					addSchemaErr(checkExactKeys("POST /api/v1/chat(reader) knowledge_scopes[0]", mapKeys(scope), []string{"knowledge_base_id", "scope_mode", "selected_file_ids"}))
+					if got := asString(scope["knowledge_base_id"]); got != "301" {
+						addSchemaErr("POST /api/v1/chat(reader) knowledge_base_id=" + got + ", want 301")
+					}
+					if got := asString(scope["scope_mode"]); got != ReaderKnowledgeScopeMode {
+						addSchemaErr("POST /api/v1/chat(reader) scope_mode=" + got + ", want " + ReaderKnowledgeScopeMode)
+					}
+					ids, _ := scope["selected_file_ids"].([]any)
+					if len(ids) != 1 || asString(ids[0]) != "888001" {
+						addSchemaErr(fmt.Sprintf("POST /api/v1/chat(reader) selected_file_ids=%v, want [888001]", scope["selected_file_ids"]))
+					}
+				}
 			} else {
 				addSchemaErr(checkExactKeys("POST /api/v1/chat(team) body", mapKeys(b), []string{
 					"clientTimeZone", "invocationRequestId", "queryId", "target", "text",
@@ -410,6 +449,30 @@ func TestRunAllTasksIncludingDesktopClientAndImmediateCancel(t *testing.T) {
 				"sessionId":  "sess-1",
 				"queryId":    "q-" + string(rune('0'+chatCalls)),
 			})
+		case "/api/v1/chat/stream":
+			streamCalls++
+			addSchemaErr(checkExactKeys("GET /api/v1/chat/stream query", queryKeys(r.URL.Query()), []string{"workflowId"}))
+			if r.Header.Get("Authorization") != "" {
+				streamSawAuth = true
+			}
+			if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+				streamSawAccept = true
+			}
+			if r.Header.Get("Content-Type") == "" {
+				streamSawNoCT = true
+			}
+			if cancelCalls == streamCalls-1 {
+				streamBeforeCancel = true
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("event: connected\ndata: {}\n\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+			return
 		case "/api/v1/query-events":
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -463,6 +526,9 @@ func TestRunAllTasksIncludingDesktopClientAndImmediateCancel(t *testing.T) {
 	gotClaimedAll := claimedAll
 	gotChatCalls := chatCalls
 	gotCancelCalls := cancelCalls
+	gotStreamCalls := streamCalls
+	gotStreamBeforeCancel := streamBeforeCancel
+	gotStreamHeaders := streamSawAuth && streamSawAccept && streamSawNoCT
 	gotDesktopPreflight := desktopPreflight
 	gotDesktopLLMCalls := desktopLLMCalls
 	gotDesktopModel := desktopModel
@@ -497,6 +563,10 @@ func TestRunAllTasksIncludingDesktopClientAndImmediateCancel(t *testing.T) {
 	if gotChatCalls != 3 || gotCancelCalls != 3 {
 		t.Fatalf("expected 3 Web chat calls and 3 immediate cancels, got chat=%d cancel=%d", gotChatCalls, gotCancelCalls)
 	}
+	if gotStreamCalls != 3 || !gotStreamBeforeCancel || !gotStreamHeaders {
+		t.Fatalf("expected one observed stream per accepted workflow, before its cancel: streams=%d ordered=%v headers=%v",
+			gotStreamCalls, gotStreamBeforeCancel, gotStreamHeaders)
+	}
 	if !gotDesktopPreflight || gotDesktopLLMCalls != 1 || gotDesktopModel != "dspro-high" || gotDesktopToolCount != 16 || !gotDesktopSystemOK || !gotDesktopExecOK || !gotDesktopTraceMatch {
 		t.Fatalf("desktop client task protocol mismatch: preflight=%v calls=%d model=%q tools=%d sys=%v exec=%v trace=%v",
 			gotDesktopPreflight, gotDesktopLLMCalls, gotDesktopModel, gotDesktopToolCount, gotDesktopSystemOK, gotDesktopExecOK, gotDesktopTraceMatch)
@@ -514,6 +584,214 @@ func TestRunAllTasksIncludingDesktopClientAndImmediateCancel(t *testing.T) {
 	}
 	if crossAccountWrites != 0 {
 		t.Fatalf("task execution must not call the retired benefit claim endpoint, observed %d calls", crossAccountWrites)
+	}
+}
+
+func TestChatWorkflowCancelAndStreamOutcomes(t *testing.T) {
+	newClient := func(t *testing.T, handler http.HandlerFunc) *Client {
+		t.Helper()
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		httpCli, err := chromehttp.New(chromehttp.Options{Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatalf("chromehttp.New: %v", err)
+		}
+		cli := NewClient(httpCli, nil, &protocolAccountStore{auth: store.AuthState{Token: "offline-token"}})
+		cli.SetEndpoints(Endpoints{SBCloudBase: srv.URL, AgentBase: srv.URL, WWWBase: srv.URL})
+		return cli
+	}
+
+	t.Run("cancel 404 means already terminal", func(t *testing.T) {
+		cli := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		})
+		status, note, cancelled := cli.cancelChatWorkflow(context.Background(), cli.endpoints.SBCloudBase, "wf-1", map[string]string{})
+		if !cancelled || status != http.StatusNotFound || note != "already_terminal" {
+			t.Fatalf("status=%d note=%q cancelled=%v", status, note, cancelled)
+		}
+	})
+
+	t.Run("cancel 500 fails after one retry", func(t *testing.T) {
+		var calls int
+		cli := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"boom"}`))
+		})
+		status, _, cancelled := cli.cancelChatWorkflow(context.Background(), cli.endpoints.SBCloudBase, "wf-1", map[string]string{})
+		if cancelled || status != http.StatusInternalServerError || calls != 2 {
+			t.Fatalf("status=%d cancelled=%v calls=%d", status, cancelled, calls)
+		}
+	})
+
+	t.Run("stream 404 aborts before cancel", func(t *testing.T) {
+		var cancels int
+		cli := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/cancel") {
+				cancels++
+			}
+			w.WriteHeader(http.StatusNotFound)
+		})
+		if err := cli.openChatStream(context.Background(), cli.endpoints.SBCloudBase, "wf-1", map[string]string{}); err == nil {
+			t.Fatal("stream 404 must be reported")
+		}
+		if cancels != 0 {
+			t.Fatalf("cancel must not run after an unobserved workflow, got %d", cancels)
+		}
+	})
+
+	t.Run("cancel rejection fails the task entry", func(t *testing.T) {
+		tmp := t.TempDir()
+		t.Setenv("BOHRIUM_DATA_DIR", tmp)
+		t.Setenv("BOHRIUM_ADMIN_PASSWORD", "test-pw-1234")
+		cfgMgr, err := config.Load()
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		_, _ = cfgMgr.Update(func(c *config.Config) error {
+			c.CancelAfterMs = 0
+			return nil
+		})
+		st, err := store.Open(tmp)
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		_ = st.SetAuth(store.AuthState{Token: makeTestJWT(4242, 99, time.Now().Add(72*time.Hour)), UserID: 4242, OrgID: 99})
+
+		var reported int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/api/v1/chat" && r.Method == http.MethodPost:
+				_, _ = w.Write([]byte(`{"workflowId":"wf-1","sessionId":"sess-1","queryId":"q-1"}`))
+			case r.URL.Path == "/api/v1/query-events":
+				reported++
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			case r.URL.Path == "/api/v1/chat/stream":
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte("event: connected\ndata: {}\n\n"))
+			case strings.HasSuffix(r.URL.Path, "/cancel"):
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"boom"}`))
+			default:
+				_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
+			}
+		}))
+		defer srv.Close()
+
+		httpCli, _ := chromehttp.New(chromehttp.Options{Timeout: 5 * time.Second})
+		cli := NewClient(httpCli, cfgMgr, st)
+		cli.SetEndpoints(Endpoints{ClubBase: srv.URL, PlatformBase: srv.URL, WWWBase: srv.URL, SBCloudBase: srv.URL, AgentBase: srv.URL, SigmaLLMBase: srv.URL})
+
+		res := cli.runScienceSpaceWebTask(context.Background(), DailyTask{TaskKey: TaskKeyScienceSpaceWeb, ActionKey: TaskKeyScienceSpaceWeb, TitleZh: "科学空间 Web"})
+		if res.Success {
+			t.Fatalf("a rejected cancel must not report success: %+v", res)
+		}
+		if res.CancelStatus != http.StatusInternalServerError || res.Cancelled {
+			t.Fatalf("cancel status=%d cancelled=%v", res.CancelStatus, res.Cancelled)
+		}
+		if res.WorkflowID != "wf-1" || res.QueryID != "q-1" {
+			t.Fatalf("workflow=%q query=%q", res.WorkflowID, res.QueryID)
+		}
+		if !res.QueryReported || reported != 1 {
+			t.Fatalf("query-events must be reported exactly once before cancel, reported=%v calls=%d", res.QueryReported, reported)
+		}
+	})
+
+	t.Run("stream 2xx returns as soon as a frame arrives", func(t *testing.T) {
+		cli := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if got := r.URL.Query().Get("workflowId"); got != "wf-1" {
+				t.Errorf("workflowId=%q", got)
+			}
+			if !strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+				t.Errorf("accept=%q", r.Header.Get("Accept"))
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("event: connected\ndata: {}\n\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		})
+		done := make(chan error, 1)
+		go func() {
+			done <- cli.openChatStream(context.Background(), cli.endpoints.SBCloudBase, "wf-1", map[string]string{})
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("openChatStream: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("openChatStream blocked on a still-open stream")
+		}
+	})
+}
+
+func TestLiteratureTaskRejectsUnresolvableKnowledgeScope(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("BOHRIUM_DATA_DIR", tmp)
+	t.Setenv("BOHRIUM_ADMIN_PASSWORD", "test-pw-1234")
+	cfgMgr, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	st, err := store.Open(tmp)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	_ = st.SetAuth(store.AuthState{Token: makeTestJWT(4242, 99, time.Now().Add(72*time.Hour)), UserID: 4242, OrgID: 99})
+
+	var chatCalls int
+	var detailCalls int
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/folder/create"):
+			_, _ = w.Write([]byte(`{"code":0,"data":{"folderId":101}}`))
+		case strings.HasSuffix(r.URL.Path, "/file/multipart"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"fileExist": false, "host": srvURL, "token": "upload-tok", "path": "/reader/test.pdf",
+			}})
+		case r.URL.Path == "/api/upload/binary":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case strings.HasSuffix(r.URL.Path, "/file/submit"):
+			_, _ = w.Write([]byte(`{"code":0,"data":{"userResourceId":"888001"}}`))
+		case strings.HasSuffix(r.URL.Path, "/file/detail"):
+			detailCalls++
+			// A non-numeric knowledge-base id is not a scope the channel accepts.
+			_, _ = w.Write([]byte(`{"code":0,"data":{"list":[{"id":"888001","rootFolderId":"kb-alpha"}]}}`))
+		case r.URL.Path == "/api/v1/scix/reader/entries":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"results":[{"index":0,"code":0,"entry":{"id":"entry-777","preparation":{"status":"ready"}}}]}}`))
+		case strings.HasSuffix(r.URL.Path, "/document"):
+			_, _ = w.Write([]byte(`{"code":0,"data":{"kind":"ready"}}`))
+		case r.URL.Path == "/api/v1/chat":
+			chatCalls++
+			_, _ = w.Write([]byte(`{"workflowId":"wf-1","sessionId":"sess-1","queryId":"q-1"}`))
+		default:
+			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	httpCli, _ := chromehttp.New(chromehttp.Options{Timeout: 5 * time.Second})
+	cli := NewClient(httpCli, cfgMgr, st)
+	cli.SetEndpoints(Endpoints{ClubBase: srv.URL, PlatformBase: srv.URL, WWWBase: srv.URL, SBCloudBase: srv.URL, AgentBase: srv.URL, SigmaLLMBase: srv.URL})
+
+	res := cli.runLiteratureReadingTask(context.Background(), DailyTask{TaskKey: TaskKeyLiteratureReading, ActionKey: TaskKeyLiteratureReading, TitleZh: "文献阅读"})
+	if res.Success {
+		t.Fatalf("task must fail when the knowledge scope cannot be resolved: %+v", res)
+	}
+	if detailCalls == 0 {
+		t.Fatal("file/detail was never queried")
+	}
+	if chatCalls != 0 {
+		t.Fatalf("chat must not be submitted without a valid knowledge scope, got %d calls", chatCalls)
 	}
 }
 
@@ -2033,6 +2311,7 @@ func TestTaskPreExecutionStatusGateStrictSchema(t *testing.T) {
 		listCalls       int
 		claimCalls      int
 		chatCalls       int
+		streamCalls     int
 		lastClaimBody   map[string]any
 		lastChatQuery   url.Values
 		lastChatBody    map[string]any
@@ -2077,6 +2356,11 @@ func TestTaskPreExecutionStatusGateStrictSchema(t *testing.T) {
 			_ = json.Unmarshal(raw, &b)
 			lastChatBody = b
 			_, _ = w.Write([]byte(`{"workflowId":"wf-gate-1","sessionId":"sess-gate-1","queryId":"q-gate-1"}`))
+		case r.URL.Path == "/api/v1/chat/stream":
+			// The web client observes the accepted workflow before cancelling it.
+			streamCalls++
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: connected\ndata: {}\n\n"))
 		case r.URL.Path == "/api/v1/query-events":
 			raw, _ := io.ReadAll(r.Body)
 			var b map[string]any
@@ -2211,13 +2495,24 @@ func TestSciXExecutionHeaderIsolationPurposesAndTraceparent(t *testing.T) {
 	sess := newUUIDv4()
 	raw, _ := json.Marshal(SciXExecutionPayload{
 		Version: 7, Scenario: "cloud", StoreID: foreignStore,
-		RootSessionID: rootSess, SessionID: sess, KnowledgeContextID: "kc-1",
+		RootSessionID: rootSess, SessionID: sess,
+		Purpose: "session-title", Visibility: "internal", KnowledgeContextID: "kc-1",
+		Question: strings.Repeat("q", 4000), RecoveryAttempt: 2,
+		RunID: foreignStore, RootRunID: foreignStore, CallID: foreignStore,
+		SessionCreatedAt: "1999-01-01T00:00:00.000Z",
 	})
+	opts := SciXExecOptions{
+		IncomingHeader: "", ModelID: "dspro-high",
+		RunID: newUUIDv4(), RootRunID: newUUIDv4(), SessionCreatedAt: "2026-11-28T18:00:00+08:00",
+		Question: strings.Repeat("z", 900),
+	}
 	for name, enc := range map[string]string{
 		"unpadded": base64.RawURLEncoding.EncodeToString(raw),
 		"padded":   base64.URLEncoding.EncodeToString(raw),
 	} {
-		hdr := cli.BuildSciXExecutionHeader(SciXExecOptions{IncomingHeader: enc, ModelID: "dspro-high"})
+		withHeader := opts
+		withHeader.IncomingHeader = enc
+		hdr := cli.BuildSciXExecutionHeader(withHeader)
 		p, ok := ParseSciXExecutionHeader(hdr)
 		if !ok {
 			t.Fatalf("%s: built header does not parse", name)
@@ -2225,8 +2520,32 @@ func TestSciXExecutionHeaderIsolationPurposesAndTraceparent(t *testing.T) {
 		if p.Version != 1 || p.Scenario != SciXExecutionScenario || p.StoreID == foreignStore || p.StoreID != st.StoreID() {
 			t.Fatalf("%s: version/scenario/storeId not enforced: %+v", name, p)
 		}
-		if p.RootSessionID != rootSess || p.SessionID != sess || p.KnowledgeContextID != "kc-1" {
-			t.Fatalf("%s: session identity / knowledgeContextId not preserved: %+v", name, p)
+		if p.RootSessionID != rootSess || p.SessionID != sess {
+			t.Fatalf("%s: session identity not preserved: %+v", name, p)
+		}
+		if p.KnowledgeContextID != "" || p.Visibility != "" || p.RecoveryAttempt != 0 || p.Purpose != "agent" {
+			t.Fatalf("%s: billed fields inherited from caller: %+v", name, p)
+		}
+		if p.RunID != opts.RunID || p.RootRunID != opts.RootRunID || p.CallID == foreignStore {
+			t.Fatalf("%s: run identity not taken from options: %+v", name, p)
+		}
+		if p.SessionCreatedAt != "2026-11-28T10:00:00.000Z" {
+			t.Fatalf("%s: sessionCreatedAt not taken from options: %q", name, p.SessionCreatedAt)
+		}
+		if len([]rune(p.Question)) != 512 {
+			t.Fatalf("%s: question not clamped from options: %d runes", name, len([]rune(p.Question)))
+		}
+		// visibility and knowledgeContextId are omitempty, so a caller value must not
+		// survive into the encoded bytes at all.
+		decoded, _ := base64.RawURLEncoding.DecodeString(hdr)
+		var fields map[string]any
+		if err := json.Unmarshal(decoded, &fields); err != nil {
+			t.Fatalf("%s: decode: %v", name, err)
+		}
+		for _, key := range []string{"visibility", "knowledgeContextId"} {
+			if _, present := fields[key]; present {
+				t.Fatalf("%s: %s must be omitted, got %v", name, key, fields[key])
+			}
 		}
 	}
 

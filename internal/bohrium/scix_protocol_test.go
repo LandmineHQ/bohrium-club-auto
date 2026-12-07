@@ -401,10 +401,36 @@ func TestDecodeTitleStreamRejectsFailure(t *testing.T) {
 func TestSciXExecutionCanonicalIDsAndTime(t *testing.T) {
 	client := NewClient(nil, nil, &protocolAccountStore{})
 	incoming, _ := json.Marshal(SciXExecutionPayload{SessionID: " " + strings.ToUpper(protocolSessionID) + " ", RootSessionID: strings.ToUpper(protocolSessionID), RunID: strings.ToUpper(protocolRunID), RootRunID: strings.ToUpper(protocolRunID), CallID: strings.ToUpper(protocolSessionID), SessionCreatedAt: "invalid", StoreID: "foreign-store"})
-	header := client.BuildSciXExecutionHeader(SciXExecOptions{IncomingHeader: base64.RawURLEncoding.EncodeToString(incoming), SessionCreatedAt: "2026-11-28T18:00:00+08:00"})
+	header := client.BuildSciXExecutionHeader(SciXExecOptions{
+		IncomingHeader:   base64.RawURLEncoding.EncodeToString(incoming),
+		RunID:            protocolRunID,
+		RootRunID:        protocolRunID,
+		SessionCreatedAt: "2026-11-28T18:00:00+08:00",
+	})
 	exec, ok := ParseSciXExecutionHeader(header)
-	if !ok || exec.SessionID != protocolSessionID || exec.RootSessionID != protocolSessionID || exec.CallID != protocolSessionID || exec.RunID != protocolRunID || exec.RootRunID != protocolRunID || exec.StoreID != client.store.StoreID() || exec.SessionCreatedAt != "2026-11-28T10:00:00.000Z" {
+	if !ok || exec.SessionID != protocolSessionID || exec.RootSessionID != protocolSessionID || exec.RunID != protocolRunID || exec.RootRunID != protocolRunID || exec.StoreID != client.store.StoreID() || exec.SessionCreatedAt != "2026-11-28T10:00:00.000Z" {
 		t.Fatalf("execution = %+v", exec)
+	}
+	// The caller's callId must never survive; the envelope carries a freshly minted
+	// canonical id so a foreign value cannot name the round or a failed call.
+	if exec.CallID == strings.ToUpper(protocolSessionID) || !isCanonicalUUID(exec.CallID) {
+		t.Fatalf("callId was inherited from the caller: %+v", exec)
+	}
+}
+
+func TestDoSciXLLMRejectsEmptyExecution(t *testing.T) {
+	var hits int
+	client := protocolClient(t, func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write([]byte(`{}`))
+	})
+	// The desktop host has no path that invents an execution envelope, so an empty
+	// header must fail locally instead of minting a run upstream never settles.
+	if _, err := client.DoSciXLLM(context.Background(), "/chat/completions", []byte(`{}`), true, "", NewTraceparent()); err == nil {
+		t.Fatal("empty x-scix-execution must be rejected")
+	}
+	if hits != 0 {
+		t.Fatalf("upstream was called %d time(s) without an execution header", hits)
 	}
 }
 

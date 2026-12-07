@@ -143,6 +143,13 @@ func (s *Server) routes() {
 			r.Post("/diff", s.handleReconDiff)
 		})
 
+		// Desktop client compatibility: which verified profile is active, and a
+		// read-only probe for a newer upstream build.
+		r.Route("/desktop", func(r chi.Router) {
+			routeGet(r, "/version", s.handleGetDesktopVersion)
+			r.Post("/check-update", s.handleCheckDesktopUpdate)
+		})
+
 		// Admin OpenAI Gateway, Routing Pool, Analytics & 7-Day Session Binding endpoints
 		r.Route("/gateway", func(r chi.Router) {
 			routeGet(r, "/status", s.handleGatewayStatus)

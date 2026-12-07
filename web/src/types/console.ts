@@ -295,6 +295,7 @@ export interface OverviewResponse {
   promptStats: PromptStats
   pdfStats: { cached: number; custom: number }
   reconDir: string
+  desktop?: DesktopSettingsView
   logs: RunLogItem[]
 }
 
@@ -420,6 +421,12 @@ export interface GatewayRecentRequest {
 export interface GatewayStatusResponse {
   ok: boolean
   bohriumLoggedIn: boolean
+  desktopProfile?: {
+    version: string
+    label?: string
+    modelCatalogTag: string
+    runtimeValue?: string
+  }
   config: GatewayConfigView
   pool: {
     pooled: PoolMemberView[]
@@ -452,6 +459,7 @@ export interface SettingsPayload {
   taskDelaySec: number
   cancelAfterMs: number
   reconDir?: string
+  desktop?: DesktopSettingsView
   schedule: {
     enabled: boolean
     timeHHMM: string
@@ -460,6 +468,59 @@ export interface SettingsPayload {
     autoClaim: boolean
     autoRefresh: boolean
   }
+}
+
+/** One desktop client build an operator may activate. */
+export interface DesktopProfileOption {
+  version: string
+  label: string
+  status: string
+  selectable: boolean
+  isDefault: boolean
+  modelCatalogTag: string
+  notes?: string
+}
+
+/** The identifiers the active profile emits on every desktop request. */
+export interface DesktopActiveProfile {
+  version: string
+  label: string
+  modelCatalogTag: string
+  runtimeHeader: string
+  runtimeValue: string
+  executionVersion: number
+  executionScenario: string
+  loginChannel: string
+  serviceVersion: string
+}
+
+/** The read-only outcome of the upstream desktop version probe. */
+export interface DesktopUpdateStatus {
+  checkedAt?: string
+  probeVersion?: string
+  activeVersion?: string
+  defaultVerifiedVersion?: string
+  source?: string
+  status?: string
+  latestVersion?: string
+  updateAvailable?: boolean
+  selectable?: boolean
+  minimumSupportedVersion?: string
+  dropList?: string[]
+  activeDeprecated?: boolean
+  pubDate?: string
+  notes?: string
+  error?: string
+}
+
+export interface DesktopSettingsView {
+  selectedVersion: string
+  effectiveVersion: string
+  defaultVersion: string
+  envOverridden: boolean
+  activeProfile: DesktopActiveProfile
+  profiles: DesktopProfileOption[]
+  upstream?: DesktopUpdateStatus | null
 }
 
 export interface ReconStatusResponse {

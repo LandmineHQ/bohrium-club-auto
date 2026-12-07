@@ -1,8 +1,8 @@
 package openai_test
 
 import (
-	"context"
-	"io"
+	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -16,10 +16,19 @@ import (
 // console can separate an upstream stall from a caller that hung up. Without it the
 // three marks could be computed and then dropped by the recorder.
 //
-// The caller is cancelled only after the upstream stub has received the request, so
+// The caller is aborted only after the upstream stub has received the request, so
 // the attribution under test is never racy: a fixed client timeout would sometimes
 // fire before the gateway even called upstream, and the row would correctly report a
 // gateway-side cause instead.
+//
+// The abort is a TCP RST (SetLinger(0) then Close) rather than cancelling an
+// http.Client request context. Cancelling a transport context only closes the
+// client's local socket; on loopback the resulting FIN can sit behind data the
+// server's kernel has already buffered, so the server may keep writing successfully
+// for longer than the keepalive interval and never observe the hang-up. A RST makes
+// the next server-side read or write fail deterministically, which is the condition
+// this test is meant to pin down: "the caller is gone, and the gateway must record
+// why it stopped waiting".
 //
 // The delay-cause value is asserted as a literal because this is the external test
 // package; it is the persisted vocabulary the dashboard reads.
@@ -38,35 +47,38 @@ func TestClientDisconnectRecordsTimingSplit(t *testing.T) {
 		}
 	})
 
-	cancelCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	req, _ := http.NewRequestWithContext(cancelCtx, http.MethodPost, gwSrv.URL+"/v1/chat/completions",
-		strings.NewReader(`{"model":"dsflash-high","stream":false,"messages":[{"role":"user","content":"timing split"}]}`))
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Content-Type", "application/json")
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		// A dedicated client keeps this test independent of any connection a
-		// previous run left half-open in the shared default pool, and no keep-alive
-		// means the cancelled request cannot be silently retried.
-		client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
-		if resp, err := client.Do(req); err == nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-		}
-	}()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(gwSrv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial gateway: %v", err)
+	}
+	body := `{"model":"dsflash-high","stream":false,"messages":[{"role":"user","content":"timing split"}]}`
+	reqText := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\n"+
+		"Host: %s\r\n"+
+		"Authorization: Bearer %s\r\n"+
+		"Content-Type: application/json\r\n"+
+		"Content-Length: %d\r\n"+
+		"Connection: close\r\n\r\n%s",
+		strings.TrimPrefix(gwSrv.URL, "http://"), apiKey, len(body), body)
+	if _, err := conn.Write([]byte(reqText)); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write request: %v", err)
+	}
 
 	select {
 	case <-upstreamReached:
 	case <-time.After(asyncSettleBudget):
+		_ = conn.Close()
 		t.Fatal("the gateway never called the upstream stub")
 	}
-	cancel()
-	<-done
 
-	// Match the row written for THIS request. The caller cancels before any byte
+	// Abort with a RST so the gateway's next read or write observes the hang-up
+	// instead of a FIN that the kernel can hide behind buffered writes.
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetLinger(0)
+	}
+	_ = conn.Close()
+
+	// Match the row written for THIS request. The caller aborts before any byte
 	// arrives, so it cannot read X-Request-Id off the response; the row is instead
 	// identified by the split only a request that reached the handler carries.
 	var row *store.GatewayUsageRecord

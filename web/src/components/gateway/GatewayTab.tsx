@@ -452,6 +452,8 @@ export function GatewayTab({ data, onRefresh, onRefreshAll }: GatewayTabProps) {
         selectedAccountId={pgAccountId}
         modelEnabled={cfg?.modelEnabled}
         modelAliases={cfg?.modelAliases}
+        modelCatalogTag={data?.desktopProfile?.modelCatalogTag}
+        desktopLabel={data?.desktopProfile?.label}
         onRefreshCatalog={onRefresh}
         onToggleModel={handleToggleModel}
         onSetModelAlias={handleSetModelAlias}

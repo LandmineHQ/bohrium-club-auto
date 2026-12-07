@@ -87,7 +87,10 @@ func (p *photonTracker) pollDue() {
 			delete(p.pending, id)
 			continue
 		}
-		if now.After(item.Deadline) {
+		// A zero deadline is an unarmed row: its settlement window has not opened
+		// yet because rounds/finish has not been acknowledged, so it stays pollable
+		// and never counts as expired.
+		if !item.Deadline.IsZero() && now.After(item.Deadline) {
 			if item.PricedOnly {
 				if now.Before(item.NextAt) {
 					item.Done = true
@@ -122,8 +125,9 @@ func (p *photonTracker) pollDue() {
 			continue
 		}
 		client := p.mgr.ForAccount(batch.accountID)
-		for start := 0; start < len(batch.items); start += bohrium.SciXBillingMaxBatch {
-			end := min(start+bohrium.SciXBillingMaxBatch, len(batch.items))
+		batchSize := client.ActiveDesktopProfile().BillingBatchSize()
+		for start := 0; start < len(batch.items); start += batchSize {
+			end := min(start+batchSize, len(batch.items))
 			chunk := batch.items[start:end]
 			runIDs := make([]string, 0, len(chunk))
 			for _, item := range chunk {
@@ -238,7 +242,9 @@ func (p *photonTracker) scheduleRetryWith(items []*photonPending, now time.Time,
 		settled = p.finalRoundLookup(items, now)
 	}
 	for _, item := range items {
-		if now.After(item.Deadline) {
+		// An unarmed row has not finished its round yet; expiring it here would
+		// settle a tool round that upstream is still holding open.
+		if !item.Deadline.IsZero() && now.After(item.Deadline) {
 			if item.PricedOnly {
 				p.dropPending(item)
 				continue
@@ -308,7 +314,7 @@ func (p *photonTracker) finalRoundLookup(items []*photonPending, now time.Time) 
 	baseCtx := pollContext(p.ctx)
 	byAccount := make(map[string][]string)
 	for _, item := range items {
-		if item == nil || item.PricedOnly || item.AccountID == "" || !now.After(item.Deadline) {
+		if item == nil || item.PricedOnly || item.AccountID == "" || item.Deadline.IsZero() || !now.After(item.Deadline) {
 			continue
 		}
 		runID := strings.TrimSpace(item.RunID)
@@ -327,8 +333,9 @@ func (p *photonTracker) finalRoundLookup(items []*photonPending, now time.Time) 
 		if client == nil {
 			continue
 		}
-		for start := 0; start < len(runIDs); start += bohrium.SciXBillingMaxBatch {
-			end := min(start+bohrium.SciXBillingMaxBatch, len(runIDs))
+		batchSize := client.ActiveDesktopProfile().BillingBatchSize()
+		for start := 0; start < len(runIDs); start += batchSize {
+			end := min(start+batchSize, len(runIDs))
 			ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
 			rounds, err := client.GetSciXBillingRounds(ctx, runIDs[start:end])
 			cancel()

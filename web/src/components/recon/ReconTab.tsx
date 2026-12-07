@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import {
+  AlertBox,
   Table,
   TableBody,
   TableCell,
@@ -13,16 +14,19 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import type { ReconDiffData, ReconStatusResponse } from "@/types/console"
+import type { DesktopSettingsView, ReconDiffData, ReconStatusResponse } from "@/types/console"
 
 interface ReconTabProps {
   status: ReconStatusResponse | null
   onRefresh: () => Promise<void>
+  desktop?: DesktopSettingsView
+  onDesktopChecked?: () => Promise<void>
 }
 
-export function ReconTab({ status, onRefresh }: ReconTabProps) {
+export function ReconTab({ status, onRefresh, desktop, onDesktopChecked }: ReconTabProps) {
   const [pulling, setPulling] = useState(false)
   const [diffing, setDiffing] = useState(false)
+  const [checkingDesktop, setCheckingDesktop] = useState(false)
   const [diff, setDiff] = useState<ReconDiffData | null>(null)
 
   async function handlePull() {
@@ -55,6 +59,30 @@ export function ReconTab({ status, onRefresh }: ReconTabProps) {
   }
 
   const markers = status?.markers || {}
+  const desktopUpstream = desktop?.upstream
+
+  async function handleCheckDesktop() {
+    setCheckingDesktop(true)
+    try {
+      const res = await apiRequest<{ result?: { latestVersion?: string; updateAvailable?: boolean } }>(
+        "/api/desktop/check-update",
+        { method: "POST" }
+      )
+      if (res.result?.updateAvailable && res.result.latestVersion) {
+        toast.warning(`上游已发布桌面客户端 ${res.result.latestVersion}，尚未核验`)
+      } else {
+        toast.success(res.result?.latestVersion ? `上游最新 ${res.result.latestVersion}` : "版本检测完成")
+      }
+      await onDesktopChecked?.()
+    } catch (err) {
+      toast.error("桌面客户端版本检测失败: " + (err instanceof Error ? err.message : ""))
+      // The failed probe is persisted with its error and checkedAt; refresh so the
+      // desktop card reports it instead of still looking never-checked.
+      await onDesktopChecked?.()
+    } finally {
+      setCheckingDesktop(false)
+    }
+  }
   const diffRows: Array<{ kind: string; variant: "err" | "info" | "warn" | "muted"; text: string }> =
     diff
       ? [
@@ -78,8 +106,9 @@ export function ReconTab({ status, onRefresh }: ReconTabProps) {
       : []
 
   return (
-    <Card>
-      <CardHeader>
+    <div className="space-y-5">
+      <Card>
+        <CardHeader>
         <div>
           <CardTitle>前端 Recon 快照与漂移检测</CardTitle>
           <CardDescription>
@@ -162,7 +191,77 @@ export function ReconTab({ status, onRefresh }: ReconTabProps) {
             )}
           </div>
         )}
-      </CardContent>
-    </Card>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <div>
+            <CardTitle>桌面客户端版本漂移检测</CardTitle>
+            <CardDescription>
+              只读取上游版本清单，判断当前复现的桌面客户端版本是否已被新版本取代；新版本需本地核验后方可选择。
+            </CardDescription>
+          </div>
+          <Button variant="outline" size="sm" disabled={checkingDesktop} onClick={handleCheckDesktop}>
+            {checkingDesktop ? "检测中..." : "检查客户端更新"}
+          </Button>
+        </CardHeader>
+
+        <CardContent className="space-y-3 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-muted-foreground">当前兼容版本</span>
+            <Badge variant="mono">{desktop?.effectiveVersion || "--"}</Badge>
+            {desktop?.activeProfile?.modelCatalogTag ? (
+              <Badge variant="mono">tag: {desktop.activeProfile.modelCatalogTag}</Badge>
+            ) : null}
+          </div>
+
+          {!desktopUpstream ? (
+            <div className="text-muted-foreground">
+              尚无检测记录。后台每 6 小时自动检测一次，也可点击右上角立即检测。
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                {desktopUpstream.status === "up_to_date" ? <Badge variant="ok">已是最新</Badge> : null}
+                {desktopUpstream.status === "update_available" ? (
+                  <Badge variant="warn">未核验新版本</Badge>
+                ) : null}
+                {desktopUpstream.status === "verified_newer_available" ? (
+                  <Badge variant="info">已核验新版本可切换</Badge>
+                ) : null}
+                {desktopUpstream.status === "error" ? <Badge variant="err">检测失败</Badge> : null}
+                <span className="text-muted-foreground tabular-nums">
+                  上游最新 <strong>{desktopUpstream.latestVersion || "--"}</strong> · 来源{" "}
+                  {desktopUpstream.source || "--"} · 检测于 {formatTime(desktopUpstream.checkedAt)}
+                </span>
+              </div>
+
+              {desktopUpstream.updateAvailable ? (
+                <AlertBox variant="warn">
+                  上游已发布 <code>{desktopUpstream.latestVersion}</code>，但本地尚未核验其接口契约，因此不可选择。需按{" "}
+                  <code>docs/UPSTREAM-CONTRACTS.md</code> 逐项核对，并在{" "}
+                  <code>internal/desktopcompat/data/profiles.json</code> 登记后才能启用。
+                </AlertBox>
+              ) : null}
+
+              {desktopUpstream.activeDeprecated ? (
+                <AlertBox variant="err">
+                  当前版本 <code>{desktopUpstream.activeVersion}</code> 已被上游弃用
+                  {desktopUpstream.minimumSupportedVersion
+                    ? `（最低支持 ${desktopUpstream.minimumSupportedVersion}）`
+                    : ""}
+                  ，请尽快核验并切换。
+                </AlertBox>
+              ) : null}
+
+              {desktopUpstream.error ? (
+                <div className="text-[11px] text-red-600 dark:text-red-400">{desktopUpstream.error}</div>
+              ) : null}
+            </>
+          )}
+        </CardContent>
+      </Card>
+    </div>
   )
 }

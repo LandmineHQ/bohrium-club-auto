@@ -291,7 +291,11 @@ func (p *photonTracker) Track(entry RequestLogEntry) {
 		SkipMirror:       !mirrorEligibleRun(entry),
 		EnqueuedAt:       now,
 		NextAt:           now,
-		Deadline:         now.Add(photonDeadline),
+		// The five-minute settlement window opens only once rounds/finish has been
+		// acknowledged: a tool round legitimately stays open for its continuation,
+		// so measuring the window from request completion would expire it early.
+		// A zero deadline marks a row that is still waiting to be armed.
+		Deadline: time.Time{},
 	}
 	p.mu.Lock()
 	select {

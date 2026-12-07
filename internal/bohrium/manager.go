@@ -8,6 +8,7 @@ import (
 
 	"bohrium-club-auto/internal/chromehttp"
 	"bohrium-club-auto/internal/config"
+	"bohrium-club-auto/internal/desktopcompat"
 	"bohrium-club-auto/internal/store"
 )
 
@@ -69,8 +70,48 @@ func (m *Manager) SetEndpoints(ep Endpoints) {
 	if ep.SigmaLLMBase != "" {
 		m.endpoints.SigmaLLMBase = strings.TrimRight(ep.SigmaLLMBase, "/")
 	}
+	if ep.CDNBase != "" {
+		m.endpoints.CDNBase = strings.TrimRight(ep.CDNBase, "/")
+	}
 	for _, cli := range m.clients {
 		cli.SetEndpoints(m.endpoints)
+	}
+}
+
+// Endpoints returns a copy of the base URLs shared by every per-account client.
+func (m *Manager) Endpoints() Endpoints {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.endpoints
+}
+
+// ActiveDesktopProfile resolves the desktop client profile in force for every
+// account. The version is a global setting, so all clients share one profile.
+func (m *Manager) ActiveDesktopProfile() desktopcompat.Profile {
+	if m == nil || m.cfg == nil {
+		return desktopcompat.DefaultProfile()
+	}
+	return desktopcompat.ResolveOrDefault(m.cfg.Get().DesktopVersion)
+}
+
+// InvalidateSciXCatalogCaches drops every cached SciX model catalog. A version
+// switch can change the catalog tag, and a catalog keyed by the previous tag must
+// never be served under the new one.
+func (m *Manager) InvalidateSciXCatalogCaches() {
+	if m == nil {
+		return
+	}
+	if m.sharedCatalog != nil {
+		m.sharedCatalog.Clear()
+	}
+	m.mu.RLock()
+	clients := make([]*Client, 0, len(m.clients))
+	for _, cli := range m.clients {
+		clients = append(clients, cli)
+	}
+	m.mu.RUnlock()
+	for _, cli := range clients {
+		cli.clearCatalogCache()
 	}
 }
 

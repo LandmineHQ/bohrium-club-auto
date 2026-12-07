@@ -37,6 +37,8 @@ interface ModelsCatalogTableProps {
   selectedAccountId: string
   modelEnabled?: Record<string, boolean>
   modelAliases?: Record<string, string> | null
+  modelCatalogTag?: string
+  desktopLabel?: string
   onRefreshCatalog: () => Promise<void>
   onToggleModel: (modelId: string, enabled: boolean) => Promise<void>
   onSetModelAlias: (modelId: string, alias: string) => Promise<void>
@@ -65,6 +67,8 @@ export function ModelsCatalogTable({
   selectedAccountId,
   modelEnabled,
   modelAliases,
+  modelCatalogTag,
+  desktopLabel,
   onRefreshCatalog,
   onToggleModel,
   onSetModelAlias,
@@ -159,7 +163,10 @@ export function ModelsCatalogTable({
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <CardTitle>Bohrium SciX 模型目录</CardTitle>
-            <Badge variant="mono">shrimp-brain-v2</Badge>
+            {/* The catalog tag comes from the active desktop profile: a version
+                switch changes the model set upstream resolves. */}
+            <Badge variant="mono">{modelCatalogTag || "--"}</Badge>
+            {desktopLabel ? <Badge variant="muted">{desktopLabel}</Badge> : null}
           </div>
           <CardDescription>
             实时同步 Bohrium 客户端模型列表；勾选的模型将通过标准 OpenAI <code>/v1/models</code>{" "}

@@ -15,8 +15,7 @@ import (
 // surface: it polls client-activity, activate_application_status and info, and
 // never posts a claim. The trial membership is granted upstream when the client
 // activates, so club-auto reports state only and must not invent a claim call.
-const scixMembershipPathPrefix = "/bohrapi/v1/sigma-search/api/v1/scix/membership"
-
+// The three paths are built by the active desktop profile (membershipPathPrefix).
 const (
 	// clientBenefitReadTimeout bounds each membership read on its own so one slow
 	// endpoint cannot starve the others or the dashboard's overview budget.
@@ -40,12 +39,12 @@ type MembershipInfo struct {
 // reported upstream: whether the account is still eligible for the trial
 // membership and whether it has already been granted.
 type ClientLoginBenefitStatus struct {
-	PersonalAccount         bool            `json:"personalAccount"`
-	WithinActivityPeriod    bool            `json:"withinActivityPeriod"`
-	FirstLogin              bool            `json:"firstLogin"`
-	HasOldActivityLogin     bool            `json:"hasOldActivityLogin"`
-	BenefitReceived         bool            `json:"benefitReceived"`
-	TrialMembershipReceived bool            `json:"trialMembershipReceived"`
+	PersonalAccount         bool `json:"personalAccount"`
+	WithinActivityPeriod    bool `json:"withinActivityPeriod"`
+	FirstLogin              bool `json:"firstLogin"`
+	HasOldActivityLogin     bool `json:"hasOldActivityLogin"`
+	BenefitReceived         bool `json:"benefitReceived"`
+	TrialMembershipReceived bool `json:"trialMembershipReceived"`
 	// GrantStateKnown is false when the activation read failed or omitted the
 	// grant flag, so the UI can say "unknown" instead of guessing "not granted".
 	GrantStateKnown bool            `json:"grantStateKnown"`
@@ -72,7 +71,7 @@ func (c *Client) GetClientLoginBenefitStatus(ctx context.Context) (*ClientLoginB
 	}
 
 	q := url.Values{}
-	q.Set("channel", DesktopLoginChannel)
+	q.Set("channel", c.ActiveDesktopProfile().Protocol.LoginChannel)
 	activityCtx, cancelActivity := context.WithTimeout(ctx, clientBenefitReadTimeout)
 	activity, err := c.getScixMembership(activityCtx, "/client-activity", q, auth.Token)
 	cancelActivity()
@@ -192,10 +191,7 @@ func (c *Client) PeekClientLoginBenefitStatus(ctx context.Context) (*ClientLogin
 // getScixMembership performs one GET against the SciX membership surface and
 // returns the `data` object, failing on transport errors and non-zero `code`.
 func (c *Client) getScixMembership(ctx context.Context, suffix string, q url.Values, token string) (map[string]any, error) {
-	u := c.endpoints.WWWBase + scixMembershipPathPrefix + suffix
-	if len(q) > 0 {
-		u += "?" + q.Encode()
-	}
+	u := c.ActiveDesktopProfile().MembershipURL(c.endpoints.WWWBase, suffix, q)
 	headers := map[string]string{
 		"Authorization": "Bearer " + token,
 		"Accept":        "application/json",
