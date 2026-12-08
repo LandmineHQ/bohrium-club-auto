@@ -65,7 +65,7 @@ go-check ──┘
 发布规则：
 
 - **手动版本**：任意合法 Docker tag（以字母/数字/`_` 开头，仅含字母、数字、`.`、`_`、`-`，最长 128）；自动触发仅 `v*`，也仅这类 tag 自动发布。手动发布必须同时填写已成功 `ci` run 的 `ci_run_id`。
-- **GitHub Release**：默认直接发布，不经过 draft；手动可勾选 pre-release，自动触发按 tag 是否含 `-` 判断。已存在 Release 时直接失败，不覆盖或改附件。
+- **GitHub Release**：默认直接发布，不经过 draft；自动与手动默认都是正式 Release，tag 含 `-`（如 `v0.0.1-beta31`）也不会自动标记 pre-release，只有手动勾选 `prerelease` 才标记。已存在 Release 时直接失败，不覆盖或改附件。
 - **GHCR**：`also_latest` 默认勾选。版本 tag 不可覆盖（已存在则失败）；`latest` 是滚动标签，显式勾选时允许覆盖。版本 tag 的查询通过 GHCR Registry manifest 状态区分 `200`/`404`，其他状态一律失败。
 - **并发防错**：在下载与创建 Release/推送镜像前重新检查已存在状态，避免同时启动的另一发布抢先创建。
 

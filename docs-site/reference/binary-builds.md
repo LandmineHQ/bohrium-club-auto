@@ -49,7 +49,7 @@ npm run dev --prefix web
 - `ci.yml` 不监听 tag：所有 `main` push 都会构建并保留 90 天产物，`v*` tag 只在发布阶段被处理。
 - 发布只接受已存在的 tag；手动输入版本时也必须是 git tag。tag（包括 annotated tag）解析为最终 commit，该 commit 必须有成功的 `ci` main push run，且 run 的 workflow、路径、`push` 事件、`head_branch=main` 与完整 `head_sha` 全部匹配。
 - 自动发布只做一次定点查询，不轮询、不等待：该 commit 尚无成功 CI 时立即失败，待 CI 完成后再推 tag 或手动按 run id 发布。手动发布必须填写该 commit 已成功 `ci` run 的 `ci_run_id`，同样不寻找替代 run。
-- GitHub Release 直接发布，不经过 draft；手动可标记 pre-release，自动触发按 tag 是否含 `-` 判断。
+- GitHub Release 直接发布，不经过 draft；自动与手动默认都是正式 Release，tag 含 `-`（如 `v0.0.1-beta31`）不会自动标记 pre-release，只有手动勾选才标记。
 - GHCR 的版本 tag 不可覆盖，已存在则失败；`latest` 默认勾选，允许滚动覆盖。版本 tag 的存在性通过 GHCR Registry manifest 的 `200`/`404` 区分，其他状态 fail closed。
 
 ## 3. 支持平台

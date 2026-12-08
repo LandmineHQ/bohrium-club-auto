@@ -19,7 +19,7 @@ on:
         required: true
         type: string
       prerelease:
-        description: "标记为 pre-release"
+        description: "标记为 pre-release（默认关闭，即直接 Release）"
         required: false
         default: false
         type: boolean
@@ -54,7 +54,10 @@ jobs:
           set -euo pipefail
           if [[ "${EVENT_NAME}" == "push" ]]; then
             VERSION="${REF_NAME}"
-            if [[ "${VERSION}" == *-* ]]; then PRERELEASE=true; else PRERELEASE=false; fi
+            # Every tag publishes a normal Release by default; a hyphen
+            # (beta/rc) never implies pre-release. Marking one is an explicit
+            # manual choice.
+            PRERELEASE=false
           else
             VERSION="${INPUT_VERSION}"
             PRERELEASE="${INPUT_PRERELEASE}"
