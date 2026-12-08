@@ -211,7 +211,10 @@ jobs:
           BOHRIUM_HOST=127.0.0.1 BOHRIUM_PORT=18788 BOHRIUM_DATA_DIR="$TMPDATA" BOHRIUM_ADMIN_PASSWORD="ci-smoke-password" \
             "${{ matrix.binary }}" serve &
           PID=$!
-          trap 'kill $PID 2>/dev/null || true; rm -rf "$TMPDATA"' EXIT
+          # Windows keeps the SQLite files locked briefly after the process is
+          # killed; a failed cleanup must not turn a passed smoke test into a job
+          # failure, so stop the server, wait for it, then clean up best effort.
+          trap 'kill $PID 2>/dev/null || true; wait $PID 2>/dev/null || true; sleep 1; rm -rf "$TMPDATA" 2>/dev/null || true' EXIT
 
           ok=0
           for i in $(seq 1 30); do
