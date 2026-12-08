@@ -3,11 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"bohrium-club-auto/internal/bohrium"
+	"bohrium-club-auto/internal/deviceprofile"
 	"bohrium-club-auto/internal/scheduler"
 	"bohrium-club-auto/internal/store"
 )
@@ -22,6 +24,10 @@ type AccountSummaryView struct {
 	ExpiresInSec     int64                          `json:"expiresInSec"`
 	ActiveBindings   int                            `json:"activeBindings"`
 	Schedule         *scheduler.AccountScheduleInfo `json:"schedule,omitempty"`
+	// BalanceEstimated reports that EffectiveBalance reflects settlement-driven
+	// local accounting; the personal/org fields remain the last live snapshot.
+	BalanceEstimated   bool      `json:"balanceEstimated"`
+	BalanceEstimatedAt time.Time `json:"balanceEstimatedAt,omitempty"`
 }
 
 func (s *Server) buildAccountViews() ([]AccountSummaryView, map[string]any) {
@@ -83,14 +89,16 @@ func (s *Server) buildAccountViews() ([]AccountSummaryView, map[string]any) {
 		}
 
 		views = append(views, AccountSummaryView{
-			Account:          red,
-			DisplayName:      acc.DisplayName(),
-			EffectiveBalance: acc.EffectiveBalance(),
-			WeightPercent:    weightByID[acc.ID],
-			HealthyForPool:   healthy,
-			ExpiresInSec:     expSec,
-			ActiveBindings:   bc,
-			Schedule:         schedPtr,
+			Account:            red,
+			DisplayName:        acc.DisplayName(),
+			EffectiveBalance:   acc.EffectiveBalance(),
+			WeightPercent:      weightByID[acc.ID],
+			HealthyForPool:     healthy,
+			ExpiresInSec:       expSec,
+			ActiveBindings:     bc,
+			Schedule:           schedPtr,
+			BalanceEstimated:   acc.BalanceIsEstimate(),
+			BalanceEstimatedAt: acc.BalanceEstimatedAt,
 		})
 	}
 
@@ -208,14 +216,6 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	// If newly enabled in pool and balance hasn't been fetched yet, refresh in background.
-	if body.PoolEnabled != nil && *body.PoolEnabled && updated.BalanceUpdatedAt.IsZero() {
-		go func(accID string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			_, _ = s.mgr.RefreshAccountBalance(ctx, accID)
-		}(updated.ID)
-	}
 	views, summary := s.buildAccountViews()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
@@ -285,32 +285,6 @@ func (s *Server) handleAccountRefreshBalance(w http.ResponseWriter, r *http.Requ
 		"assets":   assets,
 		"accounts": views,
 		"summary":  summary,
-	})
-}
-
-func (s *Server) handleRefreshAllBalances(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
-	defer cancel()
-	accounts, _ := s.store.ListAccounts()
-	refreshed := 0
-	errs := make([]string, 0)
-	for _, acc := range accounts {
-		if strings.TrimSpace(acc.Token) == "" {
-			continue
-		}
-		if _, err := s.mgr.RefreshAccountBalance(ctx, acc.ID); err != nil {
-			errs = append(errs, acc.DisplayName()+": "+err.Error())
-		} else {
-			refreshed++
-		}
-	}
-	views, summary := s.buildAccountViews()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"refreshed": refreshed,
-		"errors":    errs,
-		"accounts":  views,
-		"summary":   summary,
 	})
 }
 
@@ -438,10 +412,7 @@ func (s *Server) handleGetTaskJob(w http.ResponseWriter, r *http.Request) {
 func (s *Server) finalizeLoginResponse(ctx context.Context, w http.ResponseWriter, scope *store.LoginScope) {
 	acc, isNew := scope.Result()
 	if acc != nil {
-		// Fetch initial photon balance quickly so newly added account displays balance right away.
-		balCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		_, _ = s.mgr.RefreshAccountBalance(balCtx, acc.ID)
-		cancel()
+		// Read the SQLite snapshot only: balances are refreshed on explicit operator request.
 		if fresh, ok, _ := s.store.GetAccount(acc.ID); ok && fresh != nil {
 			acc = fresh
 		}
@@ -478,4 +449,105 @@ func (s *Server) handleAccountClientLoginBenefitStatus(w http.ResponseWriter, r 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": st})
+}
+
+// decodeDeviceProfileBody reads an operator-supplied device profile. Unknown
+// fields are rejected so a stale console cannot silently drop a value it thinks
+// it saved, and trailing data is rejected so two concatenated bodies cannot be
+// read as one account update.
+func decodeDeviceProfileBody(w http.ResponseWriter, r *http.Request) (deviceprofile.Profile, bool) {
+	var body deviceprofile.Profile
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效的设备档案请求"})
+		return deviceprofile.Profile{}, false
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效的设备档案请求"})
+		return deviceprofile.Profile{}, false
+	}
+	body = body.Normalize()
+	if err := body.Validate(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return deviceprofile.Profile{}, false
+	}
+	return body, true
+}
+
+func (s *Server) handleAccountUpdateDeviceProfile(w http.ResponseWriter, r *http.Request) {
+	id := pathParam(r, "id")
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "未指定账号"})
+		return
+	}
+	body, ok := decodeDeviceProfileBody(w, r)
+	if !ok {
+		return
+	}
+	current, found, err := s.store.DeviceProfileForAccount(id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "读取账号设备档案失败"})
+		return
+	}
+	if !found {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "账号不存在: " + id})
+		return
+	}
+	// Introducing a new User-Agent requires an identity the reviewed catalog
+	// offers; keeping the stored one does not. That distinction lets an operator
+	// adjust geometry while the official index is unreachable, and it stops a
+	// direct API call from storing a UA the console could never have offered.
+	if body.UserAgent != current.UserAgent {
+		catalog, catalogOK := s.currentChromeCatalog(r.Context())
+		if !catalogOK || !catalog.ContainsUserAgent(body.UserAgent) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": "该 User-Agent 不在可选的 Chrome 版本目录中；请从控制台提供的 Windows/macOS 选项中选择",
+			})
+			return
+		}
+	}
+	updated, err := s.store.UpdateAccountDeviceProfile(id, body)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	// The cached client still carries the old User-Agent and login device blob,
+	// so the next request must rebuild it. Only this account's client is dropped.
+	s.mgr.InvalidateAccountClient(id)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"account": updated.Redacted(),
+	})
+}
+
+// handleAccountRandomizeDeviceProfile returns a random candidate profile without
+// persisting it. Applying it is a separate, explicit save: the console writes the
+// candidate into its draft, and only a successful PUT changes the account. This
+// keeps "press the dice" from silently changing a live fingerprint.
+func (s *Server) handleAccountRandomizeDeviceProfile(w http.ResponseWriter, r *http.Request) {
+	id := pathParam(r, "id")
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "未指定账号"})
+		return
+	}
+	if _, found, err := s.store.DeviceProfileForAccount(id); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "读取账号设备档案失败"})
+		return
+	} else if !found {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "账号不存在: " + id})
+		return
+	}
+	candidate, err := deviceprofile.Random()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "无法生成随机设备档案"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"profile":      candidate,
+		"persisted":    false,
+		"requiresSave": true,
+	})
 }

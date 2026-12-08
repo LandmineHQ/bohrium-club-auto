@@ -1,8 +1,9 @@
 import { useState, type DragEvent } from "react"
 import { toast } from "sonner"
-import { ArrowLeft, ArrowRight, GripVertical, RefreshCw } from "lucide-react"
+import { ArrowLeft, ArrowRight, GripVertical } from "lucide-react"
 import { apiRequest } from "@/lib/api"
 import { cn, formatNum } from "@/lib/utils"
+import { hasBalanceSnapshot } from "@/lib/balanceState"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -12,19 +13,25 @@ import type { AccountSummaryView, PoolMemberView } from "@/types/console"
 interface PoolBoardProps {
   candidates: AccountSummaryView[]
   pooled: PoolMemberView[]
+  /** False until the local account snapshot arrives; unresolved is not the same as empty. */
+  accountsLoaded: boolean
   totalEffectiveBalance: number
   onChanged: () => Promise<void>
+  /** Queries live photons for exactly one account and merges the refreshed row. */
+  onRefreshBalance: (id: string) => Promise<void>
 }
 
 export function PoolBoard({
   candidates,
   pooled,
+  accountsLoaded,
   totalEffectiveBalance,
   onChanged,
+  onRefreshBalance,
 }: PoolBoardProps) {
   const [draggingId, setDraggingId] = useState("")
   const [overZone, setOverZone] = useState<"" | "candidates" | "pooled">("")
-  const [refreshing, setRefreshing] = useState(false)
+  const [busyBalanceId, setBusyBalanceId] = useState("")
 
   const currentPooledIDs = pooled.map((p) => p.accountId)
 
@@ -82,16 +89,15 @@ export function PoolBoard({
     await savePoolOrder(next)
   }
 
-  async function refreshPoolBalances() {
-    setRefreshing(true)
+  async function refreshOneBalance(accountId: string) {
+    setBusyBalanceId(accountId)
     try {
-      await apiRequest("/api/accounts/refresh-balances", { method: "POST" })
-      await onChanged()
-      toast.success("已刷新路由池余额与抽签权重")
+      await onRefreshBalance(accountId)
+      toast.success("已刷新该账号光子余额与抽签权重")
     } catch (err) {
       toast.error("刷新失败: " + (err instanceof Error ? err.message : ""))
     } finally {
-      setRefreshing(false)
+      setBusyBalanceId("")
     }
   }
 
@@ -105,13 +111,9 @@ export function PoolBoard({
           </div>
           <CardDescription>
             默认账号<strong>不会</strong>自动进入路由池，请将左侧候补账号<strong>拖入右侧路由池</strong>
-            （或点击移入按钮）。新会话按可用余额线性正比概率（<code>P ∝ 个人光子+组织余额</code>）抽签绑定至 SQLite（最长缓存 7 天，到期自动删除）；首包前遇 401/402 自动无感切换重绑。
+            （或点击移入按钮）。新会话按可用余额线性正比概率（<code>P ∝ 个人光子+组织余额</code>）抽签绑定至 SQLite（最长缓存 7 天，到期自动删除）；首包前遇 401/402 自动无感切换重绑。余额不会被后台轮询：已有实测快照的账号，在记录到 priced / settled 金额后按本地光子变动估算（标记为「估算」）；首次记录金额会开启一个固定的 3~10 分钟窗口，后续金额不推迟该窗口，到期只消费一次，其中 25% 概率对这一个账号重查一次实测余额，其余情况不发起任何余额请求。从未查询过余额的账号不会被主动查询。
           </CardDescription>
         </div>
-        <Button variant="outline" size="sm" disabled={refreshing} onClick={refreshPoolBalances}>
-          <RefreshCw className={cn("h-3.5 w-3.5", refreshing && "animate-spin")} />
-          刷新池余额与权重
-        </Button>
       </CardHeader>
 
       <div className="grid grid-cols-1 gap-4 p-5 lg:grid-cols-2">
@@ -137,7 +139,11 @@ export function PoolBoard({
           </div>
 
           <div className="flex-1 space-y-2 min-h-32">
-            {candidates.length === 0 ? (
+            {!accountsLoaded ? (
+              <div className="flex h-32 items-center justify-center rounded-md border border-dashed text-center text-xs text-muted-foreground px-4">
+                正在读取本地账号快照…
+              </div>
+            ) : candidates.length === 0 ? (
               <div className="flex h-32 items-center justify-center rounded-md border border-dashed text-center text-xs text-muted-foreground px-4">
                 无未入池候补账号（所有已登录账号均已入池，或尚未添加账号）
               </div>
@@ -158,16 +164,28 @@ export function PoolBoard({
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate text-xs font-semibold">{a.displayName}</span>
                       <Badge variant="mono" className="tabular-nums">
-                        {formatNum(a.effectiveBalance)} 光子
+                        {hasBalanceSnapshot(a)
+                          ? `${formatNum(a.effectiveBalance)} 光子${a.balanceEstimated ? "（估算）" : ""}`
+                          : "未查询"}
                       </Badge>
                     </div>
                     <div className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-muted-foreground tabular-nums">
                       <span>UID {a.userId}</span>
                       <span>
-                        个人 {formatNum(a.photonBalance)} + 组织 {formatNum(a.orgBalance)}
+                        {hasBalanceSnapshot(a)
+                          ? `个人 ${formatNum(a.photonBalance)} + 组织 ${formatNum(a.orgBalance)}`
+                          : "尚未查询余额，权重为 0"}
                       </span>
                     </div>
                   </div>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={busyBalanceId === a.id}
+                    onClick={() => refreshOneBalance(a.id)}
+                  >
+                    {busyBalanceId === a.id ? "查询中..." : "查余额"}
+                  </Button>
                   <Button
                     variant="outline"
                     size="xs"
@@ -206,13 +224,18 @@ export function PoolBoard({
           </div>
 
           <div className="flex-1 space-y-2 min-h-32">
-            {pooled.length === 0 ? (
+            {!accountsLoaded ? (
+              <div className="flex h-32 items-center justify-center rounded-md border border-dashed text-center text-xs text-muted-foreground px-4">
+                正在读取本地账号快照…
+              </div>
+            ) : pooled.length === 0 ? (
               <div className="flex h-32 items-center justify-center rounded-md border border-dashed text-center text-xs text-muted-foreground px-4">
                 当前路由池为空：请将左侧账号拖入此处（或点击「移入池」）后即可开始 OpenAI 加权路由
               </div>
             ) : (
               pooled.map((p) => {
                 const pct = Math.min(100, Math.max(0, Number(p.weightPercent || 0)))
+                const balanceKnown = hasBalanceSnapshot({ balanceUpdatedAt: p.balanceUpdatedAt })
                 return (
                   <div
                     key={p.accountId}
@@ -238,9 +261,15 @@ export function PoolBoard({
                       </div>
                       <div className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-muted-foreground tabular-nums">
                         <span>UID {p.userId}</span>
-                        <span>
-                          有效余额 <strong className="text-foreground">{formatNum(p.effectiveBalance)}</strong>
-                        </span>
+                        {balanceKnown ? (
+                          <span>
+                            有效余额{" "}
+                            <strong className="text-foreground">{formatNum(p.effectiveBalance)}</strong>
+                            {p.balanceEstimated && "（估算）"}
+                          </span>
+                        ) : (
+                          <span>未查询余额 · 权重 0%</span>
+                        )}
                         <span>绑定 {p.activeBindings || 0} 会话</span>
                       </div>
                       <div className="mt-2 flex items-center gap-2" title="新会话按余额加权命中概率">
@@ -250,6 +279,14 @@ export function PoolBoard({
                         </span>
                       </div>
                     </div>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={busyBalanceId === p.accountId}
+                      onClick={() => refreshOneBalance(p.accountId)}
+                    >
+                      {busyBalanceId === p.accountId ? "查询中..." : "查余额"}
+                    </Button>
                     <Button
                       variant="ghost"
                       size="xs"

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"bohrium-club-auto/internal/deviceprofile"
 )
 
 func (s *Store) initSchema() error {
@@ -40,12 +42,16 @@ CREATE TABLE IF NOT EXISTS accounts (
     org_balance        REAL NOT NULL DEFAULT 0,
     wallet_balance_cny REAL NOT NULL DEFAULT 0,
     balance_updated_at INTEGER NOT NULL DEFAULT 0,
+    effective_balance  REAL,
+    balance_estimated_at INTEGER NOT NULL DEFAULT 0,
+    balance_consumed   REAL NOT NULL DEFAULT 0,
     health_status      TEXT NOT NULL DEFAULT 'active',
     cooldown_until     INTEGER NOT NULL DEFAULT 0,
     last_error         TEXT NOT NULL DEFAULT '',
     last_scheduled_day TEXT NOT NULL DEFAULT '',
     last_run_at        INTEGER NOT NULL DEFAULT 0,
     last_run_summary   TEXT NOT NULL DEFAULT '',
+    device_profile_json TEXT NOT NULL DEFAULT '',
     created_at         INTEGER NOT NULL,
     updated_at         INTEGER NOT NULL
 );
@@ -190,11 +196,34 @@ CREATE TABLE IF NOT EXISTS gateway_photon_runs (
     PRIMARY KEY (api_key_id, run_id)
 );
 -- Billing identities outlive analytics rows, including explicit history clears.
+-- account_id locks the routing owner of a request so a settled bill can still be
+-- attributed to an account after the analytics row has been purged.
 CREATE TABLE IF NOT EXISTS gateway_photon_requests (
     request_id TEXT PRIMARY KEY,
     api_key_id TEXT NOT NULL,
     run_id     TEXT NOT NULL,
+    account_id TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL DEFAULT 0
+);
+-- Per-account observation of a billed round. The API-key ledger above keeps key
+-- quotas exact; this ledger keeps one account's rounds deduplicated even when two
+-- keys observe the same upstream run, so a balance estimate never double-charges.
+CREATE TABLE IF NOT EXISTS gateway_account_photon_runs (
+    account_id   TEXT NOT NULL,
+    run_id       TEXT NOT NULL,
+    request_id   TEXT NOT NULL DEFAULT '',
+    cost         REAL NOT NULL DEFAULT 0,
+    photon_state TEXT NOT NULL DEFAULT 'priced',
+    updated_at   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_id, run_id)
+);
+-- One fixed post-settlement balance-refresh window per account: the first real
+-- settlement arms a random 3-10 minute delay, later settlements only merge.
+CREATE TABLE IF NOT EXISTS account_balance_refresh (
+    account_id      TEXT PRIMARY KEY,
+    started_at      INTEGER NOT NULL DEFAULT 0,
+    due_at          INTEGER NOT NULL DEFAULT 0,
+    last_activity_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS gateway_key_photon_totals (
     api_key_id   TEXT PRIMARY KEY,
@@ -227,16 +256,114 @@ CREATE TABLE IF NOT EXISTS gateway_key_photon_totals (
 	if err := s.ensurePhotonLedgerColumns(); err != nil {
 		return fmt.Errorf("migrate gateway photon ledger columns: %w", err)
 	}
+	if err := s.ensurePhotonRequestAccountColumn(); err != nil {
+		return fmt.Errorf("migrate gateway photon request account column: %w", err)
+	}
 	if err := s.migrateGatewayPhotonAccounting(); err != nil {
 		return fmt.Errorf("migrate gateway photon accounting: %w", err)
 	}
 	if err := s.ensurePhotonLedgerColumns(); err != nil {
 		return fmt.Errorf("migrate gateway photon ledger columns: %w", err)
 	}
+	if err := s.ensurePhotonRequestAccountColumn(); err != nil {
+		return fmt.Errorf("migrate gateway photon request account column: %w", err)
+	}
 	if err := s.backfillPhotonLedgerTimestamps(); err != nil {
 		return fmt.Errorf("backfill gateway photon ledger timestamps: %w", err)
 	}
+	if err := s.ensureDeviceProfileColumn(s.legacyUserAgent); err != nil {
+		return fmt.Errorf("migrate accounts device profile: %w", err)
+	}
+	if err := s.ensureAccountBalanceEstimateColumns(); err != nil {
+		return fmt.Errorf("migrate accounts balance estimate: %w", err)
+	}
 	return nil
+}
+
+// ensureAccountBalanceEstimateColumns adds the local estimate that settlement
+// events maintain between live balance snapshots. photon_balance / org_balance /
+// balance_updated_at keep describing the last real upstream query, so an estimate
+// can never be mistaken for a fresh live reading.
+func (s *Store) ensureAccountBalanceEstimateColumns() error {
+	columns := []struct{ name, ddl string }{
+		{"effective_balance", "ALTER TABLE accounts ADD COLUMN effective_balance REAL"},
+		{"balance_estimated_at", "ALTER TABLE accounts ADD COLUMN balance_estimated_at INTEGER NOT NULL DEFAULT 0"},
+		{"balance_consumed", "ALTER TABLE accounts ADD COLUMN balance_consumed REAL NOT NULL DEFAULT 0"},
+	}
+	for _, col := range columns {
+		has, err := s.columnExists("accounts", col.name)
+		if err != nil {
+			return err
+		}
+		if has {
+			continue
+		}
+		if _, err := s.db.Exec(col.ddl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensurePhotonRequestAccountColumn adds the routing owner to a pre-existing
+// billing identity table. Without it, settlement that arrives after an analytics
+// clear could not be attributed to the account that actually spent the photons.
+func (s *Store) ensurePhotonRequestAccountColumn() error {
+	has, err := s.columnExists("gateway_photon_requests", "account_id")
+	if err != nil {
+		return err
+	}
+	if has {
+		return nil
+	}
+	_, err = s.db.Exec(`ALTER TABLE gateway_photon_requests ADD COLUMN account_id TEXT NOT NULL DEFAULT ''`)
+	return err
+}
+
+// columnExists reports whether table already has a column with the given name.
+func (s *Store) columnExists(table, column string) (bool, error) {
+	rows, err := s.db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// legacyDeviceUserAgent supplies the User-Agent that accounts created before
+// device profiles existed were already sending. The Store field is set at
+// construction so an operator's configured BOHRIUM_USER_AGENT keeps applying to
+// pre-existing rows instead of being replaced by a built-in value.
+func (s *Store) ensureDeviceProfileColumn(legacyUserAgent string) error {
+	has, err := s.columnExists("accounts", "device_profile_json")
+	if err != nil {
+		return err
+	}
+	if !has {
+		if _, err := s.db.Exec(`ALTER TABLE accounts ADD COLUMN device_profile_json TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	// Existing rows predate the feature: give them the profile they were already
+	// using, never a fresh random one, so an upgrade does not change a live
+	// account's fingerprint. New accounts receive their profile from the login
+	// path and are therefore never touched here.
+	legacy := deviceprofile.LegacyDefault(legacyUserAgent)
+	encoded, err := json.Marshal(legacy)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE accounts SET device_profile_json = ? WHERE device_profile_json = ''`, string(encoded))
+	return err
 }
 
 // migrateLegacyFiles performs a one-time lossless import of legacy data/state.json and data/responses.json.
@@ -262,7 +389,7 @@ func (s *Store) migrateLegacyFiles(dataDir string) error {
 			if strings.TrimSpace(legacy.Auth.Token) != "" {
 				// Preserve legacy gateway.storeId if available in data/config.json.
 				legacyStoreID := readLegacyStoreID(filepath.Join(dataDir, "config.json"))
-				acc, _, uErr := s.upsertAccountInternal(legacy.Auth, "", legacyStoreID)
+				acc, _, uErr := s.upsertAccountInternal(legacy.Auth, "", legacyStoreID, deviceprofile.Profile{})
 				if uErr == nil && acc != nil {
 					migratedAccID = acc.ID
 					if legacy.LastScheduledDay != "" || !legacy.LastRunAt.IsZero() {

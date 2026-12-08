@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"bohrium-club-auto/internal/bohrium"
+	"bohrium-club-auto/internal/deviceprofile"
 )
 
 const weChatBindingTTL = 10 * time.Minute
@@ -92,6 +93,30 @@ func (s *weChatBindingSessions) finish(id string, success bool) {
 	}
 }
 
+// sceneIDFor reports the QR scene a binding reference belongs to, so the binding
+// legs can present the same device the QR code was issued from. It is read-only:
+// it neither takes the busy slot nor extends the entry's TTL.
+func (s *weChatBindingSessions) sceneIDFor(id string, now time.Time) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[id]
+	if !ok || !now.Before(entry.expiresAt) {
+		return "", false
+	}
+	return entry.sceneID, true
+}
+
+// deviceProfileForBinding resolves the device profile reserved for a binding
+// reference's QR scene. ok is false when the binding, its scene, or the reserved
+// entry has expired, and the caller must then fall back to the default device.
+func (s *Server) deviceProfileForBinding(bindingID string, now time.Time) (deviceprofile.Profile, bool) {
+	sceneID, ok := s.weChatBindings.sceneIDFor(bindingID, now)
+	if !ok {
+		return deviceprofile.Profile{}, false
+	}
+	return s.weChatScenes.lookup(sceneID, now)
+}
+
 type weChatBindingRequest struct {
 	BindingID    string `json:"bindingId"`
 	Target       string `json:"target"`
@@ -144,7 +169,11 @@ func (s *Server) handleWeChatBindingCode(w http.ResponseWriter, r *http.Request)
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	proof := &bohrium.CaptchaProof{Ticket: body.Ticket, RandStr: body.RandStr, CaptchaAppID: body.CaptchaAppID}
-	if err := s.mgr.Ephemeral().SendWeChatBindingCode(ctx, body.Target, body.CountryCode, proof); err != nil {
+	cli := s.mgr.Ephemeral()
+	if candidate, ok := s.deviceProfileForBinding(body.BindingID, time.Now().UTC()); ok {
+		cli = s.mgr.EphemeralWithProfile(candidate)
+	}
+	if err := cli.SendWeChatBindingCode(ctx, body.Target, body.CountryCode, proof); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
@@ -166,6 +195,9 @@ func (s *Server) handleWeChatBindingComplete(w http.ResponseWriter, r *http.Requ
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	cli, scope := s.mgr.ForLogin(body.Label)
+	if candidate, ok := s.deviceProfileForBinding(body.BindingID, time.Now().UTC()); ok {
+		cli, scope = s.mgr.ForLoginWithProfile(body.Label, candidate)
+	}
 	if _, err := cli.BindWeChatPhone(ctx, identity, body.Target, body.CountryCode, body.Code); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return

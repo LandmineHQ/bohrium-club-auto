@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"bohrium-club-auto/internal/deviceprofile"
 )
 
 const accountColumns = `
@@ -13,8 +15,10 @@ const accountColumns = `
 	token, login_method, club_bound, expires_at, last_login_at, last_refresh_at,
 	store_id, pool_enabled, pool_order, checkin_enabled,
 	photon_balance, org_balance, wallet_balance_cny, balance_updated_at,
+	effective_balance, balance_estimated_at,
 	health_status, cooldown_until, last_error,
 	last_scheduled_day, last_run_at, last_run_summary,
+	device_profile_json,
 	created_at, updated_at
 `
 
@@ -23,14 +27,19 @@ func scanAccount(scanner interface{ Scan(dest ...any) error }) (*Account, error)
 		a                                                                         Account
 		clubBound, poolEnabled, checkinEnabled                                    int
 		expSec, loginSec, refreshSec, balSec, coolSec, runSec, createdSec, updSec int64
+		deviceJSON                                                                string
+		estimateJSON                                                              sql.NullFloat64
+		estimatedSec                                                              int64
 	)
 	err := scanner.Scan(
 		&a.ID, &a.UserID, &a.OrgID, &a.UserType, &a.Label, &a.Nickname, &a.Phone, &a.Email, &a.Avatar,
 		&a.Token, &a.LoginMethod, &clubBound, &expSec, &loginSec, &refreshSec,
 		&a.StoreID, &poolEnabled, &a.PoolOrder, &checkinEnabled,
 		&a.PhotonBalance, &a.OrgBalance, &a.WalletBalanceCNY, &balSec,
+		&estimateJSON, &estimatedSec,
 		&a.HealthStatus, &coolSec, &a.LastError,
 		&a.LastScheduledDay, &runSec, &a.LastRunSummary,
+		&deviceJSON,
 		&createdSec, &updSec,
 	)
 	if err != nil {
@@ -43,6 +52,11 @@ func scanAccount(scanner interface{ Scan(dest ...any) error }) (*Account, error)
 	a.LastLoginAt = fromUnix(loginSec)
 	a.LastRefreshAt = fromUnix(refreshSec)
 	a.BalanceUpdatedAt = fromUnix(balSec)
+	if estimateJSON.Valid {
+		value := estimateJSON.Float64
+		a.EffectiveBalanceEstimate = &value
+	}
+	a.BalanceEstimatedAt = fromUnix(estimatedSec)
 	a.CooldownUntil = fromUnix(coolSec)
 	a.LastRunAt = fromUnix(runSec)
 	a.CreatedAt = fromUnix(createdSec)
@@ -50,7 +64,45 @@ func scanAccount(scanner interface{ Scan(dest ...any) error }) (*Account, error)
 	if a.HealthStatus == "" {
 		a.HealthStatus = "active"
 	}
+	profile, err := decodeDeviceProfile(deviceJSON)
+	if err != nil {
+		return nil, fmt.Errorf("account %s device profile: %w", a.ID, err)
+	}
+	a.DeviceProfile = profile
 	return &a, nil
+}
+
+// decodeDeviceProfile parses the stored profile column. A corrupt value is
+// reported as an error rather than replaced with a random profile: silently
+// assigning new hardware to an existing account would defeat the purpose of
+// persisting it.
+func decodeDeviceProfile(raw string) (deviceprofile.Profile, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		// The column is filled during migration; an empty value here means the row
+		// was written outside the normal path. Fall back to the legacy default so
+		// the account stays usable without inventing a new fingerprint.
+		return deviceprofile.LegacyDefault(""), nil
+	}
+	var p deviceprofile.Profile
+	if err := json.Unmarshal([]byte(trimmed), &p); err != nil {
+		return deviceprofile.Profile{}, fmt.Errorf("invalid device profile JSON: %w", err)
+	}
+	if p.IsZero() {
+		return deviceprofile.LegacyDefault(""), nil
+	}
+	return p.Normalize(), nil
+}
+
+func encodeDeviceProfile(p deviceprofile.Profile) (string, error) {
+	if p.IsZero() {
+		p = deviceprofile.LegacyDefault("")
+	}
+	encoded, err := json.Marshal(p.Normalize())
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
 }
 
 // ListAccounts returns all stored accounts ordered by pool status, pool order, and creation time.
@@ -119,11 +171,20 @@ func (s *Store) GetAccountByUserID(uid int64) (*Account, bool, error) {
 
 // UpsertAccountFromAuth inserts a brand-new Bohrium account (with PoolEnabled=false and a fresh UUIDv4 StoreID)
 // or refreshes credentials of an existing account matching auth.UserID while preserving pool/check-in settings.
+// A brand-new account receives a randomly chosen device profile.
 func (s *Store) UpsertAccountFromAuth(auth AuthState, defaultLabel string) (*Account, bool, error) {
-	return s.upsertAccountInternal(auth, defaultLabel, "")
+	return s.upsertAccountInternal(auth, defaultLabel, "", deviceprofile.Profile{})
 }
 
-func (s *Store) upsertAccountInternal(auth AuthState, defaultLabel, preferredStoreID string) (*Account, bool, error) {
+// UpsertAccountWithProfile is UpsertAccountFromAuth with the device profile a
+// login flow already chose. The candidate applies only when the account is new:
+// re-authenticating an existing account must keep the profile it has, because the
+// device did not change just because the token did.
+func (s *Store) UpsertAccountWithProfile(auth AuthState, defaultLabel string, candidate deviceprofile.Profile) (*Account, bool, error) {
+	return s.upsertAccountInternal(auth, defaultLabel, "", candidate)
+}
+
+func (s *Store) upsertAccountInternal(auth AuthState, defaultLabel, preferredStoreID string, candidate deviceprofile.Profile) (*Account, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -157,18 +218,39 @@ func (s *Store) upsertAccountInternal(auth AuthState, defaultLabel, preferredSto
 	if auth.LastLoginAt.IsZero() {
 		auth.LastLoginAt = now
 	}
+	// A new account gets the login flow's candidate; when none was supplied
+	// (legacy callers, tests) it draws one now. Both paths produce a valid
+	// profile, and a draw failure falls back to the documented default rather
+	// than leaving the column empty.
+	profile := candidate.Normalize()
+	if profile.IsZero() {
+		drawn, err := deviceprofile.Random()
+		if err != nil {
+			profile = deviceprofile.Default()
+		} else {
+			profile = drawn
+		}
+	}
+	if err := profile.Validate(); err != nil {
+		return nil, false, fmt.Errorf("new account device profile: %w", err)
+	}
+	deviceJSON, err := encodeDeviceProfile(profile)
+	if err != nil {
+		return nil, false, err
+	}
 
-	_, err := s.db.Exec(`
+	_, err = s.db.Exec(`
 		INSERT INTO accounts (
 			id, user_id, org_id, user_type, label, nickname, phone, email, avatar,
 			token, login_method, club_bound, expires_at, last_login_at, last_refresh_at,
 			store_id, pool_enabled, pool_order, checkin_enabled,
+			device_profile_json,
 			health_status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, 'active', ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, 'active', ?, ?)
 	`,
 		id, auth.UserID, auth.OrgID, auth.UserType, label, auth.Nickname, auth.Phone, auth.Email, auth.Avatar,
 		auth.Token, auth.LoginMethod, boolToInt(auth.ClubBound), toUnix(auth.ExpiresAt), toUnix(auth.LastLoginAt), toUnix(auth.LastRefreshAt),
-		storeID, nowSec, nowSec,
+		storeID, deviceJSON, nowSec, nowSec,
 	)
 	if err != nil {
 		return nil, false, fmt.Errorf("insert account %s: %w", id, err)
@@ -318,6 +400,7 @@ func (s *Store) UpdateAccountBalance(id string, photon, org, walletCNY float64) 
 		_, err := s.db.Exec(`
 			UPDATE accounts SET
 				photon_balance = ?, org_balance = ?, wallet_balance_cny = ?, balance_updated_at = ?,
+				effective_balance = NULL, balance_estimated_at = 0, balance_consumed = 0,
 				health_status = CASE WHEN health_status IN ('insufficient','cooldown') THEN 'active' ELSE health_status END,
 				cooldown_until = CASE WHEN health_status IN ('insufficient','cooldown') THEN 0 ELSE cooldown_until END,
 				last_error = CASE WHEN health_status IN ('insufficient','cooldown') THEN '' ELSE last_error END,
@@ -328,7 +411,9 @@ func (s *Store) UpdateAccountBalance(id string, photon, org, walletCNY float64) 
 	}
 	_, err := s.db.Exec(`
 		UPDATE accounts SET
-			photon_balance = ?, org_balance = ?, wallet_balance_cny = ?, balance_updated_at = ?, updated_at = ?
+			photon_balance = ?, org_balance = ?, wallet_balance_cny = ?, balance_updated_at = ?,
+			effective_balance = NULL, balance_estimated_at = 0, balance_consumed = 0,
+			updated_at = ?
 		WHERE id = ?
 	`, photon, org, walletCNY, nowSec, nowSec, id)
 	return err

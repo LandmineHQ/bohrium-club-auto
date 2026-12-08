@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"bohrium-club-auto/internal/chromehttp"
 	"bohrium-club-auto/internal/prompts"
 	"bohrium-club-auto/internal/store"
 )
@@ -106,7 +107,7 @@ func (c *Client) runScienceSpaceWebTask(ctx context.Context, task DailyTask) Tas
 		"clientTimeZone":      "Asia/Shanghai",
 	}
 
-	chatOut, err := c.submitChatAndCancel(ctx, payload, "", TaskKeyScienceSpaceWeb, queryID)
+	chatOut, err := c.submitChatAndCancel(ctx, payload, "", TaskKeyScienceSpaceWeb, queryID, chatChannelBrainCloud)
 	if err != nil {
 		res.Message = "科学空间 Web 提问失败: " + err.Error()
 		applyChatOutcome(&res, chatOut)
@@ -150,7 +151,7 @@ func (c *Client) runAcademicWritingTask(ctx context.Context, task DailyTask) Tas
 		"clientTimeZone":      "Asia/Shanghai",
 	}
 
-	chatOut, err := c.submitChatAndCancel(ctx, payload, "academic-writing", TaskKeyAcademicWriting, queryID)
+	chatOut, err := c.submitChatAndCancel(ctx, payload, "academic-writing", TaskKeyAcademicWriting, queryID, chatChannelBrainCloud)
 	if err != nil {
 		res.Message = "学术写作提问失败: " + err.Error()
 		applyChatOutcome(&res, chatOut)
@@ -211,31 +212,28 @@ func (c *Client) runLiteratureReadingTask(ctx context.Context, task DailyTask) T
 		return res
 	}
 
-	// Step 4: Reference the uploaded PDF through the knowledge channel and immediately
-	// cancel workflow + report query-events. The web reader never sends a reader entry id:
-	// it binds the agent and scopes the selected PDF as a knowledge base selection.
-	knowledgeBaseID, err := c.resolveReaderKnowledgeScope(ctx, userResourceID)
-	if err != nil {
-		res.Message = fmt.Sprintf("解析文献知识库范围失败 (entry=%s): %v", entryID, err)
-		return res
-	}
+	// Step 4: submit the reading question bound to the prepared reader entry, then
+	// immediately cancel the workflow and report query-events.
+	//
+	// The body carries `readerEntryId`, which is the handle registerReaderEntry just
+	// returned and whose document preparation was waited on above. That shape is the
+	// only one this task has ever had accepted upstream: every recorded success
+	// (2026-11-25 11:01, 2026-11-26 05:47 and 11:24, and the same shape on the sibling
+	// account) posted exactly these five fields to sb-cloud.dp.tech and received a
+	// workflowId. The 2026-12-07 attempt replaced it with `agentId: "multi_turn"` plus
+	// a top-level `knowledge` scope, and every run since — 2026-12-08 10:30 and 11:00 —
+	// has been rejected with `HTTP 400 unknown agentId: multi_turn` on both chat hosts,
+	// before any workflow existed. Binding the turn by entry id therefore stays, and the
+	// agent identity is not guessed at all.
 	queryID := newUUIDv4()
 	payload := map[string]any{
-		"text":    promptText,
-		"agentId": ReaderChatAgentID,
-		"knowledge": map[string]any{
-			"entry": ReaderKnowledgeEntry,
-			"knowledge_scopes": []map[string]any{{
-				"knowledge_base_id": knowledgeBaseID,
-				"scope_mode":        ReaderKnowledgeScopeMode,
-				"selected_file_ids": []string{userResourceID},
-			}},
-		},
+		"text":                promptText,
+		"readerEntryId":       entryID,
 		"queryId":             queryID,
 		"invocationRequestId": newUUIDv4(),
 		"clientTimeZone":      "Asia/Shanghai",
 	}
-	chatOut, err := c.submitChatAndCancel(ctx, payload, "agent/chat-with-paper", TaskKeyLiteratureReading, queryID)
+	chatOut, err := c.submitChatAndCancel(ctx, payload, "agent/chat-with-paper", TaskKeyLiteratureReading, queryID, chatChannelBrainCloud)
 	if err != nil {
 		res.Message = fmt.Sprintf("文献阅读提问失败 (entry=%s): %v", entryID, err)
 		applyChatOutcome(&res, chatOut)
@@ -277,31 +275,100 @@ func applyChatOutcome(dst *TaskExecutionResult, out *chatOutcome) {
 	dst.CancelNote = out.CancelNote
 }
 
-// submitChatAndCancel sends a real chat turn to sb-cloud.dp.tech (with agent.bohrium.com fallback),
-// reports the query event for the matching daily task_key, and immediately cancels the running workflow.
-func (c *Client) submitChatAndCancel(ctx context.Context, payload map[string]any, refererPath, taskKey, reqQueryID string) (*chatOutcome, error) {
+// chatChannel states which backend family a chat payload belongs to and therefore
+// which host is tried first. SciMaster team targets belong to brain-cloud
+// (sb-cloud.dp.tech). The literature-reading turn belongs there as well: the body
+// binds the prepared `readerEntryId`, and every recorded success of task 03 posted that
+// shape to sb-cloud.dp.tech.
+//
+// chatChannelAgent (agent.bohrium.com) is kept only for the transport-level path that
+// agent widgets use, where the request carries a real agent identity plus the shrimp
+// surface headers. It is not the task-03 route: the 2026-12-07 attempt sent
+// `agentId: "multi_turn"` to both families and was answered with HTTP 400
+// `unknown agentId: multi_turn` before any workflow existed. Choosing a channel never
+// makes a payload acceptable; the channel only says which host answers it.
+type chatChannel int
+
+const (
+	// chatChannelAgent is the shrimp agent service hosting agentId turns.
+	chatChannelAgent chatChannel = iota
+	// chatChannelBrainCloud is the SciMaster team-target and reader-entry service.
+	chatChannelBrainCloud
+)
+
+// chatCandidate is one chat host with the headers its family requires.
+type chatCandidate struct {
+	base    string
+	headers map[string]string
+}
+
+// chatCandidates lists the chat hosts to try, in order, for a channel. A 404 or a
+// 5xx/network failure moves to the next candidate; any other status is the host's
+// answer and is returned as-is. The order states which family owns the payload, not
+// which identity upstream accepts, so the fallback is not a fix for a rejected body:
+// an HTTP 400 still fails the task on the first host that answered. The shrimp channel
+// carries x-shrimp-client-surface and Idempotency-Key because the page's agent-widget
+// transport sends them, while brain-cloud rejects them (the page strips both before
+// posting to sb-cloud), so the brain-cloud payload — team targets and reader-entry
+// turns alike — is sent without either header.
+func (c *Client) chatCandidates(token, refererPath string, channel chatChannel) []chatCandidate {
+	base := c.sbCloudHeaders(token, refererPath)
+	if channel == chatChannelAgent {
+		shrimp := c.sbCloudHeaders(token, refererPath)
+		shrimp[ShrimpClientSurfaceHeader] = ShrimpClientSurfaceValue
+		shrimp["Idempotency-Key"] = newUUIDv4()
+		return []chatCandidate{
+			{base: c.endpoints.AgentBase, headers: shrimp},
+			{base: c.endpoints.SBCloudBase, headers: base},
+		}
+	}
+	return []chatCandidate{
+		{base: c.endpoints.SBCloudBase, headers: base},
+		{base: c.endpoints.AgentBase, headers: base},
+	}
+}
+
+// submitChatAndCancel sends a real chat turn on the channel that owns the payload,
+// reports the query event for the matching daily task_key, and immediately cancels
+// the running workflow.
+func (c *Client) submitChatAndCancel(ctx context.Context, payload map[string]any, refererPath, taskKey, reqQueryID string, channel chatChannel) (*chatOutcome, error) {
 	auth := c.store.GetAuth()
 	chatPath := "/api/v1/chat?historyCapabilities=" + url.QueryEscape(HistoryCapabilitiesValue)
 
-	chatBase := c.endpoints.SBCloudBase
-	headers := c.sbCloudHeaders(auth.Token, refererPath)
-	resp, err := c.http.DoJSON(ctx, http.MethodPost, chatBase+chatPath, payload, headers)
-
-	// Fallback to agent.bohrium.com if sb-cloud is unavailable (5xx/network).
-	if err != nil || resp.StatusCode == http.StatusNotFound || resp.StatusCode >= 500 {
-		shrimpHeaders := c.sbCloudHeaders(auth.Token, refererPath)
-		shrimpHeaders[ShrimpClientSurfaceHeader] = ShrimpClientSurfaceValue
-		shrimpHeaders["Idempotency-Key"] = newUUIDv4()
-		fbResp, fbErr := c.http.DoJSON(ctx, http.MethodPost, c.endpoints.AgentBase+chatPath, payload, shrimpHeaders)
-		if fbErr == nil && fbResp.StatusCode < 500 {
-			chatBase = c.endpoints.AgentBase
-			headers = shrimpHeaders
-			resp = fbResp
-			err = nil
+	candidates := c.chatCandidates(auth.Token, refererPath, channel)
+	var (
+		chatBase   string
+		headers    map[string]string
+		resp       *chromehttp.Response
+		lastErr    error
+		lastStatus int
+	)
+	for _, cand := range candidates {
+		candidateResp, candidateErr := c.http.DoJSON(ctx, http.MethodPost, cand.base+chatPath, payload, cand.headers)
+		lastErr, lastStatus = candidateErr, 0
+		if candidateResp != nil {
+			lastStatus = candidateResp.StatusCode
 		}
+		if candidateErr != nil {
+			continue
+		}
+		// A host that does not route the endpoint, or that failed on its own side,
+		// is not answering about this payload, so the next family may be tried.
+		if candidateResp.StatusCode == http.StatusNotFound || candidateResp.StatusCode >= 500 {
+			continue
+		}
+		// Any other status is this host's answer about this payload. A 4xx such as
+		// 400 `unknown agentId` must surface as a failure instead of being retried on
+		// the other family: both families reject this identifier today, so a retry
+		// would only hide the unresolved contract behind a second failure.
+		chatBase, headers, resp = cand.base, cand.headers, candidateResp
+		break
 	}
-	if err != nil {
-		return nil, err
+	if chatBase == "" {
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("chat API 在所有候选后端上均不可用（最后状态 %d）", lastStatus)
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, fmt.Errorf("HTTP 401 登录失效")

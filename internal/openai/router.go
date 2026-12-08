@@ -70,6 +70,11 @@ type PoolAccountView struct {
 	CooldownUntil    time.Time `json:"cooldownUntil,omitempty"`
 	ActiveBindings   int       `json:"activeBindings"`
 	BalanceUpdatedAt time.Time `json:"balanceUpdatedAt,omitempty"`
+	// BalanceEstimated reports that EffectiveBalance came from local settlement
+	// accounting rather than a live query, so the console never presents an
+	// estimate as a fresh reading.
+	BalanceEstimated   bool      `json:"balanceEstimated"`
+	BalanceEstimatedAt time.Time `json:"balanceEstimatedAt,omitempty"`
 }
 
 // PoolRouter routes OpenAI /v1/* traffic across explicitly pooled Bohrium accounts using:
@@ -407,21 +412,23 @@ func (r *PoolRouter) PoolSummary() ([]PoolAccountView, float64, error) {
 			}
 		}
 		views = append(views, PoolAccountView{
-			AccountID:        a.ID,
-			UserID:           a.UserID,
-			DisplayName:      a.DisplayName(),
-			Nickname:         a.Nickname,
-			Label:            a.Label,
-			PhotonBalance:    a.PhotonBalance,
-			OrgBalance:       a.OrgBalance,
-			EffectiveBalance: eff,
-			WalletBalanceCNY: a.WalletBalanceCNY,
-			WeightPercent:    pct,
-			Healthy:          healthy,
-			HealthStatus:     a.HealthStatus,
-			CooldownUntil:    a.CooldownUntil,
-			ActiveBindings:   bindCounts[a.ID],
-			BalanceUpdatedAt: a.BalanceUpdatedAt,
+			AccountID:          a.ID,
+			UserID:             a.UserID,
+			DisplayName:        a.DisplayName(),
+			Nickname:           a.Nickname,
+			Label:              a.Label,
+			PhotonBalance:      a.PhotonBalance,
+			OrgBalance:         a.OrgBalance,
+			EffectiveBalance:   eff,
+			WalletBalanceCNY:   a.WalletBalanceCNY,
+			WeightPercent:      pct,
+			Healthy:            healthy,
+			HealthStatus:       a.HealthStatus,
+			CooldownUntil:      a.CooldownUntil,
+			ActiveBindings:     bindCounts[a.ID],
+			BalanceUpdatedAt:   a.BalanceUpdatedAt,
+			BalanceEstimated:   a.BalanceIsEstimate(),
+			BalanceEstimatedAt: a.BalanceEstimatedAt,
 		})
 	}
 	return views, totalEffective, nil

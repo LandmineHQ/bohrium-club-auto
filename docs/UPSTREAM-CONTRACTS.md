@@ -74,6 +74,24 @@
 
 切换成功后立即调用 `InvalidateSciXCatalogCaches()` 清空模型目录缓存，下一次请求即按新档案装配，无需重启。原生 LLM 基址由 `Client.sigmaLLMBaseURL` 在每次请求时按活动档案的 `sigmaLlmPathPrefix` 拼在 `WWWBase` 上；`SigmaLLMBase` 仅在测试或显式覆盖时非空。
 
+### 1.4 传输层指纹
+
+第 2 至 6 节的「传输层」列区分四个请求入口（`DoJSON` / `DoStream` / `DoNative` / `DoNativeStream`），它们不仅决定请求头，也决定 TLS ClientHello 的形状。`internal/chromehttp` 为每个入口维护独立的 `profileTransport`，握手由 `github.com/refraction-networking/utls` 完成，证书校验、HTTP/2 协商、代理与流式取消均沿用原有语义。
+
+| 通道 | ClientHello | 应用层标识 | 说明 |
+| --- | --- | --- | --- |
+| Web（`DoJSON` / `DoStream` / `DoTransfer`） | uTLS `HelloChrome_133`（`webClientHelloName = "chrome-133"`） | 每账号设备档案决定：`Chrome/<major>.0.0.0` UA（Windows 或 macOS，主版本 133–136）、`Sec-CH-UA*`、`Accept-Language` | 派生值来自同一份 UA：`Sec-CH-UA` 取主版本，`Sec-CH-UA-Platform` 取 `"Windows"` 或 `"macOS"`。可选 UA 由 `GET /api/device-profile/chrome-versions` 生成（Chrome for Testing `known-good-versions.json`，1 小时缓存，刷新失败回退 stale 或内置预设）；UA 不包含完整构建号 |
+| Desktop 原生（`DoNative` / `DoNativeStream` / `DoNativeStreamNoRedirect`） | 手工构造的 reqwest-rustls 形状（`nativeClientHelloName = "reqwest-rustls"`）：不含 GREASE，密钥交换为 X25519 / P-256 / P-384，TLS 1.3 与 1.2，ALPN `h2,http/1.1` | 无 Chrome UA、无 `Sec-CH-UA*`、无 `Accept-Language` | `User-Agent` 头被置为空切片以抑制 Go 默认的 `Go-http-client/1.1`，与 `scix.exe` 使用 Rust `reqwest` 的行为一致 |
+
+证据边界必须写明，不得据本节作出超出证据的断言：
+
+- Web 通道的 Chrome 预设来自 uTLS 随库维护的指纹表，属于「已知 Chrome 形状」，不等于完整浏览器运行时：WebView 能力、JavaScript 挑战、Canvas/WebGL 等运行时指纹均未复刻。
+- 可选 UA 主版本（133–136）与 TLS ClientHello 是两个维度：Web 通道对任何档案都使用同一个 `HelloChrome_133` 预设，切换 UA 只改变应用层 UA 与 Client Hints，不改变握手；因此不得把「可选 Chrome 135/136 UA」理解为对应版本的 ClientHello，也不得据此声称与真实浏览器逐版本一致。
+- Desktop 通道的 reqwest-rustls 形状是按 `reqwest` + `rustls` 的公开默认值构造的近似值，**本仓库没有任何 `scix.exe` 的 TLS 抓包可用于比对**，因此不得声称与官方客户端在 JA3/JA4 或扩展顺序上逐字节一致。
+- 两个通道均未实现 WAF 或验证码绕过。遇到阿里云 WAF 拦截时，仍按 §4.2 的既有指引改用微信扫码、第三方 OAuth 或粘贴浏览器中的 `brmToken`。
+
+Go 1.24 的 `net/http` 在把连接交给 `TLSNextProto` 前要求 `pconn.conn` 的具体类型为 `*tls.Conn`，uTLS 连接无法满足，因此 HTTP/2 由 `golang.org/x/net/http2.Transport.NewClientConn(net.Conn)` 直接接管，而不是走 `net/http` 的协议分发。四个传输各自持有连接池，`Client.CloseIdleConnections` 统一关闭。
+
 ## 2. Desktop 原生接口
 
 以下桌面原生接口经 `internal/chromehttp` 的原生传输（`DoNative` / `DoNativeStream` / `DoNativeStreamNoRedirect`）发出，**不携带** Chrome `User-Agent` 与 `Sec-CH-UA*`。表中 `billing/sessions` 与三个 `membership/*` 是与 Web 端共享的面，按上表标注使用 `DoJSON`，即带 Chrome 浏览器指纹，与本段其余原生接口不同，核验时须分开比对。
@@ -193,16 +211,18 @@ Span 分为五类，`openinference.span.kind`、`gen_ai.span.kind`、`gen_ai.ope
 | 社区 | `club.bohrium.com` | `GET /api/plaza/tasks` | `DoJSON` | `Cookie: brmToken=`、`Origin`、`Referer`、`X-Plaza-Daily-Task-Gateway: production` | 任务列表，用于派生 4 项任务状态 | — |
 | 社区 | `club.bohrium.com` | `POST /api/plaza/tasks/claim` | `DoJSON` | 同上 | 领取结果 | — |
 | Web | `www.bohrium.com` | `POST /platform-gateway/v1/daily-task/list` | `DoJSON` | `Authorization`、`Cookie`、`Origin`、`Referer` | 社区列表不可用时的备用来源 | — |
-| 会话 | `sb-cloud.dp.tech` | `POST /api/v1/chat?historyCapabilities=sessionForkHistoryV1` | `DoJSON` | `Authorization`、`Origin`、`Referer`；**不发送** `x-shrimp-client-surface` 与 `Idempotency-Key` | 返回 `workflowId`、`sessionId`、`queryId` | — |
-| 会话 | `agent.bohrium.com` | `POST /api/v1/chat?historyCapabilities=sessionForkHistoryV1` | `DoJSON` | 同上，且**必须**附加 `x-shrimp-client-surface: shrimp-web` 与 `Idempotency-Key` | 主域 5xx 或网络失败时的兜底 | — |
+| 会话 | `sb-cloud.dp.tech` | `POST /api/v1/chat?historyCapabilities=sessionForkHistoryV1` | `DoJSON` | `Authorization`、`Origin`、`Referer`；**不发送** `x-shrimp-client-surface` 与 `Idempotency-Key` | 返回 `workflowId`、`sessionId`、`queryId`；承载 `target.kind=team` 的 SciMaster 载荷（01 科学空间 Web、04 学术写作）与 03 文献阅读的 `readerEntryId` 载荷，两类组合均在此有成功记录 | — |
+| 会话 | `agent.bohrium.com` | `POST /api/v1/chat?historyCapabilities=sessionForkHistoryV1` | `DoJSON` | `Authorization`、`Origin`、`Referer`，附加 `x-shrimp-client-surface: shrimp-web` 与 `Idempotency-Key` | 返回 `workflowId`、`sessionId`、`queryId`；仅供 agent widget 的真 `agentId` 会话，03 不使用该通道 | — |
 | 会话 | 同上（随主请求域名） | `POST /api/v1/chat/{workflowId}/cancel` | `DoJSON` | 与对应主请求一致 | `{"source":"api_request"}`；`404` 视为已终态（`already_terminal`），其余非 2xx 重试一次后判失败 | — |
 | 会话 | 同上（随主请求域名） | `GET /api/v1/chat/stream?workflowId=<id>` | `DoStream` | `Accept: text/event-stream`，**不带** `Content-Type`；与对应主请求一致的认证头 | 提交成功后打开、读到一帧即可关闭；这是 Web 客户端的固定动作，未观察即取消会与服务端竞争并可能让工作流继续运行 | — |
 | 会话 | `sb-cloud.dp.tech` | `POST /api/v1/query-events` | `DoJSON` | `Authorization`、`Origin`、`Referer` | `userId`、`orgId`、`queryId`、`queryTime`、`eventKey`、`task_key`；失败重试 3 次 | — |
 | 阅读 | `sb-cloud.dp.tech` | `POST /api/v1/scix/reader/entries` | `DoJSON` | `Authorization`、`Origin`、`Referer` | `{"entries":[{"source":{"kind":"knowledge_base","userResourceId":"<id>"}}]}`；响应 `entry.id`、`entry.sourceRevision`、`retryable` | — |
 | 阅读 | `sb-cloud.dp.tech` | `POST /api/v1/scix/reader/entries/{id}/document` 与 `GET /api/v1/scix/reader/entries/{id}/document?status=1` | `DoJSON` | 同上 | 首次 `POST`（可选 `sourceRevision`）触发解析，随后 `GET …?status=1` 轮询，直到 `kind == "ready"` 或进入 `failed` / `unsupported` / `invalid` 等终态 | — |
-| 阅读 | `sb-cloud.dp.tech` | `POST /api/v1/chat`（文献提问体） | `DoJSON` | 与普通提问一致 | 必须携带 `agentId: "multi_turn"` 与顶层 `knowledge` 通道：`{"entry":"main_agent","knowledge_scopes":[{"knowledge_base_id":"<rootFolderId>","scope_mode":"selected_pdf","selected_file_ids":["<userResourceId>"]}]}`。`knowledge_base_id` 取所上传文件自身的 `rootFolderId`（见 §6 的 `file/detail` 查询），不是本服务新建的目录；`readerEntryId` 与 `target` 均不得出现 | — |
+| 阅读 | `sb-cloud.dp.tech` | `POST /api/v1/chat`（文献提问体） | `DoJSON` | 同上，且不带 shrimp 头 | 五个字段：`text`、`readerEntryId`（已完成解析或就绪等待的 `entry.id`）、`queryId`、`invocationRequestId`、`clientTimeZone`。不得发送 `agentId`、顶层 `knowledge` 或 `target` | — |
 
 `GET /api/v1/chat/stream?workflowId=` 是 Web 任务「立即终止」链路的必需环节：提交 → 上报 `query-events` → 打开并观察 SSE 流 → 在 `cancelAfterMs` 内取消。取消持续失败或流无法打开时，任务必须记为失败，不得静默报成功。
+
+03 文献阅读的 chat 载荷以 `readerEntryId` 绑定刚完成解析的阅读条目，发往 `sb-cloud.dp.tech`。该五字段结构有四条成功运行记录（2026-11-25 与 2026-11-26，两个账号，均返回 `workflowId`），且与同期代码一致。2026-12-07 的提交将 `readerEntryId` 换成 `agentId: "multi_turn"` 加顶层 `knowledge`，此后 2026-12-08 两次运行均在 chat 阶段被 `HTTP 400 unknown agentId: multi_turn` 拒绝、未生成 `workflowId`，两个 host 结果相同；因此这是回归而非 host 路由问题，换 host 或改投 `multi_turn_agent` 均无请求证据支持，不得作为修复手段。每轮 03 仍必须按「提交 → `query-events` → 读取一帧 SSE → `cancelAfterMs` 内取消」执行；SSE 与 `cancel` 复用接受提交的 host 及其请求头，`query-events` 始终只发往 `sb-cloud.dp.tech`。恢复后的结构已于 2026-12-08 11:17（UTC-5）真实复验一次：`success=1`、15093 ms、`workflowId` `54db8355-ef46-443e-bc4d-7887fd953987`、`queryReported=true`、`cancelled=true`（取消状态 200）。
 
 4 项每日任务的 `task_key` 取值固定为 `bohrium_science_space_web`、`bohrium_science_space_client`、`bohrium_literature_reading`、`bohrium_academic_writing`。
 
@@ -219,7 +239,7 @@ Span 分为五类，`openinference.span.kind`、`gen_ai.span.kind`、`gen_ai.ope
 | Web | `www.bohrium.com` | `GET /platform-gateway/v1/membership/info` | `DoJSON` | 同上 | 会员等级与到期日 | — |
 | Web | `www.bohrium.com` | `GET /platform-gateway/v1/benefits/seat/info` | `DoJSON` | 同上 | 席位配额；缺失时回退 `benefits/package/info` | — |
 
-文献上传为五步链路：
+文献上传为四步链路：
 
 | 步骤 | 方法与路径 | 关键参数 |
 | --- | --- | --- |
@@ -227,7 +247,6 @@ Span 分为五类，`openinference.span.kind`、`gen_ai.span.kind`、`gen_ai.ope
 | 2. 预检 | `GET /bohrapi/v1/literature-sage/api/v1/file/multipart?scene=reader&parentId=&fileName=&md5=&size=` | 响应 `alreadyInFolder`、`fileExist`、`host`、`token`、`path` |
 | 3. 上传 | `POST {host}/api/upload/binary` | `X-Storage-Param` 为 `{path, option:{contentDisposition:"inline; filename=…", contentType:"application/pdf"}}` 的 base64；`Authorization: Bearer <上传令牌>`；`Origin`；`Referer: <www>/agent/chat-with-paper` |
 | 4. 提交 | `POST /bohrapi/v1/literature-sage/api/v1/file/submit` | `scene`、`parentId`、`fileName`、`md5`、`size`、`mimeType: "pdf"`、`url`，或复用分支 `sourceUserResourceId`；响应 `userResourceId` |
-| 5. 查知识库 | `GET /bohrapi/v1/literature-sage/api/v1/file/detail?resourceId=<userResourceId>` | 响应 `data.list[]`（兼容 `items`）中该文件的 `rootFolderId`，作为文献提问 `knowledge_scopes[0].knowledge_base_id`。非数字或缺失时该轮文献任务必须失败，不得发送 chat |
 
 `alreadyInFolder` 为真时直接走第 4 步的 `sourceUserResourceId` 分支复用既有资源；`fileExist` 为真时跳过第 3 步。全链路最多重试 3 次，`400` / `401` / `403` / `404` 不重试。
 

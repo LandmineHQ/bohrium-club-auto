@@ -24,8 +24,12 @@ import type { GatewayStatusResponse } from "@/types/console"
 
 interface GatewayTabProps {
   data: GatewayStatusResponse | null
+  /** False until the local account snapshot arrives; unresolved is not the same as empty. */
+  accountsLoaded: boolean
   onRefresh: () => Promise<void>
   onRefreshAll: () => Promise<void>
+  /** Queries live photons for exactly one account (no batch, no background polling). */
+  onRefreshBalance: (id: string) => Promise<void>
 }
 
 const ROUTE_MODE_LABELS: Record<string, string> = {
@@ -36,7 +40,13 @@ const ROUTE_MODE_LABELS: Record<string, string> = {
   direct: "定向调试",
 }
 
-export function GatewayTab({ data, onRefresh, onRefreshAll }: GatewayTabProps) {
+export function GatewayTab({
+  data,
+  accountsLoaded,
+  onRefresh,
+  onRefreshAll,
+  onRefreshBalance,
+}: GatewayTabProps) {
   const cfg = data?.config
   const stats = data?.stats
   const pool = data?.pool
@@ -207,8 +217,9 @@ export function GatewayTab({ data, onRefresh, onRefreshAll }: GatewayTabProps) {
             {cfg?.enabled ? (healthyPool > 0 ? "运行中" : "池为空") : "已停用"}
           </div>
           <div className="mt-1 text-[11px] text-muted-foreground tabular-nums">
-            池内健康 {healthyPool}/{pooled.length} · 可用光子{" "}
-            {formatNum(pool?.totalEffectiveBalance || 0)}
+            {accountsLoaded
+              ? `池内健康 ${healthyPool}/${pooled.length} · 可用光子 ${formatNum(pool?.totalEffectiveBalance || 0)}`
+              : "正在读取本地账号快照…"}
           </div>
         </Card>
 
@@ -249,8 +260,10 @@ export function GatewayTab({ data, onRefresh, onRefreshAll }: GatewayTabProps) {
       <PoolBoard
         candidates={candidates}
         pooled={pooled}
+        accountsLoaded={accountsLoaded}
         totalEffectiveBalance={pool?.totalEffectiveBalance || 0}
         onChanged={onRefreshAll}
+        onRefreshBalance={onRefreshBalance}
       />
 
       <SessionBindingsTable bindings={bindings} onRefresh={onRefresh} />

@@ -4,48 +4,56 @@ import { RefreshCw } from "lucide-react"
 import { apiRequest } from "@/lib/api"
 import { pollTaskJob, type TaskJobStartResponse } from "@/lib/taskJobs"
 import { formatNum } from "@/lib/utils"
+import { cn } from "@/lib/utils"
+import { accountSelectPlaceholder } from "@/lib/accountLoadState"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { NativeSelect } from "@/components/ui/input"
 import { AlertBox } from "@/components/ui/table"
-import type {
-  AccountSummaryView,
-  ClientLoginBenefitStatus,
-  DailyTasksResponse,
-  TaskJob,
-} from "@/types/console"
+import type { AccountDetailResponse } from "@/lib/accountDetails"
+import type { AccountSummaryView, TaskJob } from "@/types/console"
 
 interface DailyTasksPanelProps {
   accounts: AccountSummaryView[]
+  /** False until the local snapshot arrives; unresolved is not the same as empty. */
+  accountsLoaded: boolean
   selectedAccountId: string
   onSelectAccount: (id: string) => void
-  tasks?: DailyTasksResponse | null
-  tasksError?: string
-  clientBenefit?: ClientLoginBenefitStatus | null
-  clientBenefitError?: string
+  /** On-demand detail for the focused account; the overview endpoint no longer carries it. */
+  detail?: AccountDetailResponse | null
+  detailLoading?: boolean
   activeJobs?: TaskJob[] | null
   onRefresh: () => Promise<void>
+  onRefreshDetail: () => Promise<void>
 }
 
 export function DailyTasksPanel({
   accounts,
+  accountsLoaded,
   selectedAccountId,
   onSelectAccount,
-  tasks,
-  tasksError,
-  clientBenefit,
-  clientBenefitError,
+  detail,
+  detailLoading = false,
   activeJobs = [],
   onRefresh,
+  onRefreshDetail,
 }: DailyTasksPanelProps) {
   const [busyKey, setBusyKey] = useState("")
+  const tasks = detail?.tasks
+  const tasksError = detail?.tasksError
+  const clientBenefit = detail?.clientBenefit
+  const clientBenefitError = detail?.clientBenefitError
 
   const summaryText = tasks
     ? `${tasks.completedCount}/${Math.max(0, tasks.totalCount - tasks.skippedCount)} 已完成 · +${formatNum(tasks.earnedPhotons)} 光子`
-    : accounts.length > 0
-      ? "未加载"
-      : "暂无账号"
+    : !accountsLoaded
+      ? "加载账号中"
+      : accounts.length > 0
+        ? detailLoading
+          ? "加载中"
+          : "未加载"
+        : "暂无账号"
 
   const safeActiveJobs = Array.isArray(activeJobs) ? activeJobs : []
   const accountJobs = safeActiveJobs.filter(
@@ -63,6 +71,12 @@ export function DailyTasksPanel({
         j.kind === "account_all" || j.kind === "all_accounts" || j.kind === "selected_accounts"
     )
 
+  // A task action changes both the account list (photons, schedule) and this account's
+  // task list, so both the snapshot view and the on-demand detail are re-read.
+  async function refreshAfterAction() {
+    await Promise.all([onRefresh(), onRefreshDetail()])
+  }
+
   async function claimAll() {
     if (!selectedAccountId) return toast.warning("请先添加账号")
     setBusyKey("claim-all")
@@ -72,7 +86,7 @@ export function DailyTasksPanel({
         { method: "POST" }
       )
       toast.success(res.data?.message || "已一键领取全部每日任务")
-      await onRefresh()
+      await refreshAfterAction()
     } catch (err) {
       toast.error("一键领取失败: " + (err instanceof Error ? err.message : ""))
     } finally {
@@ -100,10 +114,10 @@ export function DailyTasksPanel({
       } else {
         toast.success(res.data?.summary || "全部任务已执行")
       }
-      await onRefresh()
+      await refreshAfterAction()
     } catch (err) {
       toast.error("执行失败: " + (err instanceof Error ? err.message : ""))
-      await onRefresh()
+      await refreshAfterAction()
     } finally {
       setBusyKey("")
     }
@@ -118,7 +132,7 @@ export function DailyTasksPanel({
         { method: "POST", body: JSON.stringify({ taskKey }) }
       )
       toast.success(res.data?.message || "领取成功")
-      await onRefresh()
+      await refreshAfterAction()
     } catch (err) {
       toast.error("领取失败: " + (err instanceof Error ? err.message : ""))
     } finally {
@@ -149,10 +163,10 @@ export function DailyTasksPanel({
       } else {
         toast.warning(res.data?.message || "任务已执行")
       }
-      await onRefresh()
+      await refreshAfterAction()
     } catch (err) {
       toast.error("执行失败: " + (err instanceof Error ? err.message : ""))
-      await onRefresh()
+      await refreshAfterAction()
     } finally {
       setBusyKey("")
     }
@@ -170,7 +184,7 @@ export function DailyTasksPanel({
               onChange={(e) => onSelectAccount(e.target.value)}
             >
               {accounts.length === 0 ? (
-                <option value="">暂无账号</option>
+                <option value="">{accountSelectPlaceholder(0, accountsLoaded)}</option>
               ) : (
                 accounts.map((a) => (
                   <option key={a.id} value={a.id}>
@@ -190,13 +204,14 @@ export function DailyTasksPanel({
           <Button
             variant="ghost"
             size="sm"
+            disabled={!accountsLoaded || detailLoading}
             onClick={async () => {
-              await onRefresh()
-              toast.success("已刷新最新数据")
+              await onRefreshDetail()
+              toast.success(detail?.tasksError ? "已重新查询该账号任务" : "已刷新该账号任务")
             }}
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            刷新
+            <RefreshCw className={cn("h-3.5 w-3.5", detailLoading && "animate-spin")} />
+            {detailLoading ? "加载中..." : "刷新"}
           </Button>
           <Button variant="outline" size="sm" disabled={busyKey === "claim-all"} onClick={claimAll}>
             {busyKey === "claim-all" ? "领取中..." : "一键领取任务"}
@@ -273,7 +288,9 @@ export function DailyTasksPanel({
       <div className="divide-y divide-border">
         {!tasks || !tasks.tasks || tasks.tasks.length === 0 ? (
           <div className="px-5 py-8 text-center text-xs text-muted-foreground">
-            请先添加并选择一个玻尔账号，此处将显示该账号的每日任务并支持一键或单项触发。
+            {detailLoading
+              ? "正在加载该账号任务…"
+              : "选择账号后点击「任务/资产」或「刷新」，加载该账号的每日任务与首登礼包状态。"}
           </div>
         ) : (
           tasks.tasks.map((t, idx) => {

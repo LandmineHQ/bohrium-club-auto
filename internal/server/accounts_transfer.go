@@ -374,12 +374,8 @@ func (s *Server) handleImportAccounts(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	// Refresh balances for newly imported accounts only after every row is stored, so one slow
-	// upstream cannot abort the rest of the batch.
+	// Accounts keep the balance snapshot they already have; refreshing is an explicit per-account action.
 	sort.SliceStable(results, func(i, j int) bool { return results[i].Index < results[j].Index })
-	balCtx, balCancel := context.WithTimeout(r.Context(), 45*time.Second)
-	s.refreshImportedBalances(balCtx, results)
-	balCancel()
 
 	views, summary := s.buildAccountViews()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -482,17 +478,6 @@ func (s *Server) previewAccountImportRows(ctx context.Context, rows []accountCSV
 		items = append(items, item)
 	}
 	return items
-}
-
-// refreshImportedBalances backfills balances for accounts this batch created, so the dashboard shows
-// their photon snapshot immediately. Re-imported accounts keep the balance the scheduler already has.
-func (s *Server) refreshImportedBalances(ctx context.Context, results []accountImportResult) {
-	for _, res := range results {
-		if !res.Success || !res.IsNew || res.AccountID == "" || ctx.Err() != nil {
-			continue
-		}
-		_, _ = s.mgr.RefreshAccountBalance(ctx, res.AccountID)
-	}
 }
 
 func (s *Server) handleBatchDeleteAccounts(w http.ResponseWriter, r *http.Request) {

@@ -142,11 +142,8 @@ func (s *Server) handleGatewaySetPool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Quickly fetch initial balance for any newly pooled account that has no snapshot yet.
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	s.mgr.RefreshStaleBalances(ctx, 24*time.Hour)
-
+	// Pool membership only changes routing eligibility. Balances stay whatever the operator last
+	// queried per account, matching the desktop client which never polls account balances.
 	allViews, summary := s.buildAccountViews()
 	poolViews, poolTotalEff, _ := s.gateway.Router().PoolSummary()
 	candidates := make([]AccountSummaryView, 0)

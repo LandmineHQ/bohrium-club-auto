@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"bohrium-club-auto/internal/deviceprofile"
 )
 
 func (s *Store) firstAccount() *Account {
@@ -29,6 +31,16 @@ func (s *Store) StoreID() string {
 		return a.StoreID
 	}
 	return ""
+}
+
+// DeviceProfile reports the primary/first account's persisted device profile, so
+// the unscoped store can be used as an AccountStore in tests and legacy paths.
+func (s *Store) DeviceProfile() (deviceprofile.Profile, bool, error) {
+	a := s.firstAccount()
+	if a == nil {
+		return deviceprofile.Profile{}, false, nil
+	}
+	return a.DeviceProfile, true, nil
 }
 
 // SetAuth upserts credentials into the accounts table (backward compatibility for tests & login flows).
@@ -98,6 +110,15 @@ func (a *AccountScope) StoreID() string {
 	return acc.StoreID
 }
 
+// DeviceProfile reports this account's persisted device fingerprint.
+func (a *AccountScope) DeviceProfile() (deviceprofile.Profile, bool, error) {
+	acc, ok, err := a.root.GetAccount(a.accountID)
+	if err != nil || !ok {
+		return deviceprofile.Profile{}, false, err
+	}
+	return acc.DeviceProfile, true, nil
+}
+
 // SetAuth updates the credentials of this persisted account. It never inserts: if the account was
 // deleted while a refresh was in flight, the late write-back reports the deletion instead of
 // resurrecting the row with new settings and a new storeId.
@@ -148,11 +169,34 @@ type LoginScope struct {
 	label   string
 	result  *Account
 	created bool
+	// candidate is the device profile this login flow will assign if the
+	// authenticated user turns out to be new. It is drawn once when the scope is
+	// created so repeated polls of one QR code, and the binding step that follows
+	// them, all agree on the same device.
+	candidate deviceprofile.Profile
 }
 
 // ForLogin creates a temporary LoginScope to capture an incoming Bohrium login into SQLite.
+// The scope draws a device profile once, at creation, which a brand-new account
+// keeps for its lifetime.
 func (s *Store) ForLogin(label string) *LoginScope {
-	return &LoginScope{root: s, label: strings.TrimSpace(label)}
+	return s.ForLoginWithProfile(label, deviceprofile.Profile{})
+}
+
+// ForLoginWithProfile creates a LoginScope whose new accounts use candidate. An
+// empty candidate is drawn randomly, so callers that need to pin a specific
+// device (a QR flow that already reserved one) pass it explicitly.
+func (s *Store) ForLoginWithProfile(label string, candidate deviceprofile.Profile) *LoginScope {
+	chosen := candidate.Normalize()
+	if chosen.IsZero() {
+		drawn, err := deviceprofile.Random()
+		if err != nil {
+			chosen = deviceprofile.Default()
+		} else {
+			chosen = drawn
+		}
+	}
+	return &LoginScope{root: s, label: strings.TrimSpace(label), candidate: chosen}
 }
 
 func (l *LoginScope) GetAuth() AuthState {
@@ -173,8 +217,22 @@ func (l *LoginScope) StoreID() string {
 	return ""
 }
 
+// DeviceProfile reports the profile this login flow will assign (or has already
+// assigned) to the authenticated account.
+func (l *LoginScope) DeviceProfile() (deviceprofile.Profile, bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.result != nil {
+		return l.result.DeviceProfile, true, nil
+	}
+	if l.candidate.IsZero() {
+		return deviceprofile.Profile{}, false, nil
+	}
+	return l.candidate, true, nil
+}
+
 func (l *LoginScope) SetAuth(auth AuthState) error {
-	acc, created, err := l.root.UpsertAccountFromAuth(auth, l.label)
+	acc, created, err := l.root.UpsertAccountWithProfile(auth, l.label, l.candidate)
 	if err != nil {
 		return err
 	}

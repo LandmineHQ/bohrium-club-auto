@@ -20,7 +20,7 @@
 | <span class="api-method patch">PATCH</span> | `/api/accounts/{id}` | 管理员 | 修改账号备注标签（`label`）或独立签到开关（`checkinEnabled`） |
 | <span class="api-method delete">DELETE</span> | `/api/accounts/{id}` | 管理员 | 删除账号并级联清理其 SQLite 会话绑定 |
 | <span class="api-method post">POST</span> | `/api/accounts/{id}/refresh-token` | 管理员 | 为指定账号触发 `refresh_token` 续期 |
-| <span class="api-method post">POST</span> | `/api/accounts/{id}/refresh-balance` | 管理员 | 为指定账号刷新实时光子/组织/钱包余额快照 |
+| <span class="api-method post">POST</span> | `/api/accounts/{id}/refresh-balance` | 管理员 | 为指定账号刷新实时光子/组织/钱包余额快照；上游成功但落库失败时返回错误，不把未写入的结果当作成功 |
 | <span class="api-method post">POST</span> | `/api/accounts/{id}/tasks/run-all` | 管理员 | 异步触发指定账号在 Go 后台执行全部 Web 每日任务（返回 HTTP `202 Accepted` 与 `job.id`） |
 | <span class="api-method post">POST</span> | `/api/accounts/{id}/tasks/run` | 管理员 | 异步触发指定账号执行单项 Web 任务（Body: `{"taskKey":"..."}`，返回 HTTP `202` 与 `job.id`） |
 | <span class="api-method post">POST</span> | `/api/accounts/run-all` | 管理员 | 异步顺序错峰触发全部已启用签到的账号执行每日 Web 任务（返回 HTTP `202` 与 `job.id`） |
@@ -31,6 +31,9 @@
 | <span class="api-method post">POST</span> | `/api/accounts/import/preview` | 管理员 | 解析粘贴的 CSV（Body: `{"text":"..."}`）并查询资料，返回 `items`、`validCount`、`errorCount`；不写库、不绑定社区、不回传 Token |
 | <span class="api-method post">POST</span> | `/api/accounts/import` | 管理员 | 二次确认后逐行导入（同一 Body），返回逐行 `results` 与 `importedCount`/`failedCount`；已存在 UID 更新凭据并保留路由池、签到开关与 `storeId`，新账号默认 `poolEnabled=false` |
 | <span class="api-method get">GET</span> | `/api/accounts/{id}/benefits/client-login` | 管理员 | 查询客户端首登礼包状态（活动期、首登、是否已发放），附当前会员等级、到期日与光子额度（上游标记不展示时省略）；只读，礼包由桌面客户端首次激活时发放，本程序不做领取 |
+| <span class="api-method put">PUT</span> | `/api/accounts/{id}/device-profile` | 管理员 | 覆盖指定账号的设备档案（Body: `{"presetId":"...","screenWidth":2560,"screenHeight":1440,"memoryGB":8,"userAgent":"Mozilla/5.0 ... Chrome/136.0.0.0 Safari/537.36"}`），返回 `{ok, account}`；账号不存在返回 HTTP `404`，校验失败或含未知字段返回 HTTP `400`。User-Agent 必须是 Windows/macOS 桌面 Chrome 的规范简化形式 `Chrome/<主版本>.0.0.0`（主版本 133–136）；若要改成与已存值不同的 UA，该 UA 还必须出现在当前 Chrome 版本目录中，否则 HTTP `400`。只写入 `device_profile_json` 与 `updated_at`，不改动 `poolEnabled`、`poolOrder`、`checkinEnabled`、`storeId`、余额与会话绑定；成功后使该账号的缓存客户端失效，下一次请求即呈现新档案 |
+| <span class="api-method post">POST</span> | `/api/accounts/{id}/device-profile/randomize` | 管理员 | 仅生成一套随机设备档案候选：返回 `{ok, profile, persisted:false, requiresSave:true}`。不写库、不更新 `updated_at`、不使缓存客户端失效；账号不存在返回 HTTP `404`。候选需再由上一个接口保存才会生效 |
+| <span class="api-method get">GET</span> | `/api/device-profile/chrome-versions` | 管理员 | 返回可选桌面 Chrome 身份：`{ok, timestamp, source, stale, warning?, options[{version, revision, platform, major, userAgent}]}`。数据源为 Chrome for Testing 的 `known-good-versions.json`（具备官方构建资产的版本目录，非全部 Stable 发布历史），内存缓存 1 小时；刷新失败时返回上次成功目录并标记 `stale:true`，无缓存时返回 `source:"fallback"` 的内置预设（`revision` 为空）。每个 `(主版本, 平台)` 只保留最新构建；`version`/`revision` 是 CfT 元数据，`userAgent` 是真实的 `Chrome/<主版本>.0.0.0` 缩减形式 |
 | <span class="api-method get">GET</span> | `/api/bohrium/session?accountId=...` | 管理员 | 实时检测指定（或首个）账号的 `brmToken` 登录与社区绑定状态 |
 | <span class="api-method post">POST</span> | `/api/bohrium/wechat/qr` | 管理员 | 申请官方微信扫码二维码 |
 | <span class="api-method get">GET</span> | `/api/bohrium/wechat/poll?sceneId=...&label=...` | 管理员 | 轮询扫码结果；`data.status=binding` 时返回 `data.bindingId` 和 `data.bindingExpiresAt`；成功后入库（默认不入池）并绑定社区 |
@@ -93,7 +96,7 @@ Cookie: <管理员会话 Cookie>
 
 | 方法 | 路径 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
-| <span class="api-method get">GET</span> | `/api/overview` | 管理员 | 一次性聚合会话、积分容量、每日任务与客户端首登礼包状态、调度状态、语料池统计、桌面兼容版本视图（`desktop`）与近期日志 |
+| <span class="api-method get">GET</span> | `/api/overview` | 管理员 | 返回账号列表（含 SQLite 余额快照与结算估算字段 `balanceEstimated`、`balanceEstimatedAt`）、调度状态、语料池统计、桌面兼容版本视图（`desktop`）与近期日志；不访问上游，`tasks`/`assets`/`clientBenefit` 恒为 `null`，聚焦账号的实时数据由 `/api/accounts/{id}/detail` 按需获取 |
 | <span class="api-method get">GET</span> | `/api/tasks` | 管理员 | 拉取当日 4 项每日任务最新状态 |
 | <span class="api-method get">GET</span> | `/api/tasks/jobs` | 管理员 | 查询最近 30 条后台异步任务执行记录及运行态 |
 | <span class="api-method get">GET</span> | `/api/tasks/jobs/{id}` | 管理员 | 轮询单个异步任务详情与完成结果（`running` / `completed` / `failed`） |
@@ -101,7 +104,7 @@ Cookie: <管理员会话 Cookie>
 | <span class="api-method post">POST</span> | `/api/tasks/claim` | 管理员 | 领取单项任务（Body: `{"taskKey":"..."}`） |
 | <span class="api-method post">POST</span> | `/api/tasks/run` | 管理员 | 异步触发单项每日任务并在 Go 后台执行（Body: `{"taskKey":"...","accountId":"..."}`，返回 `202` + `job.id`） |
 | <span class="api-method post">POST</span> | `/api/tasks/run-all` | 管理员 | 异步触发一键领取并顺序执行全部 4 项未完成的每日任务（返回 `202` + `job.id`） |
-| <span class="api-method get">GET</span> | `/api/assets` | 管理员 | 刷新光子余额、过期批次、近期流水、会员配额与知识库存储容量 |
+| <span class="api-method get">GET</span> | `/api/assets` | 管理员 | 手动查询指定账号的光子余额、过期批次、近期流水、会员配额与知识库存储容量 |
 | <span class="api-method get">GET</span> | `/api/prompts/catalog` | 管理员 | 查看题库统计与 100 篇 arXiv 文献目录 |
 
 ## 日志、设置与 Recon 监控

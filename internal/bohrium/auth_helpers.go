@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"bohrium-club-auto/internal/deviceprofile"
 	"bohrium-club-auto/internal/store"
 )
 
@@ -116,13 +117,19 @@ func resolveOAuthProvider(provider string) (name string, typeCode int, isOversea
 }
 
 func (c *Client) deviceInfoB64() string {
+	// The upstream field is spelled "with", not "width"; that spelling is part of
+	// the login contract and must not be corrected.
+	profile := c.device
+	if profile.IsZero() {
+		profile = deviceprofile.LegacyDefault(c.webUserAgent())
+	}
 	devicePayload := map[string]any{
-		"userAgent": c.http.UserAgent(),
+		"userAgent": profile.UserAgent,
 		"screenInfo": map[string]int{
-			"with":   1920,
-			"height": 1080,
+			"with":   profile.ScreenWidth,
+			"height": profile.ScreenHeight,
 		},
-		"memory": 8,
+		"memory": profile.MemoryGB,
 	}
 	devJSON, _ := json.Marshal(devicePayload)
 	return base64.StdEncoding.EncodeToString(devJSON)

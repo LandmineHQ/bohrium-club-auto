@@ -237,16 +237,21 @@ func (s *Store) RecordGatewayUsage(rec GatewayUsageRecord) error {
 		return tx.Commit()
 	}
 	if rec.RunID != "" {
-		if _, err := tx.Exec(`INSERT INTO gateway_photon_requests (request_id, api_key_id, run_id, created_at) VALUES (?, ?, ?, ?)
-			ON CONFLICT(request_id) DO NOTHING`, rec.ID, rec.APIKeyID, rec.RunID, rec.CreatedAt.UTC().Unix()); err != nil {
+		if _, err := tx.Exec(`INSERT INTO gateway_photon_requests (request_id, api_key_id, run_id, account_id, created_at) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(request_id) DO NOTHING`, rec.ID, rec.APIKeyID, rec.RunID, rec.AccountID, rec.CreatedAt.UTC().Unix()); err != nil {
 			return err
 		}
-		var ownerKey, ownerRun string
-		if err := tx.QueryRow(`SELECT api_key_id, run_id FROM gateway_photon_requests WHERE request_id = ?`, rec.ID).Scan(&ownerKey, &ownerRun); err != nil {
+		var ownerKey, ownerRun, ownerAccount string
+		if err := tx.QueryRow(`SELECT api_key_id, run_id, COALESCE(account_id, '') FROM gateway_photon_requests WHERE request_id = ?`, rec.ID).Scan(&ownerKey, &ownerRun, &ownerAccount); err != nil {
 			return err
 		}
 		if ownerKey != rec.APIKeyID || ownerRun != rec.RunID {
 			return fmt.Errorf("gateway request ID %q belongs to another billing identity", rec.ID)
+		}
+		if ownerAccount == "" && strings.TrimSpace(rec.AccountID) != "" {
+			if _, err := tx.Exec(`UPDATE gateway_photon_requests SET account_id = ? WHERE request_id = ?`, strings.TrimSpace(rec.AccountID), rec.ID); err != nil {
+				return err
+			}
 		}
 	}
 	// Rejections decided before routing keep a row but must not accumulate key
@@ -264,12 +269,12 @@ func (s *Store) RecordGatewayUsage(rec GatewayUsageRecord) error {
 		}
 	}
 	if photonStateRank(photonState) > 0 {
-		if err := updateGatewayUsagePhoton(tx, rec.ID, photonState, photonCost); err != nil {
+		if err := updateGatewayUsagePhoton(tx, rec.ID, rec.AccountID, photonState, photonCost); err != nil {
 			return err
 		}
 	} else if rec.RunID != "" {
 		// A replay of an already observed run starts out shared immediately.
-		if err := updateGatewayUsagePhoton(tx, rec.ID, rec.PhotonState, 0); err != nil {
+		if err := updateGatewayUsagePhoton(tx, rec.ID, rec.AccountID, rec.PhotonState, 0); err != nil {
 			return err
 		}
 	}

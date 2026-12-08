@@ -174,10 +174,13 @@ func (p *photonTracker) apply(item *photonPending, round bohrium.SciXBillingRoun
 	}
 	// A zero estimate is still known pricing and must advance the state.
 	if item.ForceRefresh || cost != item.LastCost || state != item.LastState {
-		if err := p.store.UpdateGatewayUsagePhoton(item.RequestID, item.APIKeyID, state, cost); err == nil {
+		if err := p.store.UpdateGatewayUsagePhotonForAccount(item.RequestID, item.APIKeyID, item.AccountID, state, cost); err == nil {
 			item.LastCost = cost
 			item.LastState = state
 			item.ForceRefresh = false
+			// A recorded amount is the only thing that arms the account's fixed
+			// post-settlement balance window.
+			p.armBalanceRefreshWindow(item.AccountID)
 			if item.PricedOnly && cost > item.InitialCost {
 				p.dropPending(item)
 				return
@@ -198,9 +201,14 @@ func (p *photonTracker) dropPending(item *photonPending) {
 }
 
 func (p *photonTracker) finish(item *photonPending, state string, cost float64) bool {
-	if err := p.store.UpdateGatewayUsagePhoton(item.RequestID, item.APIKeyID, state, cost); err != nil {
+	if err := p.store.UpdateGatewayUsagePhotonForAccount(item.RequestID, item.APIKeyID, item.AccountID, state, cost); err != nil {
 		log.Printf("[billing] request=%s persist cost failed: %v", item.RequestID, err)
 		return false
+	}
+	// Only a recorded priced/settled amount starts the account's balance window;
+	// unknown never does, because it carries no number to reconcile against.
+	if state == store.PhotonStatePriced || state == store.PhotonStateSettled {
+		p.armBalanceRefreshWindow(item.AccountID)
 	}
 	p.mu.Lock()
 	item.LastCost = cost

@@ -17,6 +17,38 @@ export interface AccountScheduleInfo {
   lastRunSummary?: string
 }
 
+/** The stable per-account Web fingerprint the backend presents upstream. */
+export interface DeviceProfile {
+  presetId: string
+  screenWidth: number
+  screenHeight: number
+  memoryGB: number
+  userAgent: string
+}
+
+/**
+ * One selectable desktop Chrome identity. `version`/`revision` identify the Chrome
+ * for Testing build the identity is pinned to; `userAgent` is the reduced UA that
+ * build actually reports (Chrome/<major>.0.0.0), never the full build number.
+ */
+export interface ChromeCatalogOption {
+  version: string
+  revision: string
+  platform: string
+  major: number
+  userAgent: string
+}
+
+/** The admin catalog view served by GET /api/device-profile/chrome-versions. */
+export interface ChromeCatalogResponse {
+  ok: boolean
+  timestamp: string
+  source: "official" | "fallback"
+  stale: boolean
+  warning?: string
+  options: ChromeCatalogOption[]
+}
+
 export interface AccountSummaryView {
   id: string
   userId: number
@@ -40,12 +72,18 @@ export interface AccountSummaryView {
   orgBalance: number
   walletBalanceCny: number
   balanceUpdatedAt?: string
+  /** 有效余额来自结算后的本地估算，而非实时查询；个人/组织两列仍为上次实查快照。 */
+  balanceEstimated?: boolean
+  /** 估算的生成时间；与 balanceUpdatedAt（实查时间）分开表示。 */
+  balanceEstimatedAt?: string
   healthStatus: "active" | "expired" | "insufficient" | "cooldown" | string
   cooldownUntil?: string
   lastError?: string
   lastScheduledDay?: string
   lastRunAt?: string
   lastRunSummary?: string
+  /** 账号的设备档案；升级前创建的行可能缺失。 */
+  deviceProfile?: DeviceProfile
   displayName: string
   effectiveBalance: number
   weightPercent: number
@@ -310,6 +348,11 @@ export interface PoolMemberView {
   healthy: boolean
   healthStatus?: string
   activeBindings: number
+  /** Absent/zero means this account's photons were never queried by hand. */
+  balanceUpdatedAt?: string
+  /** 有效余额为结算后的估算值，而非实时查询结果。 */
+  balanceEstimated?: boolean
+  balanceEstimatedAt?: string
 }
 
 export interface SessionBindingItem {
@@ -436,6 +479,8 @@ export interface GatewayStatusResponse {
     ttlDays?: number
   }
   accounts: AccountSummaryView[]
+  /** Same aggregate the overview returns; used to merge a single refreshed row in place. */
+  accountSummary?: AccountOverviewSummary
   bindings: SessionBindingItem[]
   catalog?: { data?: SciXModelItem[] } | null
   catalogError?: string

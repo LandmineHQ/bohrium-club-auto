@@ -9,6 +9,7 @@ import (
 	"bohrium-club-auto/internal/chromehttp"
 	"bohrium-club-auto/internal/config"
 	"bohrium-club-auto/internal/desktopcompat"
+	"bohrium-club-auto/internal/deviceprofile"
 	"bohrium-club-auto/internal/store"
 )
 
@@ -24,6 +25,20 @@ type Manager struct {
 	mu        sync.RWMutex
 	endpoints Endpoints
 	clients   map[string]*Client
+
+	// refreshMu guards refreshing, the set of in-flight single-account live
+	// balance queries. A manual query, an account-detail load and a
+	// settlement-driven refresh often coincide; they must share one upstream call
+	// so a slower older response cannot overwrite a newer snapshot.
+	refreshMu  sync.Mutex
+	refreshing map[string]*balanceRefreshCall
+}
+
+// balanceRefreshCall is one in-flight shareable live balance query.
+type balanceRefreshCall struct {
+	done   chan struct{}
+	assets *PointsAndCapacity
+	err    error
 }
 
 // NewManager creates a multi-account Bohrium client manager.
@@ -35,6 +50,7 @@ func NewManager(httpClient *chromehttp.Client, cfg *config.Manager, st *store.St
 		sharedCatalog: &sharedCatalogCache{},
 		endpoints:     defaultEndpoints(),
 		clients:       make(map[string]*Client),
+		refreshing:    make(map[string]*balanceRefreshCall),
 	}
 }
 
@@ -116,8 +132,13 @@ func (m *Manager) InvalidateSciXCatalogCaches() {
 }
 
 // ForAccount returns the cached per-account Client bound to accountID.
+// The device profile is read once, when the client is created; afterwards the
+// cached client is returned directly, so the gateway's per-request path costs no
+// database query. An operator edit calls InvalidateAccountClient, which makes the
+// next request rebuild this account's client — and only this one.
 func (m *Manager) ForAccount(accountID string) *Client {
 	id := strings.TrimSpace(accountID)
+
 	m.mu.RLock()
 	if cli, ok := m.clients[id]; ok {
 		m.mu.RUnlock()
@@ -131,32 +152,91 @@ func (m *Manager) ForAccount(accountID string) *Client {
 	if cli, ok := m.clients[id]; ok {
 		return cli
 	}
-	cli := NewClient(m.http, m.cfg, m.store.ForAccount(id))
+	profile := m.deviceProfileFor(id)
+	scope := m.store.ForAccount(id)
+	cli := NewClient(m.http.WithProfile(profile), m.cfg, scope)
+	cli.device = profile
 	cli.sharedCatalog = m.sharedCatalog
 	cli.SetEndpoints(ep)
 	m.clients[id] = cli
 	return cli
 }
 
+// InvalidateAccountClient drops a cached client so the next request rebuilds it.
+// An operator edit to an account's device profile must call this; no other path
+// needs to, because nothing else changes a profile after creation.
+func (m *Manager) InvalidateAccountClient(accountID string) {
+	if m == nil {
+		return
+	}
+	id := strings.TrimSpace(accountID)
+	if id == "" {
+		return
+	}
+	m.mu.Lock()
+	delete(m.clients, id)
+	m.mu.Unlock()
+}
+
+// deviceProfileFor reads an account's persisted fingerprint without failing the
+// request path: an unknown or unreadable profile falls back to the legacy default
+// that pre-upgrade accounts were already using.
+func (m *Manager) deviceProfileFor(accountID string) deviceprofile.Profile {
+	if m == nil || m.store == nil || accountID == "" {
+		return deviceprofile.Default()
+	}
+	if p, ok, err := m.store.DeviceProfileForAccount(accountID); err == nil && ok {
+		return p.Normalize()
+	}
+	return deviceprofile.LegacyDefault(m.http.UserAgent())
+}
+
 // ForLogin returns a short-lived Client and LoginScope used when adding or re-authenticating a Bohrium account.
 // Newly authenticated accounts are persisted with PoolEnabled=false by default.
 func (m *Manager) ForLogin(label string) (*Client, *store.LoginScope) {
+	return m.ForLoginWithProfile(label, deviceprofile.Profile{})
+}
+
+// ForLoginWithProfile is ForLogin with a device profile the caller has already
+// reserved. A WeChat QR flow uses it so every poll of one QR code, and the phone
+// binding that follows, all describe the same device.
+func (m *Manager) ForLoginWithProfile(label string, candidate deviceprofile.Profile) (*Client, *store.LoginScope) {
 	m.mu.RLock()
 	ep := m.endpoints
 	m.mu.RUnlock()
 
-	scope := m.store.ForLogin(label)
-	cli := NewClient(m.http, m.cfg, scope)
+	scope := m.store.ForLoginWithProfile(label, candidate)
+	profile := candidate.Normalize()
+	if profile.IsZero() {
+		if p, ok, err := scope.DeviceProfile(); err == nil && ok {
+			profile = p
+		}
+	}
+	cli := NewClient(m.http.WithProfile(profile), m.cfg, scope)
+	cli.device = profile
 	cli.SetEndpoints(ep)
 	return cli, scope
 }
 
 // Ephemeral returns a client suitable for pre-authentication operations (WeChat QR, OAuth URL, OTP send, PDF count).
+// It presents the legacy default device, because no account exists yet to supply
+// one; a QR flow that has already reserved a profile uses EphemeralWithProfile.
 func (m *Manager) Ephemeral() *Client {
+	return m.EphemeralWithProfile(deviceprofile.Profile{})
+}
+
+// EphemeralWithProfile is Ephemeral with an explicit device profile, so a QR flow
+// can present the same device it will later assign to the new account.
+func (m *Manager) EphemeralWithProfile(profile deviceprofile.Profile) *Client {
 	m.mu.RLock()
 	ep := m.endpoints
 	m.mu.RUnlock()
-	cli := NewClient(m.http, m.cfg, m.store)
+	chosen := profile.Normalize()
+	if chosen.IsZero() {
+		chosen = deviceprofile.LegacyDefault(m.http.UserAgent())
+	}
+	cli := NewClient(m.http.WithProfile(chosen), m.cfg, m.store)
+	cli.device = chosen
 	cli.SetEndpoints(ep)
 	return cli
 }
@@ -172,16 +252,56 @@ func (m *Manager) DeleteAccount(accountID string) error {
 
 // RefreshAccountBalance queries live Bohrium photon/org/wallet balances for accountID and persists the snapshot.
 // If the stored account has no nickname yet, it also performs a best-effort profile backfill.
+//
+// Concurrent callers for the same account share a single upstream query, so a
+// manual query and a settlement-driven one never race to overwrite each other's
+// snapshot. Callers still honour their own context: waiting for a shared call is
+// abandoned when the caller goes away, while the shared call keeps running for
+// whoever is still waiting.
 func (m *Manager) RefreshAccountBalance(ctx context.Context, accountID string) (*PointsAndCapacity, error) {
-	cli := m.ForAccount(accountID)
+	id := strings.TrimSpace(accountID)
+	if id == "" {
+		return nil, ErrBohriumNotLoggedIn
+	}
+
+	m.refreshMu.Lock()
+	if call, ok := m.refreshing[id]; ok {
+		m.refreshMu.Unlock()
+		select {
+		case <-call.done:
+			return call.assets, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &balanceRefreshCall{done: make(chan struct{})}
+	m.refreshing[id] = call
+	m.refreshMu.Unlock()
+
+	defer func() {
+		m.refreshMu.Lock()
+		delete(m.refreshing, id)
+		m.refreshMu.Unlock()
+		close(call.done)
+	}()
+
+	cli := m.ForAccount(id)
 	assets, err := cli.GetPointsAndCapacity(ctx)
 	if err != nil {
+		call.err = err
 		return nil, err
 	}
-	_ = m.store.UpdateAccountBalance(accountID, assets.PhotonBalance, assets.OrgBalance, assets.WalletBalance)
-	if acc, ok, _ := m.store.GetAccount(accountID); ok && acc != nil && strings.TrimSpace(acc.Nickname) == "" {
+	// A failed snapshot write must surface: the caller would otherwise report a
+	// balance it never actually stored, and the local estimate would keep
+	// subtracting from a baseline that was never refreshed.
+	if err := m.store.UpdateAccountBalance(id, assets.PhotonBalance, assets.OrgBalance, assets.WalletBalance); err != nil {
+		call.err = err
+		return nil, err
+	}
+	if acc, ok, _ := m.store.GetAccount(id); ok && acc != nil && strings.TrimSpace(acc.Nickname) == "" {
 		_, _, _ = cli.SyncProfile(ctx)
 	}
+	call.assets = assets
 	return assets, nil
 }
 
@@ -210,29 +330,6 @@ func (m *Manager) SyncMissingProfiles(ctx context.Context) int {
 		cancel()
 	}
 	return updated
-}
-
-// RefreshStaleBalances updates balance snapshots for pooled accounts whose balance is older than maxAge.
-func (m *Manager) RefreshStaleBalances(ctx context.Context, maxAge time.Duration) {
-	accounts, err := m.store.ListPoolAccounts()
-	if err != nil {
-		return
-	}
-	now := time.Now().UTC()
-	for _, acc := range accounts {
-		if ctx.Err() != nil {
-			return
-		}
-		if acc.Token == "" || (!acc.ExpiresAt.IsZero() && !acc.ExpiresAt.After(now)) {
-			continue
-		}
-		if !acc.BalanceUpdatedAt.IsZero() && now.Sub(acc.BalanceUpdatedAt) < maxAge {
-			continue
-		}
-		subCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		_, _ = m.RefreshAccountBalance(subCtx, acc.ID)
-		cancel()
-	}
 }
 
 // WarmSciXCatalog eagerly populates the per-account and shared SciX model catalog cache

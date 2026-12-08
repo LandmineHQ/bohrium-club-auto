@@ -3,7 +3,9 @@ import { toast } from "sonner"
 import { CheckSquare, FileDown, FileUp, Play, Plus, RefreshCw, Trash2 } from "lucide-react"
 import { apiRequest } from "@/lib/api"
 import { pollTaskJob, type TaskJobStartResponse } from "@/lib/taskJobs"
-import { cn, formatNum } from "@/lib/utils"
+import { hasBalanceSnapshot } from "@/lib/balanceState"
+import { accountQueueLabel } from "@/lib/accountLoadState"
+import { cn, formatNum, formatTime } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -17,6 +19,7 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { AccountExportDialog, AccountImportDialog } from "./AccountTransferDialogs"
+import { AccountDeviceProfileDialog } from "./AccountDeviceProfileDialog"
 import type {
   AccountBatchResultResponse,
   AccountSummaryView,
@@ -25,27 +28,34 @@ import type {
 
 interface AccountsTableProps {
   accounts: AccountSummaryView[]
+  /** False until the local snapshot arrives; unresolved is not the same as empty. */
+  accountsLoaded: boolean
   selectedAccountId: string
   poolCount: number
   activeJobs?: TaskJob[] | null
   onSelectAccount: (id: string) => void
   onOpenLogin: () => void
   onRefreshAll: () => Promise<void>
+  /** Queries live photons for a single account; resolves after the row has been merged. */
+  onRefreshBalance: (id: string) => Promise<void>
 }
 
 export function AccountsTable({
   accounts,
+  accountsLoaded,
   selectedAccountId,
   poolCount,
   activeJobs = [],
   onSelectAccount,
   onOpenLogin,
   onRefreshAll,
+  onRefreshBalance,
 }: AccountsTableProps) {
   const [busyAction, setBusyAction] = useState<string>("")
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [importOpen, setImportOpen] = useState(false)
   const [exportOpen, setExportOpen] = useState(false)
+  const [deviceAccount, setDeviceAccount] = useState<AccountSummaryView | null>(null)
   const safeActiveJobs = Array.isArray(activeJobs) ? activeJobs : []
   const serverBatchRunning = safeActiveJobs.some(
     (j) =>
@@ -271,16 +281,13 @@ export function AccountsTable({
     }
   }
 
-  async function refreshAllBalances() {
-    setBusyAction("bal-all")
+  async function refreshOneBalance(acc: AccountSummaryView) {
+    setBusyAction(`bal:${acc.id}`)
     try {
-      const res = await apiRequest<{ refreshed?: number }>("/api/accounts/refresh-balances", {
-        method: "POST",
-      })
-      toast.success(`已刷新 ${res.refreshed || 0} 个账号余额`)
-      await onRefreshAll()
+      await onRefreshBalance(acc.id)
+      toast.success(`已刷新 ${acc.displayName} 的光子余额`)
     } catch (err) {
-      toast.error("批量刷新余额失败: " + (err instanceof Error ? err.message : ""))
+      toast.error("刷新余额失败: " + (err instanceof Error ? err.message : ""))
     } finally {
       setBusyAction("")
     }
@@ -329,11 +336,12 @@ export function AccountsTable({
           <div className="flex flex-wrap items-center gap-2">
             <CardTitle>多账号管理与随机波动签到</CardTitle>
             <Badge variant="mono">
-              {accounts.length} 账号 · {poolCount} 入池
+              {accountQueueLabel(accounts.length, accountsLoaded)}
+              {accountsLoaded && ` · ${poolCount} 入池`}
             </Badge>
           </div>
           <CardDescription>
-            每个账号独立分配唯一 <code>storeId</code> 与每日随机签到时间点（同天稳定、跨天洗牌、账号间错峰执行）；新登录账号默认不进入 OpenAI 路由池。
+            每个账号独立分配唯一 <code>storeId</code> 与每日随机签到时间点（同天稳定、跨天洗牌、账号间错峰执行）；新登录账号默认不进入 OpenAI 路由池。光子余额仅在点击余额列的刷新图标时向上游查询，列表其余时间展示最近一次快照。
           </CardDescription>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -345,20 +353,11 @@ export function AccountsTable({
             <FileUp className="h-3.5 w-3.5" />
             导入账号
           </Button>
-          <Button variant="outline" size="sm" onClick={() => setExportOpen(true)} disabled={accounts.length === 0}>
+          <Button variant="outline" size="sm" onClick={() => setExportOpen(true)} disabled={!accountsLoaded || accounts.length === 0}>
             <FileDown className="h-3.5 w-3.5" />
             {selectedCount > 0 ? `导出选中 (${selectedCount})` : "导出全部"}
           </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={busyAction === "bal-all"}
-            onClick={refreshAllBalances}
-          >
-            <RefreshCw className={cn("h-3.5 w-3.5", busyAction === "bal-all" && "animate-spin")} />
-            刷新全部余额
-          </Button>
-          <Button size="sm" disabled={batchRunning} onClick={runAllAccounts}>
+          <Button size="sm" disabled={!accountsLoaded || batchRunning} onClick={runAllAccounts}>
             <Play className="h-3.5 w-3.5" />
             {batchRunning ? "后台签到中..." : "全部账号立即签到"}
           </Button>
@@ -419,7 +418,7 @@ export function AccountsTable({
                 className="h-4 w-4 cursor-pointer accent-foreground"
                 checked={allSelected}
                 aria-label={allSelected ? "取消全选账号" : "全选账号"}
-                disabled={selectedBusy}
+                disabled={!accountsLoaded || selectedBusy}
                 onChange={toggleSelectAll}
               />
             </TableHead>
@@ -432,7 +431,13 @@ export function AccountsTable({
           </TableRow>
         </TableHeader>
         <TableBody>
-          {accounts.length === 0 ? (
+          {!accountsLoaded ? (
+            <TableRow>
+              <TableCell colSpan={7} className="py-8 text-center text-muted-foreground">
+                正在读取本地账号快照…
+              </TableCell>
+            </TableRow>
+          ) : accounts.length === 0 ? (
             <TableRow>
               <TableCell colSpan={7} className="py-8 text-center text-muted-foreground">
                 暂无账号，请点击「+ 添加账号」登录玻尔账号，或通过「导入账号」粘贴 CSV
@@ -454,6 +459,7 @@ export function AccountsTable({
                 : "自动签到关闭"
               const labelSub =
                 a.label && a.nickname && a.label !== a.nickname ? `昵称 ${a.nickname} · ` : ""
+              const balanceKnown = hasBalanceSnapshot(a)
 
               return (
                 <TableRow
@@ -466,7 +472,7 @@ export function AccountsTable({
                       className="h-4 w-4 cursor-pointer accent-foreground"
                       checked={isChecked}
                       aria-label={`选择账号 ${a.displayName}`}
-                      disabled={selectedBusy}
+                      disabled={!accountsLoaded || selectedBusy}
                       onChange={(e) => toggleSelected(a.id, e.target.checked)}
                     />
                   </TableCell>
@@ -480,11 +486,47 @@ export function AccountsTable({
                     </div>
                   </TableCell>
                   <TableCell className="tabular-nums">
-                    <div>
-                      <strong className="font-semibold">{formatNum(a.photonBalance)}</strong> 光子
+                    <div className="flex items-center gap-1.5">
+                      {balanceKnown ? (
+                        <strong className="font-semibold">{formatNum(a.photonBalance)}</strong>
+                      ) : (
+                        <span className="font-medium text-muted-foreground">未查询</span>
+                      )}
+                      {balanceKnown && <span>光子</span>}
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className="h-5 w-5 shrink-0 p-0 text-muted-foreground hover:text-foreground"
+                        aria-label={`查询 ${a.displayName} 光子余额`}
+                        title="查询该账号光子余额"
+                        disabled={busyAction === `bal:${a.id}`}
+                        onClick={() => refreshOneBalance(a)}
+                      >
+                        <RefreshCw
+                          className={cn(
+                            "h-3.5 w-3.5",
+                            busyAction === `bal:${a.id}` && "animate-spin"
+                          )}
+                        />
+                      </Button>
                     </div>
                     <div className="mt-0.5 text-[11px] text-muted-foreground">
-                      组织 {formatNum(a.orgBalance)} · 有效 {formatNum(a.effectiveBalance)}
+                      {balanceKnown ? (
+                        <>
+                          组织 {formatNum(a.orgBalance)} · 有效 {formatNum(a.effectiveBalance)}
+                          {a.balanceEstimated && <span className="text-foreground">（估算）</span>}
+                          <br />
+                          更新于 {formatTime(a.balanceUpdatedAt)}
+                          {a.balanceEstimated && a.balanceEstimatedAt && (
+                            <>
+                              <br />
+                              估算于 {formatTime(a.balanceEstimatedAt)}
+                            </>
+                          )}
+                        </>
+                      ) : (
+                        "点击刷新图标查询"
+                      )}
                     </div>
                   </TableCell>
                   <TableCell>
@@ -559,6 +601,9 @@ export function AccountsTable({
                       <Button variant="ghost" size="xs" onClick={() => renameAccount(a)}>
                         备注
                       </Button>
+                      <Button variant="ghost" size="xs" onClick={() => setDeviceAccount(a)}>
+                        设备
+                      </Button>
                       <Button
                         variant="ghost"
                         size="xs"
@@ -594,6 +639,14 @@ export function AccountsTable({
         onOpenChange={setExportOpen}
         selectedIds={selectedAccounts.map((a) => a.id)}
         accountCount={accounts.length}
+      />
+      <AccountDeviceProfileDialog
+        account={deviceAccount}
+        open={deviceAccount !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeviceAccount(null)
+        }}
+        onSaved={onRefreshAll}
       />
     </Card>
   )

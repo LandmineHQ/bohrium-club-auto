@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
+
+	"bohrium-club-auto/internal/deviceprofile"
 )
 
 const (
@@ -65,14 +68,23 @@ type Account struct {
 	OrgBalance       float64   `json:"orgBalance"`
 	WalletBalanceCNY float64   `json:"walletBalanceCny"`
 	BalanceUpdatedAt time.Time `json:"balanceUpdatedAt,omitempty"`
-	HealthStatus     string    `json:"healthStatus"` // "active" | "expired" | "insufficient" | "cooldown"
-	CooldownUntil    time.Time `json:"cooldownUntil,omitempty"`
-	LastError        string    `json:"lastError,omitempty"`
-	LastScheduledDay string    `json:"lastScheduledDay,omitempty"`
-	LastRunAt        time.Time `json:"lastRunAt,omitempty"`
-	LastRunSummary   string    `json:"lastRunSummary,omitempty"`
-	CreatedAt        time.Time `json:"createdAt"`
-	UpdatedAt        time.Time `json:"updatedAt"`
+	// EffectiveBalanceEstimate is the settlement-adjusted combined photon total.
+	// It is only meaningful on top of a real snapshot (BalanceUpdatedAt); a nil
+	// value means no settlement has moved the balance since the last live query.
+	EffectiveBalanceEstimate *float64  `json:"effectiveBalanceEstimate,omitempty"`
+	BalanceEstimatedAt       time.Time `json:"balanceEstimatedAt,omitempty"`
+	HealthStatus             string    `json:"healthStatus"` // "active" | "expired" | "insufficient" | "cooldown"
+	CooldownUntil            time.Time `json:"cooldownUntil,omitempty"`
+	LastError                string    `json:"lastError,omitempty"`
+	LastScheduledDay         string    `json:"lastScheduledDay,omitempty"`
+	LastRunAt                time.Time `json:"lastRunAt,omitempty"`
+	LastRunSummary           string    `json:"lastRunSummary,omitempty"`
+	// DeviceProfile is the stable per-account Web fingerprint. It is assigned once
+	// at account creation and only changes when an operator saves an edit or asks
+	// for a new random profile.
+	DeviceProfile deviceprofile.Profile `json:"deviceProfile"`
+	CreatedAt     time.Time             `json:"createdAt"`
+	UpdatedAt     time.Time             `json:"updatedAt"`
 }
 
 // AuthState projects Account credentials into AuthState.
@@ -94,8 +106,15 @@ func (a Account) AuthState() AuthState {
 	}
 }
 
-// EffectiveBalance returns total spendable photons (personal photons + usable org balance) used for weighted routing.
+// EffectiveBalance returns total spendable photons used for weighted routing.
+// When settlements have consumed photons since the last live query, the stored
+// estimate of the combined total is authoritative; the personal and organization
+// fields stay exactly as the live query returned them, because a settlement does
+// not reveal how upstream split the charge between the two buckets.
 func (a Account) EffectiveBalance() float64 {
+	if a.EffectiveBalanceEstimate != nil && !a.BalanceUpdatedAt.IsZero() {
+		return math.Max(0, *a.EffectiveBalanceEstimate)
+	}
 	total := 0.0
 	if a.PhotonBalance > 0 {
 		total += a.PhotonBalance
@@ -104,6 +123,12 @@ func (a Account) EffectiveBalance() float64 {
 		total += a.OrgBalance
 	}
 	return total
+}
+
+// BalanceIsEstimate reports whether EffectiveBalance currently comes from local
+// settlement accounting rather than a live upstream reading.
+func (a Account) BalanceIsEstimate() bool {
+	return a.EffectiveBalanceEstimate != nil && !a.BalanceUpdatedAt.IsZero()
 }
 
 // DisplayName returns the user-friendly name for UI & logs.
@@ -206,11 +231,23 @@ type Store struct {
 	db      *sql.DB
 	dbPath  string
 	dataDir string
+	// legacyUserAgent is the Web User-Agent accounts created before device
+	// profiles existed were already sending. It backfills those rows so an
+	// upgrade never changes a live account's fingerprint.
+	legacyUserAgent string
 }
 
 // Open initializes (or opens) <dataDir>/bohrium.db in WAL mode, creates schema idempotently,
 // migrates any legacy single-account state.json / responses.json once, and purges expired bindings.
 func Open(dataDir string) (*Store, error) {
+	return OpenWithOptions(dataDir, "")
+}
+
+// OpenWithOptions is Open with the Web User-Agent that pre-existing accounts were
+// already using. Accounts created before device profiles existed are backfilled
+// with that value, so an upgrade never changes a live account's fingerprint.
+// New accounts still receive a randomly chosen profile from the login path.
+func OpenWithOptions(dataDir, legacyUserAgent string) (*Store, error) {
 	var dsn, dbPath string
 	if strings.TrimSpace(dataDir) == "" {
 		dsn = "file::memory:?cache=shared&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)"
@@ -242,9 +279,10 @@ func Open(dataDir string) (*Store, error) {
 	}
 
 	s := &Store{
-		db:      db,
-		dbPath:  dbPath,
-		dataDir: dataDir,
+		db:              db,
+		dbPath:          dbPath,
+		dataDir:         dataDir,
+		legacyUserAgent: strings.TrimSpace(legacyUserAgent),
 	}
 	if err := s.initSchema(); err != nil {
 		_ = db.Close()
@@ -252,6 +290,13 @@ func Open(dataDir string) (*Store, error) {
 	}
 	if dataDir != "" {
 		_ = s.migrateLegacyFiles(dataDir)
+	}
+	// The legacy JSON import inserts accounts after initSchema has run, so the
+	// backfill is applied once more to cover those rows. It only touches rows with
+	// an empty profile, so a second pass is harmless.
+	if err := s.ensureDeviceProfileColumn(s.legacyUserAgent); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate accounts device profile: %w", err)
 	}
 	_, _ = s.PurgeExpiredSessionBindings(time.Now().UTC())
 	return s, nil

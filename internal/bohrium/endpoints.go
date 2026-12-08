@@ -13,6 +13,7 @@ import (
 	"bohrium-club-auto/internal/chromehttp"
 	"bohrium-club-auto/internal/config"
 	"bohrium-club-auto/internal/desktopcompat"
+	"bohrium-club-auto/internal/deviceprofile"
 	"bohrium-club-auto/internal/store"
 )
 
@@ -62,13 +63,6 @@ const (
 	TaskKeyLiteratureReading  = "bohrium_literature_reading"
 	TaskKeyAcademicWriting    = "bohrium_academic_writing"
 	TaskKeyClientSkipped      = TaskKeyScienceSpaceClient // Deprecated alias retained for backward compatibility
-
-	// The reader page binds its chat turn to a specific agent and attaches the selected
-	// PDF through the top-level knowledge channel; these are web-session values, not
-	// desktop-version shaping values, so they stay compile-time constants.
-	ReaderChatAgentID        = "multi_turn"
-	ReaderKnowledgeEntry     = "main_agent"
-	ReaderKnowledgeScopeMode = "selected_pdf"
 )
 
 // Endpoints allows overriding upstream base URLs (e.g., for httptest unit tests).
@@ -134,16 +128,65 @@ type Client struct {
 
 	// Optional override for reader document status polling interval (tests only; defaults to 2s/3s).
 	readerPollInterval time.Duration
+
+	// device is the Web fingerprint this account presents: its User-Agent already
+	// lives on the http client, and the screen/memory values come from the
+	// persisted per-account profile.
+	device deviceprofile.Profile
 }
 
 // NewClient creates a Bohrium API client bound to the given AccountStore.
 func NewClient(httpClient *chromehttp.Client, cfg *config.Manager, st AccountStore) *Client {
-	return &Client{
+	cli := &Client{
 		http:      httpClient,
 		cfg:       cfg,
 		store:     st,
 		endpoints: defaultEndpoints(),
 	}
+	cli.device = cli.resolveDeviceProfile()
+	return cli
+}
+
+// resolveDeviceProfile reads the account's persisted fingerprint. A store that
+// does not implement DeviceProfileStore (older test fakes), or an account whose
+// row cannot be read, falls back to the legacy default so a request never fails
+// merely because the device is unknown.
+func (c *Client) resolveDeviceProfile() deviceprofile.Profile {
+	if c == nil {
+		return deviceprofile.Default()
+	}
+	if scoped, ok := c.store.(deviceprofileSource); ok {
+		if p, found, err := scoped.DeviceProfile(); err == nil && found {
+			return p.Normalize()
+		}
+	}
+	return deviceprofile.LegacyDefault(c.webUserAgent())
+}
+
+// webUserAgent reports the browser channel's User-Agent, tolerating a client built
+// without one (several tests construct a Bohrium client purely to exercise
+// request shaping).
+func (c *Client) webUserAgent() string {
+	if c == nil || c.http == nil {
+		return ""
+	}
+	return c.http.UserAgent()
+}
+
+// deviceprofileSource is the narrowest capability a store must offer for a client
+// to learn its account's fingerprint. Both the per-account scope and the login
+// scope implement it.
+type deviceprofileSource interface {
+	DeviceProfile() (deviceprofile.Profile, bool, error)
+}
+
+// DeviceProfile reports the device fingerprint this client presents to the Web
+// channel. It is a copy, so a caller cannot mutate the client's identity.
+func (c *Client) DeviceProfile() deviceprofile.Profile {
+	if c == nil {
+		return deviceprofile.Profile{}
+	}
+	return c.device
 }
 
 // SetEndpoints overrides upstream base URLs for testing.
