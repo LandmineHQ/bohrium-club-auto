@@ -35,7 +35,7 @@ docker compose up -d --build
 
 ## 3. CI 构建
 
-`.github/workflows/ci.yml` 在 push `main`、PR、push `v*` tag 和手动触发时执行，是唯一的构建入口：
+`.github/workflows/ci.yml` 在 push `main`、PR 与手动触发时执行，是唯一的构建入口；它不监听任何版本 tag：
 
 ```text
 typecheck ─┐
@@ -56,18 +56,18 @@ go-check ──┘
 
 | Workflow | 触发方式 | 流程说明 |
 | --- | --- | --- |
-| `.github/workflows/publish-binaries.yml` | `v*` tag push / 手动 | 解析 tag 的 CI run → 下载五平台 90 天 artifact → 校验 commit/run/hash → 打包 `.zip`/`.tar.gz` + `SHA256SUMS.txt` → 直接创建公开 GitHub Release |
-| `.github/workflows/publish-docker-image.yml` | `v*` tag push / 手动 | 解析 tag 的 CI run → 下载 OCI archive → 校验双架构 index → `skopeo copy --all` 推送 GHCR |
+| `.github/workflows/publish-binaries.yml` | `v*` tag push / 手动 | 一次性定位 tag commit 已成功的 `ci` main push run → 下载五平台 90 天 artifact → 校验 commit/run/hash → 打包 `.zip`/`.tar.gz` + `SHA256SUMS.txt` → 直接创建公开 GitHub Release |
+| `.github/workflows/publish-docker-image.yml` | `v*` tag push / 手动 | 一次性定位同一 `ci` run → 下载 OCI archive → 校验双架构 index → `skopeo copy --all` 推送 GHCR |
 | `.github/workflows/deploy-docs.yml` | Push (`docs-site/**`) / 手动 | 构建 VitePress 文档并部署至 GitHub Pages |
 
-两个发布流程都只消费 CI 成品，不重新编译。它们使用同一套 `.github/scripts/resolve-ci-run.mjs`：优先获取 tag 的最终 commit（兼容 annotated tag），再按 `workflow_id`、`push` 事件、tag 名和完整 `head_sha` 精确匹配 CI run；自动模式每 15 秒轮询、最多等待 60 分钟，手动可填 `ci_run_id`，但其 commit 也必须等于 tag commit。CI run 失败、取消、身份变化或超时都会直接终止发布。
+两个发布流程都只消费 CI 成品，不重新编译。版本 tag 只用于发布：由 `.github/scripts/resolve-ci-run.mjs` 把 tag（含 annotated tag）解析为最终 commit，再一次性查询该 commit 的 `ci` main push run，按 workflow、路径、`push` 事件、`head_branch=main` 与完整 `head_sha` 严格匹配。自动发布不轮询也不等待，该 commit 尚无成功 CI 时立即失败；手动发布必须提供该 commit 已成功 `ci` run 的 `ci_run_id`，同样不会自动寻找替代 run。
 
 发布规则：
 
-- **手动版本**：任意合法 Docker tag（以字母/数字/`_` 开头，仅含字母、数字、`.`、`_`、`-`，最长 128）；自动触发仅 `v*`，也仅这类 tag 自动发布。
+- **手动版本**：任意合法 Docker tag（以字母/数字/`_` 开头，仅含字母、数字、`.`、`_`、`-`，最长 128）；自动触发仅 `v*`，也仅这类 tag 自动发布。手动发布必须同时填写已成功 `ci` run 的 `ci_run_id`。
 - **GitHub Release**：默认直接发布，不经过 draft；手动可勾选 pre-release，自动触发按 tag 是否含 `-` 判断。已存在 Release 时直接失败，不覆盖或改附件。
 - **GHCR**：`also_latest` 默认勾选。版本 tag 不可覆盖（已存在则失败）；`latest` 是滚动标签，显式勾选时允许覆盖。版本 tag 的查询通过 GHCR Registry manifest 状态区分 `200`/`404`，其他状态一律失败。
-- **等待期间防错**：在下载与创建 Release/推送镜像前重新检查已存在状态，避免等待 CI 时被另一发布抢先。
+- **并发防错**：在下载与创建 Release/推送镜像前重新检查已存在状态，避免同时启动的另一发布抢先创建。
 
 ## 5. 支持平台
 

@@ -1,8 +1,10 @@
 name: publish-binaries
 
-# Publishes the binaries already built and smoke-tested by the ci run for a tag.
-# This workflow never compiles: it resolves the tag's ci run, downloads its
-# artifacts and creates a non-draft GitHub Release.
+# Publishes the binaries already built and smoke-tested by ci for a release
+# commit. This workflow never compiles: it looks up the successful `ci` run of
+# the tagged main commit exactly once, downloads that run's artifacts and
+# creates a non-draft GitHub Release. When that commit has no successful ci run
+# yet, the publish fails immediately instead of polling or waiting.
 on:
   push:
     tags: ["v*"]
@@ -13,9 +15,8 @@ on:
         required: true
         type: string
       ci_run_id:
-        description: "可选：指定 ci run id（其 head_sha 必须等于 tag commit）"
-        required: false
-        default: ""
+        description: "必填：该 tag commit 已成功的 ci run id"
+        required: true
         type: string
       prerelease:
         description: "标记为 pre-release"
@@ -35,7 +36,7 @@ jobs:
   publish:
     name: Publish release from CI artifacts
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -87,15 +88,14 @@ jobs:
             *) echo "::error::release lookup returned HTTP ${STATUS}" >&2; exit 1 ;;
           esac
 
-      - name: Resolve the ci run for this tag
+      - name: Resolve the successful ci run for this tag commit
         id: ci
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           CI_RUN_ID: ${{ inputs.ci_run_id }}
+          PUSHED_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
           REPOSITORY: ${{ github.repository }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CI_WAIT_TIMEOUT_MINUTES: "60"
-          CI_POLL_INTERVAL_SECONDS: "15"
         run: node .github/scripts/resolve-ci-run.mjs
 
       - name: Download CI binaries
@@ -223,7 +223,7 @@ jobs:
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${VERSION}")
           case "${STATUS}" in
             404) ;;
-            *) echo "::error::release ${VERSION} appeared while waiting (HTTP ${STATUS}); refusing to overwrite" >&2; exit 1 ;;
+            *) echo "::error::release ${VERSION} appeared during this run (HTTP ${STATUS}); refusing to overwrite" >&2; exit 1 ;;
           esac
 
       - name: Create published release

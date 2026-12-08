@@ -4,8 +4,9 @@ import { after, before, beforeEach, describe, it } from "node:test";
 
 import {
   ReleaseResolutionError,
+  isCiRunForCommit,
   resolveReleaseRun,
-  selectRun,
+  selectSuccessfulRun,
   validateVersion,
 } from "./resolve-ci-run.mjs";
 
@@ -17,7 +18,7 @@ const WORKFLOW_ID = 42;
 
 /** Minimal GitHub API double: keeps the resolver honest about its requests. */
 function createApi() {
-  const state = { visible: true, tagMissing: false, annotatedTag: false, tagSha: TAG_SHA, workflowId: WORKFLOW_ID };
+  const state = { tagMissing: false, annotatedTag: false, tagSha: TAG_SHA, workflowId: WORKFLOW_ID };
   const runs = new Map();
   const requests = [];
 
@@ -59,11 +60,7 @@ function createApi() {
     const listMatch = url.pathname.match(/^\/repos\/owner\/repo\/actions\/workflows\/(\d+)\/runs$/);
     if (listMatch) {
       const matching = [...runs.values()].filter(
-        (run) =>
-          state.visible &&
-          run.workflow_id === Number(listMatch[1]) &&
-          run.head_sha === url.searchParams.get("head_sha") &&
-          run.head_branch === url.searchParams.get("branch"),
+        (run) => run.head_sha === url.searchParams.get("head_sha"),
       );
       return send(200, { workflow_runs: matching });
     }
@@ -89,7 +86,7 @@ function runFixture(overrides = {}) {
     workflow_id: WORKFLOW_ID,
     path: ".github/workflows/ci.yml",
     event: "push",
-    head_branch: TAG,
+    head_branch: "main",
     head_sha: TAG_SHA,
     status: "completed",
     conclusion: "success",
@@ -115,7 +112,6 @@ after(async () => {
 beforeEach(() => {
   api.runs.clear();
   api.requests.length = 0;
-  api.state.visible = true;
   api.state.tagMissing = false;
   api.state.annotatedTag = false;
   api.state.tagSha = TAG_SHA;
@@ -128,16 +124,8 @@ const resolve = (options = {}) =>
     repository: REPOSITORY,
     token: "test-token",
     apiRoot,
-    timeoutMinutes: 1,
-    pollSeconds: 1,
-    sleep: async () => {},
     ...options,
   });
-
-const advancingClock = (step = 61_000) => {
-  let tick = 0;
-  return () => (tick += step);
-};
 
 describe("validateVersion", () => {
   it("accepts Docker-compatible release tags", () => {
@@ -153,65 +141,104 @@ describe("validateVersion", () => {
   });
 });
 
-describe("selectRun", () => {
-  const expected = { headSha: TAG_SHA, tag: TAG, workflowId: WORKFLOW_ID };
+describe("isCiRunForCommit", () => {
+  const expected = { headSha: TAG_SHA, workflowId: WORKFLOW_ID };
 
-  it("keeps the tag run and ignores a same-commit main run", () => {
-    const tagRun = runFixture({ id: 10 });
-    const mainRun = runFixture({ id: 11, head_branch: "main" });
-    assert.equal(selectRun([mainRun, tagRun], expected)?.id, 10);
+  it("requires ci on main at the exact commit", () => {
+    assert.equal(isCiRunForCommit(runFixture(), expected), true);
   });
 
-  it("picks the newest matching ci tag run", () => {
+  it("rejects a tag run, another branch, workflow or commit", () => {
+    for (const run of [
+      runFixture({ head_branch: TAG }),
+      runFixture({ head_branch: "release" }),
+      runFixture({ workflow_id: 999 }),
+      runFixture({ path: ".github/workflows/other.yml" }),
+      runFixture({ event: "pull_request" }),
+      runFixture({ event: "workflow_dispatch" }),
+      runFixture({ head_sha: OTHER_SHA }),
+    ]) {
+      assert.equal(isCiRunForCommit(run, expected), false);
+    }
+  });
+});
+
+describe("selectSuccessfulRun", () => {
+  const expected = { headSha: TAG_SHA, workflowId: WORKFLOW_ID };
+
+  it("ignores a same-commit tag run and picks the main run", () => {
+    const tagRun = runFixture({ id: 11, head_branch: TAG });
+    const mainRun = runFixture({ id: 10, created_at: "2026-12-01T00:00:00Z" });
+    assert.equal(selectSuccessfulRun([tagRun, mainRun], expected).id, 10);
+  });
+
+  it("picks the newest successful main run", () => {
     const older = runFixture({ id: 1, created_at: "2026-12-01T00:00:00Z" });
     const newer = runFixture({ id: 2, created_at: "2026-12-02T00:00:00Z" });
-    assert.equal(selectRun([older, newer], expected)?.id, 2);
+    assert.equal(selectSuccessfulRun([older, newer], expected).id, 2);
   });
 
-  it("rejects other workflows, events and commits", () => {
-    const wrongWorkflow = runFixture({ id: 3, workflow_id: 999 });
-    const pullRequest = runFixture({ id: 4, event: "pull_request" });
-    const wrongCommit = runFixture({ id: 5, head_sha: OTHER_SHA });
-    const manualDispatch = runFixture({ id: 6, event: "workflow_dispatch" });
+  it("skips a newer failed rerun in favour of an earlier success", () => {
+    const failed = runFixture({ id: 2, conclusion: "failure", created_at: "2026-12-02T00:00:00Z" });
+    const success = runFixture({ id: 1, created_at: "2026-12-01T00:00:00Z" });
+    assert.equal(selectSuccessfulRun([failed, success], expected).id, 1);
+  });
 
-    assert.equal(selectRun([wrongWorkflow, pullRequest, wrongCommit, manualDispatch], expected), undefined);
+  it("fails immediately when the commit has no ci run", () => {
+    assert.throws(() => selectSuccessfulRun([], expected), /has no ci push run on 'main'/);
+  });
+
+  it("reports the unfinished run without waiting", () => {
+    const running = runFixture({ id: 5, status: "in_progress", conclusion: null });
+    assert.throws(() => selectSuccessfulRun([running], expected), /no successful ci run: newest is run 5/);
+  });
+
+  it("reports a failed run without waiting", () => {
+    const failed = runFixture({ id: 6, conclusion: "failure" });
+    assert.throws(() => selectSuccessfulRun([failed], expected), /no successful ci run: newest is run 6 .*completed\/failure/);
   });
 });
 
 describe("resolveReleaseRun", () => {
-  it("resolves an annotated tag and waits for the matching ci run", async () => {
+  it("resolves an annotated tag to its successful main run with one lookup", async () => {
     api.state.annotatedTag = true;
-    api.addRun(runFixture({ id: 2001, status: "in_progress", conclusion: null }));
-    let polls = 0;
-    const result = await resolve({
-      sleep: async () => {
-        polls += 1;
-        api.runs.get(2001).status = "completed";
-        api.runs.get(2001).conclusion = "success";
-      },
-    });
+    api.addRun(runFixture({ id: 2001 }));
+    const result = await resolve();
 
     assert.equal(result.runId, 2001);
     assert.equal(result.headSha, TAG_SHA);
     assert.equal(result.tag, TAG);
-    assert.equal(polls, 1);
-    assert.ok(
-      api.requests.some((path) =>
-        path.startsWith(
-          "/repos/owner/repo/actions/workflows/42/runs?branch=v1.2.3&event=push&head_sha=",
-        ),
-      ),
-    );
+
+    const lists = api.requests.filter((path) => path.includes("/runs?"));
+    assert.equal(lists.length, 1);
+    assert.ok(lists[0].includes(`head_sha=${TAG_SHA}`));
+    assert.ok(lists[0].includes("event=push"));
+    assert.ok(!api.requests.some((path) => path.includes("/actions/runs/")));
+  });
+
+  it("rejects a tag whose commit has no ci run, without listing twice", async () => {
+    await assert.rejects(resolve(), /has no ci push run on 'main'/);
+    assert.equal(api.requests.filter((path) => path.includes("/runs?")).length, 1);
+  });
+
+  it("rejects a commit whose ci run is still running", async () => {
+    api.addRun(runFixture({ id: 2501, status: "queued", conclusion: null }));
+    await assert.rejects(resolve(), /still running|no successful ci run/);
   });
 
   it("rejects a manual run id built from another commit", async () => {
     api.addRun(runFixture({ id: 3001, head_sha: OTHER_SHA }));
-    await assert.rejects(resolve({ ciRunId: "3001" }), /is not a ci tag push/);
+    await assert.rejects(resolve({ ciRunId: "3001" }), /is not the ci main push/);
   });
 
   it("rejects a manual run id whose run belongs to another workflow", async () => {
     api.addRun(runFixture({ id: 3002, workflow_id: 999 }));
-    await assert.rejects(resolve({ ciRunId: "3002" }), /is not a ci tag push/);
+    await assert.rejects(resolve({ ciRunId: "3002" }), /is not the ci main push/);
+  });
+
+  it("rejects a manual run id that is a tag push instead of main", async () => {
+    api.addRun(runFixture({ id: 3004, head_branch: TAG }));
+    await assert.rejects(resolve({ ciRunId: "3004" }), /event 'push', head_branch 'v1.2.3'/);
   });
 
   it("accepts an exact manual run id and never lists runs", async () => {
@@ -219,35 +246,26 @@ describe("resolveReleaseRun", () => {
     const result = await resolve({ ciRunId: "3003" });
 
     assert.equal(result.runId, 3003);
-    assert.ok(!api.requests.some((path) => path.includes("/actions/workflows/42/runs")));
+    assert.ok(!api.requests.some((path) => path.includes("/runs?")));
   });
 
-  it("fails when the ci run concluded unsuccessfully", async () => {
+  it("fails when the manual ci run concluded unsuccessfully", async () => {
     api.addRun(runFixture({ id: 4001, conclusion: "failure" }));
     await assert.rejects(resolve({ ciRunId: "4001" }), /concluded 'failure'/);
   });
 
-  it("times out when the tag has no ci run", async () => {
-    await assert.rejects(resolve({ now: advancingClock() }), /timed out waiting for a ci run/);
+  it("fails when the manual ci run is still running", async () => {
+    api.addRun(runFixture({ id: 4002, status: "in_progress", conclusion: null }));
+    await assert.rejects(resolve({ ciRunId: "4002" }), /still running/);
+  });
+
+  it("fails when the manual ci run does not exist", async () => {
+    await assert.rejects(resolve({ ciRunId: "4999" }), /does not exist/);
   });
 
   it("fails when the tag does not exist", async () => {
     api.state.tagMissing = true;
     await assert.rejects(resolve(), /does not exist/);
-  });
-
-  it("times out when only a different commit has a ci run", async () => {
-    api.state.tagSha = OTHER_SHA;
-    api.addRun(runFixture({ id: 5001 }));
-    await assert.rejects(resolve({ now: advancingClock() }), /commit b{40}/);
-  });
-
-  it("fails when waiting exceeds the timeout", async () => {
-    api.addRun(runFixture({ id: 6001, status: "queued", conclusion: null }));
-    await assert.rejects(
-      resolve({ ciRunId: "6001", now: advancingClock() }),
-      /timed out waiting for ci run 6001/,
-    );
   });
 
   it("rejects non-numeric manual run ids before any request", async () => {

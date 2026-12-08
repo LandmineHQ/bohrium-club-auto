@@ -1,18 +1,20 @@
 #!/usr/bin/env node
 // Resolves the ci workflow run that produced the artifacts for a release tag.
 //
-// Binding rule: a release may only publish binaries and images whose CI run
-// head_sha equals the tag's peeled commit and whose head_branch is that tag.
-// A manual run id is never trusted on its own; every candidate is checked on
-// every poll so a rerun cannot redirect publication to another commit.
+// Binding rule: a release may only publish binaries and images whose ci run
+// head_sha equals the tagged main commit and whose head_branch is `main`.
+// `ci.yml` never runs on tags, so a tag push only starts this publish; the
+// run itself is looked up exactly once. A run that is still in progress,
+// unsuccessful, or belongs to another commit/workflow fails immediately
+// instead of being polled or replaced by another run.
 import { appendFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const CI_WORKFLOW_FILE = "ci.yml";
 const CI_WORKFLOW_PATH = ".github/workflows/ci.yml";
+const CI_BRANCH = "main";
 const VERSION_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
-const DEFAULT_TIMEOUT_MINUTES = 60;
-const DEFAULT_POLL_SECONDS = 15;
+const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const API_ROOT = "https://api.github.com";
 
 export class ReleaseResolutionError extends Error {}
@@ -27,19 +29,18 @@ export function validateVersion(version) {
   return value;
 }
 
-function positiveInteger(name, raw, fallback) {
-  if (raw === undefined || raw === null || `${raw}`.trim() === "") return fallback;
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new ReleaseResolutionError(`${name} must be a positive integer, got '${raw}'`);
-  }
-  return value;
-}
-
 function requireEnv(env, name) {
   const value = (env[name] ?? "").trim();
   if (!value) throw new ReleaseResolutionError(`${name} is required`);
   return value;
+}
+
+function requireSha(name, value) {
+  const sha = `${value ?? ""}`.trim().toLowerCase();
+  if (!SHA_PATTERN.test(sha)) {
+    throw new ReleaseResolutionError(`${name} must be a full 40-character commit SHA, got '${value}'`);
+  }
+  return sha;
 }
 
 export function createGitHubClient({ token, repository, apiRoot = API_ROOT, fetchImpl = fetch }) {
@@ -111,11 +112,10 @@ export function createGitHubClient({ token, repository, apiRoot = API_ROOT, fetc
       return run;
     },
 
-    async listCiRuns({ headSha, tag, workflowId }) {
+    async listCiRunsForCommit({ headSha, workflowId }) {
       const query = new URLSearchParams({
-        branch: tag,
-        event: "push",
         head_sha: headSha,
+        event: "push",
         per_page: "100",
       });
       const data = await request(
@@ -123,130 +123,109 @@ export function createGitHubClient({ token, repository, apiRoot = API_ROOT, fetc
       );
       return Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
     },
-
-    async listArtifacts(runId) {
-      const data = await request(`/repos/${repository}/actions/runs/${runId}/artifacts?per_page=100`);
-      return Array.isArray(data.artifacts) ? data.artifacts : [];
-    },
   };
 }
 
-export function isCiRunForCommit(run, { headSha, tag, workflowId }) {
+/** A run belongs to the release only when it is ci's main push for that exact commit. */
+export function isCiRunForCommit(run, { headSha, workflowId }) {
   return (
     run?.workflow_id === workflowId &&
+    run.path === CI_WORKFLOW_PATH &&
     run.event === "push" &&
-    run.head_sha === headSha &&
-    run.head_branch === tag
+    run.head_branch === CI_BRANCH &&
+    run.head_sha === headSha
   );
 }
 
-export function selectRun(runs, expected) {
-  return runs
-    .filter((run) => isCiRunForCommit(run, expected))
+export function describeRun(run) {
+  return (
+    `run ${run?.id} (workflow '${run?.workflow_id}', path '${run?.path}',` +
+    ` event '${run?.event}', head_branch '${run?.head_branch}',` +
+    ` head_sha '${run?.head_sha}', ${run?.status}/${run?.conclusion ?? "none"})`
+  );
+}
+
+/** Rejects any run that did not finish successfully; there is nothing to poll. */
+export function assertRunSucceeded(run) {
+  if (run.status !== "completed") {
+    throw new ReleaseResolutionError(
+      `${describeRun(run)} is still running; publish only an already-successful ci run`,
+    );
+  }
+  if (run.conclusion !== "success") {
+    throw new ReleaseResolutionError(
+      `${describeRun(run)} concluded '${run.conclusion}' instead of success`,
+    );
+  }
+}
+
+/**
+ * Picks the newest successful ci main run of the commit from a single listing.
+ * Never waits: an unfinished or failed run is reported as the reason to stop.
+ */
+export function selectSuccessfulRun(runs, expected) {
+  const candidates = runs.filter((run) => isCiRunForCommit(run, expected));
+  if (candidates.length === 0) {
+    throw new ReleaseResolutionError(
+      `commit ${expected.headSha} has no ci push run on '${CI_BRANCH}';` +
+        ` run ci on main before releasing (no run was searched for or awaited)`,
+    );
+  }
+  const successes = candidates
+    .filter((run) => run.status === "completed" && run.conclusion === "success")
     .sort((a, b) => {
       const byCreated = Date.parse(b.created_at ?? 0) - Date.parse(a.created_at ?? 0);
       return byCreated !== 0 ? byCreated : (b.id ?? 0) - (a.id ?? 0);
-    })[0];
-}
-
-function isCompletedSuccess(run) {
-  if (run.status !== "completed") return false;
-  if (run.conclusion !== "success") {
+    });
+  if (successes.length === 0) {
+    const newest = candidates.sort((a, b) => (b.id ?? 0) - (a.id ?? 0))[0];
     throw new ReleaseResolutionError(
-      `ci run ${run.id} concluded '${run.conclusion}' instead of success`,
+      `commit ${expected.headSha} has no successful ci run: newest is ${describeRun(newest)};` +
+        ` finish or fix ci first, then release this commit`,
     );
   }
-  return true;
-}
-
-async function waitForRun(client, candidate, expected, { deadline, pollMs, sleep, now }) {
-  let run = candidate;
-  for (;;) {
-    if (!isCiRunForCommit(run, expected)) {
-      throw new ReleaseResolutionError(
-        `ci run ${candidate.id} changed identity while waiting` +
-          ` (workflow '${run.workflow_id}', event '${run.event}',` +
-          ` head_branch '${run.head_branch}', head_sha '${run.head_sha}')`,
-      );
-    }
-    if (isCompletedSuccess(run)) return run;
-    if (now() >= deadline) {
-      throw new ReleaseResolutionError(
-        `timed out waiting for ci run ${run.id}` +
-          ` (status '${run.status}', conclusion '${run.conclusion ?? "none"}')`,
-      );
-    }
-    await sleep(pollMs);
-    run = await client.getRun(run.id);
-  }
-}
-
-async function discoverRun(client, expected, { deadline, pollMs, sleep, now }) {
-  for (;;) {
-    const runs = await client.listCiRuns({
-      headSha: expected.headSha,
-      tag: expected.tag,
-      workflowId: expected.workflowId,
-    });
-    const candidate = selectRun(runs, expected);
-    if (candidate) return candidate;
-    if (now() >= deadline) {
-      throw new ReleaseResolutionError(
-        `timed out waiting for a ci run for tag '${expected.tag}' commit ${expected.headSha}`,
-      );
-    }
-    await sleep(pollMs);
-  }
+  return successes[0];
 }
 
 export async function resolveReleaseRun({
   version,
   ciRunId,
+  pushedSha,
   repository,
   token,
-  timeoutMinutes,
-  pollSeconds,
   apiRoot,
   fetchImpl,
-  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  now = Date.now,
 }) {
   const tag = validateVersion(version);
-  const timeout = positiveInteger("CI_WAIT_TIMEOUT_MINUTES", timeoutMinutes, DEFAULT_TIMEOUT_MINUTES);
-  const poll = positiveInteger("CI_POLL_INTERVAL_SECONDS", pollSeconds, DEFAULT_POLL_SECONDS);
-  const manualId = `${ciRunId ?? ""}`;
+  const manualId = `${ciRunId ?? ""}`.trim();
   if (manualId && !/^\d+$/.test(manualId)) {
     throw new ReleaseResolutionError(`ci_run_id must be numeric, got '${manualId}'`);
   }
 
-  const deadline = now() + timeout * 60_000;
   const client = createGitHubClient({ token, repository, apiRoot, fetchImpl });
   const [headSha, workflow] = await Promise.all([
     client.resolveTagCommit(tag),
     client.getCiWorkflow(),
   ]);
-  const expected = { headSha, tag, workflowId: workflow.id };
+  const expected = { headSha: requireSha(`commit of tag '${tag}'`, headSha), workflowId: workflow.id };
 
-  let candidate;
-  if (manualId) {
-    candidate = await client.getRun(manualId);
-    if (!isCiRunForCommit(candidate, expected)) {
-      throw new ReleaseResolutionError(
-        `ci run ${manualId} is not a ci tag push for '${tag}' at ${headSha}` +
-          ` (workflow '${candidate.workflow_id}', event '${candidate.event}',` +
-          ` head_branch '${candidate.head_branch}', head_sha '${candidate.head_sha}')`,
-      );
-    }
-  } else {
-    candidate = await discoverRun(client, expected, { deadline, pollMs: poll * 1000, sleep, now });
+  const pushed = `${pushedSha ?? ""}`.trim();
+  if (pushed && requireSha("GITHUB_SHA of the tag push", pushed) !== expected.headSha) {
+    throw new ReleaseResolutionError(
+      `tag '${tag}' peels to ${expected.headSha} but the pushed commit is ${pushed}`,
+    );
   }
 
-  const run = await waitForRun(client, candidate, expected, {
-    deadline,
-    pollMs: poll * 1000,
-    sleep,
-    now,
-  });
+  const run = manualId
+    ? await client.getRun(Number(manualId))
+    : selectSuccessfulRun(await client.listCiRunsForCommit(expected), expected);
+
+  if (!isCiRunForCommit(run, expected)) {
+    throw new ReleaseResolutionError(
+      `${describeRun(run)} is not the ci main push for tag '${tag}' at ${expected.headSha}`,
+    );
+  }
+  assertRunSucceeded(run);
 
   return {
     runId: run.id,
@@ -282,10 +261,9 @@ async function main() {
   const run = await resolveReleaseRun({
     version: requireEnv(env, "VERSION"),
     ciRunId: env.CI_RUN_ID,
+    pushedSha: env.PUSHED_SHA,
     repository: requireEnv(env, "REPOSITORY"),
     token: requireEnv(env, "GITHUB_TOKEN"),
-    timeoutMinutes: env.CI_WAIT_TIMEOUT_MINUTES,
-    pollSeconds: env.CI_POLL_INTERVAL_SECONDS,
   });
   writeOutputs(run, { env });
   console.log(`resolved ci run ${run.runId} for ${run.tag} at ${run.headSha}`);

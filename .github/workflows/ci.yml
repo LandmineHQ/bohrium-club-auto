@@ -3,10 +3,11 @@ name: ci
 # 一次构建产出全部可发布成品：
 #   typecheck / web-build / go-check / binaries 并行；
 #   image 只消费已验证的 Linux 二进制，不再在 Docker 内编译源码。
+# ci 只处理 main 分支 push、PR 与手动触发，不识别版本 tag；
+# 版本 tag 由 publish-binaries / publish-docker-image 接管发布。
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 

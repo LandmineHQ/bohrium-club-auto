@@ -28,13 +28,13 @@ npm run dev --prefix web
 
 ## 2. CI 与发布工作流
 
-`ci.yml` 是唯一构建入口；两个发布工作流只下载并发布该次 CI 的产物，不再编译。
+`ci.yml` 是唯一构建入口；两个发布工作流只下载并发布该 commit 已成功 CI 的产物，不再编译，也不等待 CI。
 
 | Workflow | 触发方式 | 流程说明 |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | Push `main` / PR / Push `v*` tag / 手动 (`workflow_dispatch`) | Typecheck、前端测试+Vite 构建、Go `vet` + `test -race` 并行 → 5 平台原生二进制与 HTTP 冒烟 → 双架构 OCI 镜像 → 汇总 |
-| `.github/workflows/publish-binaries.yml` | Push `v*` tag / 手动 | 解析 tag 对应的 CI run → 下载 5 平台 artifact（90 天）→ 校验 commit/run/hash → 打包 `.zip`/`.tar.gz` + `SHA256SUMS.txt` → 直接创建公开 Release |
-| `.github/workflows/publish-docker-image.yml` | Push `v*` tag / 手动 | 解析同一 CI run → 下载 `bohrium-club-auto-image-oci` → 校验双架构 index → `skopeo copy --all` 推送 GHCR |
+| `.github/workflows/ci.yml` | Push `main` / PR / 手动 (`workflow_dispatch`) | Typecheck、前端测试+Vite 构建、Go `vet` + `test -race` 并行 → 5 平台原生二进制与 HTTP 冒烟 → 双架构 OCI 镜像 → 汇总；不识别任何版本 tag |
+| `.github/workflows/publish-binaries.yml` | Push `v*` tag / 手动 | 一次性定位 tag commit 已成功的 `ci` run → 下载 5 平台 artifact（90 天）→ 校验 commit/run/hash → 打包 `.zip`/`.tar.gz` + `SHA256SUMS.txt` → 直接创建公开 Release |
+| `.github/workflows/publish-docker-image.yml` | Push `v*` tag / 手动 | 一次性定位同一 `ci` run → 下载 `bohrium-club-auto-image-oci` → 校验双架构 index → `skopeo copy --all` 推送 GHCR |
 | `.github/workflows/deploy-docs.yml` | Push (`docs-site/**`) / 手动 | 构建 VitePress 文档并部署至 GitHub Pages |
 
 ### CI 产物
@@ -44,11 +44,11 @@ npm run dev --prefix web
 - 所有二进制版本为 `ci-<完整 commit SHA>`；镜像只消费 `linux-x64`、`linux-arm64` 成品，并由 Buildx 在目标架构执行 `version` 校验。
 - `build-metadata.json` 记录完整 commit、`run_id`、平台、二进制 SHA256 与前端 `index.html` SHA256，发布流程据此与 CI run 的 `head_sha` 互相验证。
 
-### 发布等待与防错
+### 发布时的 CI run 绑定
 
-- 发布只接受已存在的 tag；手动输入版本时也必须是 git tag。tag（包括 annotated tag）解析为最终 commit。
-- 自动模式等待该 tag 对应的 `ci` run：按 workflow id、`push` 事件、tag 名与完整 `head_sha` 匹配，每 15 秒轮询，最多 60 分钟；CI 失败、取消、身份变化或超时都会终止发布。
-- 手动可填 `ci_run_id`；其 `head_sha` 必须等于 tag commit，且必须属于同一个 `ci` tag push，否则直接失败。
+- `ci.yml` 不监听 tag：所有 `main` push 都会构建并保留 90 天产物，`v*` tag 只在发布阶段被处理。
+- 发布只接受已存在的 tag；手动输入版本时也必须是 git tag。tag（包括 annotated tag）解析为最终 commit，该 commit 必须有成功的 `ci` main push run，且 run 的 workflow、路径、`push` 事件、`head_branch=main` 与完整 `head_sha` 全部匹配。
+- 自动发布只做一次定点查询，不轮询、不等待：该 commit 尚无成功 CI 时立即失败，待 CI 完成后再推 tag 或手动按 run id 发布。手动发布必须填写该 commit 已成功 `ci` run 的 `ci_run_id`，同样不寻找替代 run。
 - GitHub Release 直接发布，不经过 draft；手动可标记 pre-release，自动触发按 tag 是否含 `-` 判断。
 - GHCR 的版本 tag 不可覆盖，已存在则失败；`latest` 默认勾选，允许滚动覆盖。版本 tag 的存在性通过 GHCR Registry manifest 的 `200`/`404` 区分，其他状态 fail closed。
 
