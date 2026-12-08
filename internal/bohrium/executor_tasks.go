@@ -20,8 +20,16 @@ func findDailyTask(list *DailyTasksResponse, taskKey string) (DailyTask, bool) {
 	if list == nil {
 		return DailyTask{}, false
 	}
+	// Classification normalises case and surrounding space, so selection must use the same
+	// rule or a task the console offered as executable becomes unselectable.
+	key := strings.ToLower(strings.TrimSpace(taskKey))
 	for _, t := range list.Tasks {
-		if t.TaskKey == taskKey || t.ActionKey == taskKey {
+		// The real upstream key wins. An action alias is accepted only after the identity
+		// rule passes, so it can never lend a known handler to an unknown or App task.
+		if strings.ToLower(strings.TrimSpace(t.TaskKey)) == key {
+			return t, true
+		}
+		if taskActionMatches(t) && strings.ToLower(strings.TrimSpace(t.ActionKey)) == key {
 			return t, true
 		}
 	}
@@ -470,9 +478,13 @@ func (c *Client) submitChatAndCancel(ctx context.Context, payload map[string]any
 		}
 	}
 
-	// Cancel even when the stream failed: an accepted turn nobody observed is exactly the
-	// turn that keeps running if it is left alone.
-	status, note, cancelled := c.cancelChatWorkflow(ctx, chatBase, workflowID, headers)
+	// Cancelling is compensation for a submit the host already accepted, so a caller
+	// cancellation or deadline reached during telemetry/SSE must not cancel the cleanup
+	// request itself. The normal steps above stay on the caller's ctx; only this cancel
+	// gets its own short bound.
+	cancelCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer stopCancel()
+	status, note, cancelled := c.cancelChatWorkflow(cancelCtx, chatBase, workflowID, headers)
 	out.CancelStatus = status
 	out.CancelNote = note
 	out.Cancelled = cancelled

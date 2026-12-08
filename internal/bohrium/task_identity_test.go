@@ -73,6 +73,21 @@ func countClaimLogs(st *store.Store) (ok, failed int) {
 	return ok, failed
 }
 
+// countClaimAllLogs returns how many claim_all logs were written, split by outcome.
+func countClaimAllLogs(st *store.Store) (ok, failed int) {
+	for _, l := range st.GetLogs(200) {
+		if l.Action != "claim_all" {
+			continue
+		}
+		if l.Success {
+			ok++
+		} else {
+			failed++
+		}
+	}
+	return ok, failed
+}
+
 // TestClassifyTaskRejectsAppAndUnknownKeys pins the classification rule to four exact
 // upstream keys. A key that merely resembles one of them has no captured, accepted
 // request behind it and must not become executable.
@@ -236,6 +251,7 @@ func TestChatRejectsMissingOrInvalidWorkflow(t *testing.T) {
 		name string
 		body string
 	}{
+		{"empty body", ``},
 		{"empty object", `{}`},
 		{"non-json html", `<html>not json</html>`},
 		{"session without workflow", `{"sessionId":"s-1"}`},
@@ -435,6 +451,76 @@ func TestChatQueryEventFailureStillCancelsWorkflow(t *testing.T) {
 	}
 }
 
+// TestChatCallerCancellationStillCancelsAcceptedWorkflow: the compensating cancel must not
+// inherit a caller context that telemetry already cancelled, or the accepted turn is left
+// running while the task is only reported as failed.
+func TestChatCallerCancellationStillCancelsAcceptedWorkflow(t *testing.T) {
+	ctx, cancelCaller := context.WithCancel(context.Background())
+	defer cancelCaller()
+	var (
+		mu       sync.Mutex
+		events   int
+		streams  int
+		cancels  int
+		cancelCh = make(chan struct{})
+		once     sync.Once
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		switch {
+		case r.URL.Path == "/api/v1/chat":
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"workflowId":"wf-cleanup","sessionId":"s-1","queryId":"q-1"}`))
+			return
+		case r.URL.Path == "/api/v1/query-events":
+			events++
+			// The caller gives up while telemetry is in flight.
+			cancelCaller()
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"telemetry down"}`))
+			return
+		case r.URL.Path == "/api/v1/chat/stream":
+			streams++
+		case strings.HasSuffix(r.URL.Path, "/cancel"):
+			cancels++
+			once.Do(func() { close(cancelCh) })
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"durationMs":120}`))
+	}))
+	defer srv.Close()
+
+	cli, _ := identityTestClient(t, srv.URL)
+	out, err := cli.submitChatAndCancel(ctx, teamTurnPayload(), "", TaskKeyScienceSpaceWeb, chatChannelBrainCloud)
+	if err == nil {
+		t.Fatalf("a caller-cancelled normal workflow must fail, got %+v", out)
+	}
+	select {
+	case <-cancelCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the accepted workflow's cancel request never reached the server")
+	}
+	if out == nil {
+		t.Fatal("outcome missing although a workflow was accepted")
+	}
+	if out.QueryReported || out.StreamObserved {
+		t.Fatalf("telemetry/stream must stay unconfirmed: %+v", out)
+	}
+	if !out.Cancelled || out.CancelStatus != http.StatusOK {
+		t.Fatalf("cleanup cancel = cancelled:%v status:%d, want true/200", out.Cancelled, out.CancelStatus)
+	}
+	mu.Lock()
+	gotEvents, gotStreams, gotCancels := events, streams, cancels
+	mu.Unlock()
+	if gotEvents != 1 || gotStreams != 0 || gotCancels != 1 {
+		t.Fatalf("events/stream/cancel = %d/%d/%d, want 1/0/1", gotEvents, gotStreams, gotCancels)
+	}
+}
+
 // TestDesktopTaskQueryEventFailureNotSuccess: the desktop task has no workflow stream, so
 // an unreported run has no evidence that the platform credited it.
 func TestDesktopTaskQueryEventFailureNotSuccess(t *testing.T) {
@@ -615,6 +701,143 @@ func TestClaimTaskUnconfirmedAfterRefresh(t *testing.T) {
 			t.Fatalf("successful claim_one logs = %d, want 0", ok)
 		}
 	})
+}
+
+// TestClaimAllTasksRequiresConfirmedStatuses: a bulk claim is confirmed only when the
+// refreshed list leaves no entry unclaimed, and entries this service cannot run are still
+// part of that confirmation because claim-all claims whatever the platform lists.
+func TestClaimAllTasksRequiresConfirmedStatuses(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		app     int
+		wantErr bool
+	}{
+		{name: "every entry claimed", app: 0},
+		{name: "App entry still unclaimed", app: -1, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/plaza/tasks":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"code": 0,
+						"data": map[string]any{"taskDate": "2026-12-08", "list": []map[string]any{
+							{"id": 1, "taskKey": TaskKeyScienceSpaceWeb, "status": 0},
+							{"id": 2, "taskKey": TaskKeyScienceSpaceClient, "status": 1},
+							{"id": 3, "taskKey": TaskKeyLiteratureReading, "status": 0},
+							{"id": 4, "taskKey": TaskKeyAcademicWriting, "status": 0},
+							{"id": 5, "taskKey": "bohrium_science_space_app", "status": tc.app},
+						}},
+					})
+				case "/api/plaza/tasks/claim":
+					_, _ = w.Write([]byte(`{"code":0}`))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			cli, st := identityTestClient(t, srv.URL)
+			res, err := cli.ClaimAllTasks(context.Background(), "manual")
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("a bulk claim still leaving an entry unclaimed must fail, got %+v", res)
+				}
+				if res != nil {
+					t.Fatalf("result = %+v, want nil on an unconfirmed bulk claim", res)
+				}
+				if !strings.Contains(err.Error(), "bohrium_science_space_app") {
+					t.Fatalf("error must name the outstanding entry, got %v", err)
+				}
+			} else if err != nil || res == nil || !res.Success {
+				t.Fatalf("confirmed bulk claim = %+v, %v", res, err)
+			}
+
+			ok, failed := countClaimAllLogs(st)
+			if tc.wantErr && (ok != 0 || failed != 1) {
+				t.Fatalf("unconfirmed claim_all logs: success=%d failed=%d, want 0/1", ok, failed)
+			}
+			if !tc.wantErr && (ok != 1 || failed != 0) {
+				t.Fatalf("confirmed claim_all logs: success=%d failed=%d, want 1/0", ok, failed)
+			}
+		})
+	}
+}
+
+// TestTaskSelectionNormalisesKnownKeys drives the public single-task entry points with the
+// case/space variants classification accepts, and proves the claim body still carries the
+// platform's original key rather than a rewritten one.
+func TestTaskSelectionNormalisesKnownKeys(t *testing.T) {
+	const upstreamKey = " BOHRIUM_SCIENCE_SPACE_WEB "
+	for _, requested := range []string{upstreamKey, " bOhRiUm_ScIeNcE_sPaCe_WeB ", TaskKeyScienceSpaceWeb} {
+		t.Run(requested, func(t *testing.T) {
+			var (
+				mu        sync.Mutex
+				claimed   bool
+				claimBody map[string]any
+				chats     int
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/plaza/tasks":
+					mu.Lock()
+					status := -1
+					if claimed {
+						status = 0
+					}
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"code": 0,
+						"data": map[string]any{"taskDate": "2026-12-08", "list": []map[string]any{
+							{"id": 1, "taskKey": upstreamKey, "titleZh": "科学空间 Web", "status": status},
+						}},
+					})
+				case "/api/plaza/tasks/claim":
+					_ = json.NewDecoder(r.Body).Decode(&claimBody)
+					mu.Lock()
+					claimed = true
+					mu.Unlock()
+					_, _ = w.Write([]byte(`{"code":0}`))
+				case "/api/v1/chat":
+					mu.Lock()
+					chats++
+					mu.Unlock()
+					_, _ = w.Write([]byte(`{"workflowId":"wf-selection","sessionId":"s-sel","queryId":"q-selection"}`))
+				case "/api/v1/query-events":
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				case "/api/v1/chat/stream":
+					_, _ = w.Write([]byte("event: connected\ndata: {}\n\n"))
+				case "/api/v1/chat/wf-selection/cancel":
+					_, _ = w.Write([]byte(`{"durationMs":1}`))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			cli, _ := identityTestClient(t, srv.URL)
+			claim, err := cli.ClaimTask(context.Background(), requested, "manual")
+			if err != nil || claim == nil || !claim.Success {
+				t.Fatalf("ClaimTask(%q) = %+v, %v", requested, claim, err)
+			}
+			if got := asString(claimBody["taskKey"]); got != upstreamKey {
+				t.Fatalf("claim taskKey = %q, want the platform's original key %q", got, upstreamKey)
+			}
+
+			result, err := cli.ExecuteSingleTask(context.Background(), requested, "manual")
+			if err != nil || result == nil || !result.Success || result.Skipped {
+				t.Fatalf("ExecuteSingleTask(%q) = %+v, %v", requested, result, err)
+			}
+			mu.Lock()
+			gotChats := chats
+			mu.Unlock()
+			if gotChats != 1 {
+				t.Fatalf("chat calls = %d, want exactly one", gotChats)
+			}
+		})
+	}
 }
 
 // TestClaimTaskRejectsUnknownBeforeNetworkClaims: the single-task claim is gated by the

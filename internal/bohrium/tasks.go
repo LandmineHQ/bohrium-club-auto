@@ -158,7 +158,7 @@ func (c *Client) ClaimTask(ctx context.Context, taskKey, trigger string) (*Claim
 	if !taskActionMatches(task) {
 		return nil, fmt.Errorf("任务 %s 没有已验证的执行协议，拒绝领取（不会使用其他任务的请求结构或遥测 task_key）", nonEmpty(task.TaskKey, "(空)"))
 	}
-	return c.claimTasks(ctx, key, trigger)
+	return c.claimTasks(ctx, task.TaskKey, trigger)
 }
 
 func (c *Client) claimTasks(ctx context.Context, taskKey, trigger string) (*ClaimResult, error) {
@@ -232,8 +232,17 @@ func (c *Client) claimTasks(ctx context.Context, taskKey, trigger string) (*Clai
 		})
 		return nil, fmt.Errorf("%s", msg)
 	}
-	if taskKey != "" && !taskClaimed(refreshed, taskKey) {
-		msg := fmt.Sprintf("领取请求已受理，但任务 %s 未进入已领取状态，未确认领取", taskKey)
+	// A single claim is confirmed by its own key; a bulk claim claims whatever the platform
+	// lists, so it is confirmed only when no listed entry is still unclaimed.
+	unconfirmed := unclaimedTaskKeys(refreshed)
+	if taskKey != "" {
+		unconfirmed = nil
+		if !taskClaimed(refreshed, taskKey) {
+			unconfirmed = []string{taskKey}
+		}
+	}
+	if len(unconfirmed) > 0 {
+		msg := fmt.Sprintf("领取请求已受理，但任务 %s 未进入已领取状态，未确认领取", strings.Join(unconfirmed, "、"))
 		_ = c.store.AppendLog(store.RunLog{
 			Trigger:    trigger,
 			Action:     action,
@@ -274,6 +283,24 @@ func taskClaimed(list *DailyTasksResponse, taskKey string) bool {
 		return false
 	}
 	return task.Status == 0 || task.Status == 1
+}
+
+// unclaimedTaskKeys lists every entry the refreshed list still reports as unclaimed,
+// including entries this service cannot run: ClaimAllTasks claims whatever the platform
+// lists, so filtering that confirmation to the four known handlers would report success
+// while an entry it claimed stayed unclaimed. An empty refresh is not evidence of a
+// successful bulk claim.
+func unclaimedTaskKeys(list *DailyTasksResponse) []string {
+	if list == nil || len(list.Tasks) == 0 {
+		return []string{"(刷新后的任务列表为空)"}
+	}
+	keys := make([]string, 0)
+	for _, task := range list.Tasks {
+		if task.Status == -1 {
+			keys = append(keys, nonEmpty(task.TaskKey, "(空 taskKey)"))
+		}
+	}
+	return keys
 }
 
 // knownTaskActions maps the exact upstream plaza task keys this service has a verified
