@@ -31,6 +31,33 @@ func findDailyTask(list *DailyTasksResponse, taskKey string) (DailyTask, bool) {
 func (c *Client) executeClassifiedTask(ctx context.Context, task DailyTask, trigger string) TaskExecutionResult {
 	start := time.Now()
 	var res TaskExecutionResult
+	// Identity gate: a task runs only when it is executable and its exact upstream key
+	// maps to the action that is about to run (taskActionMatches). Without this, a caller
+	// could pair any task key with a Web handler and have the turn reported under another
+	// task_key.
+	if !task.Executable || task.Skipped {
+		res = TaskExecutionResult{
+			TaskKey:   task.TaskKey,
+			ActionKey: task.ActionKey,
+			TaskTitle: task.TitleZh,
+			Success:   false,
+			Skipped:   true,
+			Message:   nonEmpty(task.SkipReason, "任务未标记为可执行，已拒绝执行"),
+		}
+		return c.finishTaskResult(task, trigger, start, res)
+	}
+	if !taskActionMatches(task) {
+		res = TaskExecutionResult{
+			TaskKey:   task.TaskKey,
+			ActionKey: task.ActionKey,
+			TaskTitle: task.TitleZh,
+			Success:   false,
+			Skipped:   true,
+			Message: fmt.Sprintf("任务 %s 与执行器 %s 不匹配，已拒绝执行（不会使用其他任务的请求结构或遥测 task_key）",
+				nonEmpty(task.TaskKey, "(空)"), nonEmpty(task.ActionKey, "(空)")),
+		}
+		return c.finishTaskResult(task, trigger, start, res)
+	}
 	switch task.ActionKey {
 	case TaskKeyScienceSpaceWeb:
 		res = c.runScienceSpaceWebTask(ctx, task)
@@ -50,19 +77,26 @@ func (c *Client) executeClassifiedTask(ctx context.Context, task DailyTask, trig
 			Message:   "不支持的任务类型: " + task.ActionKey,
 		}
 	}
+	return c.finishTaskResult(task, trigger, start, res)
+}
+
+// finishTaskResult stamps the duration and writes the one run log for this task. Every
+// return path goes through it so a refused identity is still visible in the log.
+func (c *Client) finishTaskResult(task DailyTask, trigger string, start time.Time, res TaskExecutionResult) TaskExecutionResult {
 	res.DurationMs = time.Since(start).Milliseconds()
 
 	logMeta := map[string]any{
-		"actionKey":     res.ActionKey,
-		"workflowId":    res.WorkflowID,
-		"queryId":       res.QueryID,
-		"paperId":       res.PaperID,
-		"paperSource":   res.PaperSource,
-		"queryReported": res.QueryReported,
-		"cancelled":     res.Cancelled,
-		"cancelStatus":  res.CancelStatus,
-		"cancelNote":    res.CancelNote,
-		"promptPreview": res.PromptPreview,
+		"actionKey":      res.ActionKey,
+		"workflowId":     res.WorkflowID,
+		"queryId":        res.QueryID,
+		"paperId":        res.PaperID,
+		"paperSource":    res.PaperSource,
+		"queryReported":  res.QueryReported,
+		"streamObserved": res.StreamObserved,
+		"cancelled":      res.Cancelled,
+		"cancelStatus":   res.CancelStatus,
+		"cancelNote":     res.CancelNote,
+		"promptPreview":  res.PromptPreview,
 	}
 	for k, v := range res.Meta {
 		logMeta[k] = v
@@ -107,21 +141,21 @@ func (c *Client) runScienceSpaceWebTask(ctx context.Context, task DailyTask) Tas
 		"clientTimeZone":      "Asia/Shanghai",
 	}
 
-	chatOut, err := c.submitChatAndCancel(ctx, payload, "", TaskKeyScienceSpaceWeb, queryID, chatChannelBrainCloud)
+	chatOut, err := c.submitChatAndCancel(ctx, payload, "", TaskKeyScienceSpaceWeb, chatChannelBrainCloud)
 	if err != nil {
 		res.Message = "科学空间 Web 提问失败: " + err.Error()
 		applyChatOutcome(&res, chatOut)
 		return res
 	}
 	applyChatOutcome(&res, chatOut)
-	res.Success = !chatOut.CancelFailed
+	res.Success = chatSucceeded(res)
 	if !res.Success {
-		res.Message = fmt.Sprintf("科学空间 Web 工作流未能终止（workflow=%s, status=%d, note=%s）",
-			nonEmpty(res.WorkflowID, "n/a"), res.CancelStatus, res.CancelNote)
+		res.Message = fmt.Sprintf("科学空间 Web 未完成可记成功的提交链路（workflow=%s, reported=%v, observed=%v, cancelled=%v, status=%d, note=%s）",
+			nonEmpty(res.WorkflowID, "n/a"), res.QueryReported, res.StreamObserved, res.Cancelled, res.CancelStatus, res.CancelNote)
 		return res
 	}
-	res.Message = fmt.Sprintf("科学空间 Web 提问已提交并立即终止（workflow=%s, reported=%v, cancelled=%v）",
-		nonEmpty(res.WorkflowID, "n/a"), res.QueryReported, res.Cancelled)
+	res.Message = fmt.Sprintf("科学空间 Web 提问已提交并立即终止（workflow=%s, reported=%v, observed=%v, cancelled=%v）",
+		nonEmpty(res.WorkflowID, "n/a"), res.QueryReported, res.StreamObserved, res.Cancelled)
 	return res
 }
 
@@ -151,21 +185,21 @@ func (c *Client) runAcademicWritingTask(ctx context.Context, task DailyTask) Tas
 		"clientTimeZone":      "Asia/Shanghai",
 	}
 
-	chatOut, err := c.submitChatAndCancel(ctx, payload, "academic-writing", TaskKeyAcademicWriting, queryID, chatChannelBrainCloud)
+	chatOut, err := c.submitChatAndCancel(ctx, payload, "academic-writing", TaskKeyAcademicWriting, chatChannelBrainCloud)
 	if err != nil {
 		res.Message = "学术写作提问失败: " + err.Error()
 		applyChatOutcome(&res, chatOut)
 		return res
 	}
 	applyChatOutcome(&res, chatOut)
-	res.Success = !chatOut.CancelFailed
+	res.Success = chatSucceeded(res)
 	if !res.Success {
-		res.Message = fmt.Sprintf("学术写作工作流未能终止（workflow=%s, status=%d, note=%s）",
-			nonEmpty(res.WorkflowID, "n/a"), res.CancelStatus, res.CancelNote)
+		res.Message = fmt.Sprintf("学术写作未完成可记成功的提交链路（workflow=%s, reported=%v, observed=%v, cancelled=%v, status=%d, note=%s）",
+			nonEmpty(res.WorkflowID, "n/a"), res.QueryReported, res.StreamObserved, res.Cancelled, res.CancelStatus, res.CancelNote)
 		return res
 	}
-	res.Message = fmt.Sprintf("学术写作提问已提交并立即终止（workflow=%s, reported=%v, cancelled=%v）",
-		nonEmpty(res.WorkflowID, "n/a"), res.QueryReported, res.Cancelled)
+	res.Message = fmt.Sprintf("学术写作提问已提交并立即终止（workflow=%s, reported=%v, observed=%v, cancelled=%v）",
+		nonEmpty(res.WorkflowID, "n/a"), res.QueryReported, res.StreamObserved, res.Cancelled)
 	return res
 }
 
@@ -233,33 +267,34 @@ func (c *Client) runLiteratureReadingTask(ctx context.Context, task DailyTask) T
 		"invocationRequestId": newUUIDv4(),
 		"clientTimeZone":      "Asia/Shanghai",
 	}
-	chatOut, err := c.submitChatAndCancel(ctx, payload, "agent/chat-with-paper", TaskKeyLiteratureReading, queryID, chatChannelBrainCloud)
+	chatOut, err := c.submitChatAndCancel(ctx, payload, "agent/chat-with-paper", TaskKeyLiteratureReading, chatChannelBrainCloud)
 	if err != nil {
 		res.Message = fmt.Sprintf("文献阅读提问失败 (entry=%s): %v", entryID, err)
 		applyChatOutcome(&res, chatOut)
 		return res
 	}
 	applyChatOutcome(&res, chatOut)
-	res.Success = !chatOut.CancelFailed
+	res.Success = chatSucceeded(res)
 	if !res.Success {
-		res.Message = fmt.Sprintf("文献阅读工作流未能终止 (entry=%s, workflow=%s, status=%d, note=%s)",
-			entryID, nonEmpty(res.WorkflowID, "n/a"), res.CancelStatus, res.CancelNote)
+		res.Message = fmt.Sprintf("文献阅读未完成可记成功的提交链路 (entry=%s, workflow=%s, reported=%v, observed=%v, cancelled=%v, status=%d, note=%s)",
+			entryID, nonEmpty(res.WorkflowID, "n/a"), res.QueryReported, res.StreamObserved, res.Cancelled, res.CancelStatus, res.CancelNote)
 		return res
 	}
-	res.Message = fmt.Sprintf("文献《%s》已上传并提问后立即终止（entry=%s, workflow=%s, reported=%v, cancelled=%v）",
-		truncateText(pdf.Title, 32), entryID, nonEmpty(res.WorkflowID, "n/a"), res.QueryReported, res.Cancelled)
+	res.Message = fmt.Sprintf("文献《%s》已上传并提问后立即终止（entry=%s, workflow=%s, reported=%v, observed=%v, cancelled=%v）",
+		truncateText(pdf.Title, 32), entryID, nonEmpty(res.WorkflowID, "n/a"), res.QueryReported, res.StreamObserved, res.Cancelled)
 	return res
 }
 
 type chatOutcome struct {
-	QueryID       string
-	WorkflowID    string
-	SessionID     string
-	QueryReported bool
-	Cancelled     bool
-	CancelStatus  int
-	CancelNote    string
-	CancelFailed  bool
+	QueryID        string
+	WorkflowID     string
+	SessionID      string
+	QueryReported  bool
+	StreamObserved bool
+	Cancelled      bool
+	CancelStatus   int
+	CancelNote     string
+	CancelFailed   bool
 }
 
 func applyChatOutcome(dst *TaskExecutionResult, out *chatOutcome) {
@@ -270,9 +305,20 @@ func applyChatOutcome(dst *TaskExecutionResult, out *chatOutcome) {
 	dst.WorkflowID = out.WorkflowID
 	dst.SessionID = out.SessionID
 	dst.QueryReported = out.QueryReported
+	dst.StreamObserved = out.StreamObserved
 	dst.Cancelled = out.Cancelled
 	dst.CancelStatus = out.CancelStatus
 	dst.CancelNote = out.CancelNote
+}
+
+// chatSucceeded is the one success predicate for the three Web tasks. A turn counts only
+// when upstream created a workflow, the query event was accepted, the workflow stream was
+// observed, and the workflow then reached a terminal state (cancelled or already terminal).
+// A cancel the server kept rejecting, a stream that never opened and a failed telemetry
+// report each leave a way for the task to be uncredited or still running, so none of them
+// may be reported as success.
+func chatSucceeded(res TaskExecutionResult) bool {
+	return res.WorkflowID != "" && res.QueryReported && res.StreamObserved && res.Cancelled
 }
 
 // chatChannel states which backend family a chat payload belongs to and therefore
@@ -329,9 +375,14 @@ func (c *Client) chatCandidates(token, refererPath string, channel chatChannel) 
 }
 
 // submitChatAndCancel sends a real chat turn on the channel that owns the payload,
-// reports the query event for the matching daily task_key, and immediately cancels
-// the running workflow.
-func (c *Client) submitChatAndCancel(ctx context.Context, payload map[string]any, refererPath, taskKey, reqQueryID string, channel chatChannel) (*chatOutcome, error) {
+// reports the query event for the matching daily task_key, observes the workflow stream
+// and then terminates the workflow.
+//
+// The call only succeeds when all four facts hold: upstream created a workflow, the query
+// event was accepted, the stream was observed, and the workflow reached a terminal state.
+// If the stream cannot be opened the workflow is still cancelled, so a turn that no client
+// observed cannot keep running and spending photons.
+func (c *Client) submitChatAndCancel(ctx context.Context, payload map[string]any, refererPath, taskKey string, channel chatChannel) (*chatOutcome, error) {
 	auth := c.store.GetAuth()
 	chatPath := "/api/v1/chat?historyCapabilities=" + url.QueryEscape(HistoryCapabilitiesValue)
 
@@ -378,36 +429,37 @@ func (c *Client) submitChatAndCancel(ctx context.Context, payload map[string]any
 	}
 
 	var parsed map[string]any
-	_ = json.Unmarshal(resp.Body, &parsed)
+	if err := json.Unmarshal(resp.Body, &parsed); err != nil {
+		return nil, fmt.Errorf("chat API 返回无法解析的响应（HTTP %d）: %w", resp.StatusCode, err)
+	}
 	workflowID := firstStringField(parsed, "workflowId", "workflow_id")
+	if workflowID == "" {
+		// A 2xx without a workflow is not an accepted turn: nothing exists to observe or
+		// cancel, and reporting the locally generated query id would attribute a run the
+		// platform never created to this task.
+		return nil, fmt.Errorf("chat API 未返回 workflowId，提交未被接受: %s", truncateText(string(resp.Body), 220))
+	}
 	sessionID := firstStringField(parsed, "sessionId", "session_id")
 	queryID := firstStringField(parsed, "queryId", "query_id")
 	if queryID == "" {
-		if workflowID != "" {
-			queryID = workflowID
-		} else {
-			queryID = reqQueryID
-		}
+		queryID = workflowID
 	}
 
 	// Report official query-events telemetry (identical to frontend noteWidgetChatResponse -> reportUserQuery).
 	reported := c.reportQueryEvent(ctx, auth, queryID, taskKey)
 
-	// Observe the workflow the way the web client does: an accepted submit is followed by
-	// opening its SSE stream, and only then is the turn cancelled. Cancelling a workflow
-	// nobody observed start races the server and can leave it running.
-	if workflowID != "" {
-		if err := c.openChatStream(ctx, chatBase, workflowID, headers); err != nil {
-			return &chatOutcome{
-				QueryID:       queryID,
-				WorkflowID:    workflowID,
-				SessionID:     sessionID,
-				QueryReported: reported,
-				CancelNote:    "stream_failed: " + err.Error(),
-				CancelFailed:  true,
-			}, err
-		}
+	out := &chatOutcome{
+		QueryID:       queryID,
+		WorkflowID:    workflowID,
+		SessionID:     sessionID,
+		QueryReported: reported,
 	}
+
+	// Observe the workflow the way the web client does: an accepted submit is followed by
+	// opening its SSE stream, and only then is the turn cancelled. A telemetry failure does
+	// not skip these steps: the workflow exists and must still be terminated.
+	streamErr := c.openChatStream(ctx, chatBase, workflowID, headers)
+	out.StreamObserved = streamErr == nil
 
 	// Wait brief configured interval (default 450ms) and immediately cancel the workflow to save tokens/photons!
 	cancelDelay := c.cfg.Get().CancelAfterMs
@@ -418,20 +470,24 @@ func (c *Client) submitChatAndCancel(ctx context.Context, payload map[string]any
 		}
 	}
 
-	out := &chatOutcome{
-		QueryID:       queryID,
-		WorkflowID:    workflowID,
-		SessionID:     sessionID,
-		QueryReported: reported,
+	// Cancel even when the stream failed: an accepted turn nobody observed is exactly the
+	// turn that keeps running if it is left alone.
+	status, note, cancelled := c.cancelChatWorkflow(ctx, chatBase, workflowID, headers)
+	out.CancelStatus = status
+	out.CancelNote = note
+	out.Cancelled = cancelled
+	out.CancelFailed = !cancelled
+
+	if streamErr != nil {
+		return out, fmt.Errorf("已提交 workflow %s（cancel status=%d），但订阅流失败: %v", workflowID, status, streamErr)
 	}
-	if workflowID != "" {
-		status, note, cancelled := c.cancelChatWorkflow(ctx, chatBase, workflowID, headers)
-		out.CancelStatus = status
-		out.CancelNote = note
-		out.Cancelled = cancelled
+	if !cancelled {
 		// A cancel the server rejected means the turn keeps running and spending photons,
 		// so the task must not report success.
-		out.CancelFailed = !cancelled
+		return out, fmt.Errorf("已提交 workflow %s，但取消未成功（status=%d, note=%s）", workflowID, status, nonEmpty(note, "n/a"))
+	}
+	if !reported {
+		return out, fmt.Errorf("已提交 workflow %s 并已终止，但 query-events 上报失败，任务不予记成功", workflowID)
 	}
 	return out, nil
 }

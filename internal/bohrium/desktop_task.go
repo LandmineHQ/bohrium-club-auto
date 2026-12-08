@@ -264,6 +264,13 @@ func (c *Client) runScienceSpaceClientTask(ctx context.Context, task DailyTask) 
 	res.QueryID = runID
 	res.QueryReported = reported
 	res.Cancelled = true
+	if !reported {
+		// The run was accepted and the stream aborted, but the platform was never told
+		// which daily task it belongs to. That is not a completed task.
+		res.Success = false
+		res.Message = fmt.Sprintf("科学空间客端流已接受并取消（model=%s, tools=%d），但 query-events 上报失败，任务不予记成功", modelID, toolCount)
+		return res
+	}
 	res.Success = true
 	res.Meta = map[string]any{
 		"model":      modelID,

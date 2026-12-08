@@ -226,6 +226,14 @@ Span 分为五类，`openinference.span.kind`、`gen_ai.span.kind`、`gen_ai.ope
 
 4 项每日任务的 `task_key` 取值固定为 `bohrium_science_space_web`、`bohrium_science_space_client`、`bohrium_literature_reading`、`bohrium_academic_writing`。
 
+### 5.1 任务身份、领取确认与本地成功语义
+
+任务分类只接受上列四个精确 `task_key`（去除首尾空白并转小写后与 `knownTaskActions` 完全相等）。`bohrium_science_space_app` 及任何未登记、未来新增的键一律标记为不可执行并跳过，既不执行、也不单独领取，更不会改用相邻任务的请求结构或 `task_key` 上报；`IsClientTask` 同样为精确相等，不再按 `client`/`desktop` 子串判断。该服务没有 App 专属协议的任何请求证据，新增 App 处理器必须先取得该精确键被上游接受的请求。所有执行入口在派发前都要用 `taskActionMatches` 复核身份（可执行、未跳过、且规范化的 `task_key` 映射到的动作与 `ActionKey` 相等），避免调用方把任意键与另一任务的处理器拼接。`ClaimTask` 还要先用实时任务列表校验同一身份再调用 `POST /api/plaza/tasks/claim`；`ClaimAllTasks` 保持领取平台列出的全部任务。无论单领还是全领，`code=0` 只代表请求被受理，必须重新读取列表并确认该键处于 `status=0` 或 `status=1` 才算领取成功；刷新失败或仍为 `-1` 时按未确认处理并记录失败，不得写入成功日志。
+
+Web 任务只有在四个事实同时成立时才记为本地成功：`workflowId` 非空、`query-events` 上报被接受（`queryReported`）、SSE 流被观察到（`streamObserved`）、工作流进入终态（`cancelled`，2xx 取消或 404 `already_terminal`）。chat 返回 2xx 但响应体为空、不可解析或不含 `workflowId` 时，提交未被接受，必须在任何遥测、SSE 与取消之前判失败。`query-events` 上报失败、SSE 无法打开、取消持续被拒均判任务失败；前两者仍必须取消已被接受的工作流，避免未被观察或未被记录的轮次继续运行并消耗光子。桌面客户端任务（`bohrium_science_space_client`）同样以上报成功为必要条件，否则平台无从得知这次运行属于哪项每日任务。
+
+本地 `success=1` 只说明本服务的提交、观察、终止与遥测链路完成，既不保证上游已为每日任务记账或发放奖励，也不保证生成了完整回答。历史版本曾用子串分类把 App 任务按 Web 协议执行并以 `bohrium_science_space_web` 上报，这类 `success=1` 记录只能证明 Web 协议确实运行并上报过，不能作为 App 奖励已发放的证据。
+
 ## 6. Web 账号、资产配额与文献上传
 
 | 来源 | 域名 | 方法与路径 | 传输层 | 关键请求头与版本敏感字段 | 核心请求/响应参数 | profiles.json 映射字段 |

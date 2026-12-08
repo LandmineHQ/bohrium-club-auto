@@ -603,19 +603,27 @@ func TestChatWorkflowCancelAndStreamOutcomes(t *testing.T) {
 		}
 	})
 
-	t.Run("stream 404 aborts before cancel", func(t *testing.T) {
+	t.Run("stream 404 is reported by the stream call itself", func(t *testing.T) {
+		// This subtest covers openChatStream only: on its own it never cancels. The
+		// cancellation obligation for an accepted workflow belongs to
+		// submitChatAndCancel, and the subtest below it proves that path still cancels
+		// when the stream cannot be opened.
 		var cancels int
-		cli := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasSuffix(r.URL.Path, "/cancel") {
 				cancels++
 			}
 			w.WriteHeader(http.StatusNotFound)
-		})
-		if err := cli.openChatStream(context.Background(), cli.endpoints.SBCloudBase, "wf-1", map[string]string{}); err == nil {
+		}))
+		defer srv.Close()
+		httpCli, _ := chromehttp.New(chromehttp.Options{Timeout: 5 * time.Second})
+		cli := NewClient(httpCli, nil, &protocolAccountStore{auth: store.AuthState{Token: "offline-token"}})
+		cli.SetEndpoints(Endpoints{SBCloudBase: srv.URL, AgentBase: srv.URL})
+		if err := cli.openChatStream(context.Background(), srv.URL, "wf-1", map[string]string{}); err == nil {
 			t.Fatal("stream 404 must be reported")
 		}
 		if cancels != 0 {
-			t.Fatalf("cancel must not run after an unobserved workflow, got %d", cancels)
+			t.Fatalf("openChatStream must not cancel by itself, got %d", cancels)
 		}
 	})
 
@@ -811,6 +819,10 @@ func TestLiteratureTaskBindsPreparedReaderEntry(t *testing.T) {
 	}
 	if !res.Success {
 		t.Fatalf("a prepared entry with an accepted submit must succeed: %+v", res)
+	}
+	if !res.QueryReported || !res.StreamObserved || !res.Cancelled {
+		t.Fatalf("success requires reported/observed/cancelled, got reported=%v observed=%v cancelled=%v",
+			res.QueryReported, res.StreamObserved, res.Cancelled)
 	}
 }
 
@@ -2447,6 +2459,10 @@ func TestTaskPreExecutionStatusGateStrictSchema(t *testing.T) {
 	resOK, err := cli.ExecuteSingleTask(ctx, TaskKeyScienceSpaceWeb, "manual")
 	if err != nil || !resOK.Success || resOK.Skipped || chatCalls != 1 {
 		t.Fatalf("expected claimed & confirmed status=0 task to execute cleanly, got res=%+v err=%v chat=%d", resOK, err, chatCalls)
+	}
+	if !resOK.QueryReported || !resOK.StreamObserved || !resOK.Cancelled {
+		t.Fatalf("success requires reported/observed/cancelled, got reported=%v observed=%v cancelled=%v",
+			resOK.QueryReported, resOK.StreamObserved, resOK.Cancelled)
 	}
 	mu.Lock()
 	assertExactQueryKeys(t, "ListDailyTasks", lastTaskQuery, nil)

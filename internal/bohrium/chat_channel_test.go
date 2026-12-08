@@ -16,6 +16,13 @@ import (
 	"bohrium-club-auto/internal/store"
 )
 
+// This file exercises submitChatAndCancel against mock hosts. It records the
+// candidate order, header handling and the submit/observe/cancel protocol the
+// client emits; it is not evidence of any online contract. The reader-turn body
+// posted through chatChannelAgent here covers the transport layer only — task 03
+// posts the five-field reader-entry body to chatChannelBrainCloud, which
+// TestLiteratureTaskBindsPreparedReaderEntry asserts at the task level.
+//
 // chatChannelHost is one chat backend family: the shrimp agent service
 // (agent.bohrium.com) or the brain-cloud service (sb-cloud.dp.tech). Each host
 // records what reached it so a test can prove which family answered the turn.
@@ -186,11 +193,11 @@ func TestChatChannelSelectionAndNoCrossHostRetry(t *testing.T) {
 		cli := newChatChannelClient(t, agent, cloud)
 
 		out, err := cli.submitChatAndCancel(context.Background(), readerTurnPayload(),
-			"agent/chat-with-paper", TaskKeyLiteratureReading, "", chatChannelAgent)
+			"agent/chat-with-paper", TaskKeyLiteratureReading, chatChannelAgent)
 		if err != nil {
 			t.Fatalf("submitChatAndCancel: %v", err)
 		}
-		if out == nil || out.WorkflowID != "wf-a" || !out.QueryReported || !out.Cancelled || out.CancelFailed {
+		if out == nil || out.WorkflowID != "wf-a" || !out.QueryReported || !out.StreamObserved || !out.Cancelled || out.CancelFailed {
 			t.Fatalf("outcome = %+v", out)
 		}
 
@@ -244,11 +251,11 @@ func TestChatChannelSelectionAndNoCrossHostRetry(t *testing.T) {
 		cli := newChatChannelClient(t, agent, cloud)
 
 		out, err := cli.submitChatAndCancel(context.Background(), teamTurnPayload(),
-			"", TaskKeyScienceSpaceWeb, "", chatChannelBrainCloud)
+			"", TaskKeyScienceSpaceWeb, chatChannelBrainCloud)
 		if err != nil {
 			t.Fatalf("submitChatAndCancel: %v", err)
 		}
-		if out == nil || out.WorkflowID != "wf-c" || !out.Cancelled {
+		if out == nil || out.WorkflowID != "wf-c" || !out.QueryReported || !out.StreamObserved || !out.Cancelled {
 			t.Fatalf("outcome = %+v", out)
 		}
 
@@ -297,7 +304,7 @@ func TestChatChannelSelectionAndNoCrossHostRetry(t *testing.T) {
 		cli := newChatChannelClient(t, agent, cloud)
 
 		out, err := cli.submitChatAndCancel(context.Background(), readerTurnPayload(),
-			"agent/chat-with-paper", TaskKeyLiteratureReading, "", chatChannelAgent)
+			"agent/chat-with-paper", TaskKeyLiteratureReading, chatChannelAgent)
 		if err == nil {
 			t.Fatalf("a 400 must surface as a failure, got outcome %+v", out)
 		}
@@ -325,11 +332,11 @@ func TestChatChannelSelectionAndNoCrossHostRetry(t *testing.T) {
 		cli := newChatChannelClient(t, agent, cloud)
 
 		out, err := cli.submitChatAndCancel(context.Background(), readerTurnPayload(),
-			"agent/chat-with-paper", TaskKeyLiteratureReading, "", chatChannelAgent)
+			"agent/chat-with-paper", TaskKeyLiteratureReading, chatChannelAgent)
 		if err != nil {
 			t.Fatalf("submitChatAndCancel: %v", err)
 		}
-		if out == nil || out.WorkflowID != "wf-c" {
+		if out == nil || out.WorkflowID != "wf-c" || !out.StreamObserved || !out.Cancelled {
 			t.Fatalf("outcome = %+v, want the brain-cloud workflow", out)
 		}
 		agentChat, agentStreams, _, _ := agent.counts()
@@ -356,11 +363,11 @@ func TestChatChannelSelectionAndNoCrossHostRetry(t *testing.T) {
 		cli := newChatChannelClient(t, agent, cloud)
 
 		out, err := cli.submitChatAndCancel(context.Background(), readerTurnPayload(),
-			"agent/chat-with-paper", TaskKeyLiteratureReading, "", chatChannelAgent)
+			"agent/chat-with-paper", TaskKeyLiteratureReading, chatChannelAgent)
 		if err != nil {
 			t.Fatalf("submitChatAndCancel: %v", err)
 		}
-		if out == nil || out.WorkflowID != "wf-c" || !out.Cancelled {
+		if out == nil || out.WorkflowID != "wf-c" || !out.StreamObserved || !out.Cancelled {
 			t.Fatalf("outcome = %+v, want the brain-cloud workflow", out)
 		}
 		agentChat, _, _, _ := agent.counts()
@@ -377,7 +384,7 @@ func TestChatChannelSelectionAndNoCrossHostRetry(t *testing.T) {
 		cli := newChatChannelClient(t, agent, cloud)
 
 		out, err := cli.submitChatAndCancel(context.Background(), readerTurnPayload(),
-			"agent/chat-with-paper", TaskKeyLiteratureReading, "", chatChannelAgent)
+			"agent/chat-with-paper", TaskKeyLiteratureReading, chatChannelAgent)
 		if err == nil {
 			t.Fatalf("both hosts returning 404 must fail, got outcome %+v", out)
 		}
