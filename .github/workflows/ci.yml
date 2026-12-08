@@ -318,6 +318,8 @@ jobs:
           for platform in linux-x64 linux-arm64; do
             binary="dist/${platform}/bohrium-club-auto"
             metadata="dist/${platform}/build-metadata.json"
+            # download-artifact restores files without the executable bit.
+            chmod +x "${binary}"
             test -x "${binary}"
             test -f "${metadata}"
             if [[ "${platform}" == "linux-x64" ]]; then
