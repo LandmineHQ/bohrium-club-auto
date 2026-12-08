@@ -13,23 +13,32 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import type { AccountSummaryView, PointsAndCapacity } from "@/types/console"
+import type { AccountSummaryView } from "@/types/console"
+import type { AccountDetailResponse } from "@/lib/accountDetails"
+import { accountSelectPlaceholder } from "@/lib/accountLoadState"
 
 interface AssetsTabProps {
   accounts: AccountSummaryView[]
+  /** False until the local snapshot arrives; unresolved is not the same as empty. */
+  accountsLoaded: boolean
   selectedAccountId: string
   onSelectAccount: (id: string) => void
-  assets?: PointsAndCapacity | null
+  /** On-demand assets for the focused account; null until the operator asks for them. */
+  detail?: AccountDetailResponse | null
+  detailLoading?: boolean
   onRefresh: () => Promise<void>
 }
 
 export function AssetsTab({
   accounts,
+  accountsLoaded,
   selectedAccountId,
   onSelectAccount,
-  assets,
+  detail,
+  detailLoading = false,
   onRefresh,
 }: AssetsTabProps) {
+  const assets = detail?.assets
   const st = assets?.storage
   const metrics = assets
     ? [
@@ -63,7 +72,7 @@ export function AssetsTab({
                 onChange={(e) => onSelectAccount(e.target.value)}
               >
                 {accounts.length === 0 ? (
-                  <option value="">暂无账号</option>
+                  <option value="">{accountSelectPlaceholder(0, accountsLoaded)}</option>
                 ) : (
                   accounts.map((a) => (
                     <option key={a.id} value={a.id}>
@@ -80,13 +89,14 @@ export function AssetsTab({
           <Button
             variant="outline"
             size="sm"
+            disabled={!accountsLoaded || !selectedAccountId || detailLoading}
             onClick={async () => {
               await onRefresh()
-              toast.success("资产数据已刷新")
+              toast.success("已重新查询该账号资产")
             }}
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            刷新资产
+            <RefreshCw className={detailLoading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
+            {detailLoading ? "加载中..." : "刷新资产"}
           </Button>
         </CardHeader>
 
@@ -97,9 +107,13 @@ export function AssetsTab({
             </AlertBox>
           )}
 
+          {detail?.assetsError && <AlertBox variant="err">{detail.assetsError}</AlertBox>}
+
           {!assets ? (
             <div className="py-6 text-center text-xs text-muted-foreground">
-              请先添加并选择玻尔账号以查看实时积分与容量明细。
+              {detailLoading
+                ? "正在查询该账号的光子、配额与容量…"
+                : "尚未查询该账号资产。点击「刷新资产」向 Bohrium 查询一次（不做后台或批量查询）。"}
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">

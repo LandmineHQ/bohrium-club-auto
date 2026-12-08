@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { Toaster, toast } from "sonner"
 import { apiRequest, setUnauthorizedHandler } from "@/lib/api"
+import { loadAccountDetail, refreshAccountBalance, type AccountDetailResponse } from "@/lib/accountDetails"
 import { ConsoleSidebar } from "@/components/layout/ConsoleSidebar"
 import { WorkspaceHeader } from "@/components/layout/WorkspaceHeader"
 import { AdminLoginGate } from "@/components/auth/AdminLoginGate"
@@ -14,6 +15,8 @@ import { LogsTab } from "@/components/logs/LogsTab"
 import { ReconTab } from "@/components/recon/ReconTab"
 import { SettingsTab } from "@/components/settings/SettingsTab"
 import type {
+  AccountOverviewSummary,
+  AccountSummaryView,
   ConsoleTab,
   GatewayStatusResponse,
   OverviewResponse,
@@ -37,6 +40,8 @@ export function App() {
   const [loginDialogOpen, setLoginDialogOpen] = useState(false)
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null)
+  const [accountDetail, setAccountDetail] = useState<AccountDetailResponse | null>(null)
+  const [accountDetailLoading, setAccountDetailLoading] = useState(false)
   const [gateway, setGateway] = useState<GatewayStatusResponse | null>(null)
   const [settings, setSettings] = useState<SettingsPayload | null>(null)
   const [reconStatus, setReconStatus] = useState<ReconStatusResponse | null>(null)
@@ -81,6 +86,98 @@ export function App() {
     }
   }, [])
 
+  /**
+   * loadDetail queries one account's session, daily tasks, live assets and client-login
+   * benefit. The overview endpoint answers from SQLite snapshots only, so this is the
+   * single path that reaches upstream for account-scoped data, and it runs only when the
+   * operator asks for that account.
+   */
+  const loadDetail = useCallback(async (accountId: string) => {
+    if (!accountId) {
+      setAccountDetail(null)
+      return
+    }
+    setAccountDetailLoading(true)
+    try {
+      const data = await loadAccountDetail(accountId)
+      setAccountDetail(data)
+    } catch (err) {
+      setAccountDetail(null)
+      toast.error("加载账号详情失败: " + (err instanceof Error ? err.message : ""))
+    } finally {
+      setAccountDetailLoading(false)
+    }
+  }, [])
+
+  /**
+   * mergeAccountSummary replaces a single refreshed account row in place, in both the
+   * overview list and the gateway pool list, so a per-account balance query updates just
+   * that row instead of rebuilding the page or re-reading every account.
+   */
+  const mergeAccountSummary = useCallback(
+    (account?: AccountSummaryView, summary?: AccountOverviewSummary) => {
+      if (!account) return
+      setOverview((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          accounts: (prev.accounts || []).map((row) => (row.id === account.id ? account : row)),
+          accountSummary: summary || prev.accountSummary,
+        }
+      })
+      setGateway((prev) => {
+        if (!prev) return prev
+        const mergedAccounts = (prev.accounts || []).map((row) =>
+          row.id === account.id ? account : row
+        )
+        // Pool weights are computed server-side, so a refreshed row also changes the
+        // pooled share. Recompute the same max(0, photon+org) proportions locally so the
+        // drag-and-drop board reflects the new snapshot without a second round trip.
+        const pooled = (prev.pool?.pooled || []).map((member) => {
+          if (member.accountId !== account.id) return member
+          return {
+            ...member,
+            photonBalance: account.photonBalance,
+            orgBalance: account.orgBalance,
+            effectiveBalance: account.effectiveBalance,
+            balanceUpdatedAt: account.balanceUpdatedAt,
+            balanceEstimated: account.balanceEstimated,
+            balanceEstimatedAt: account.balanceEstimatedAt,
+          }
+        })
+        const total = pooled.reduce(
+          (sum, member) => sum + Math.max(0, Number(member.effectiveBalance || 0)),
+          0
+        )
+        const reweighted = pooled.map((member) => ({
+          ...member,
+          weightPercent:
+            total > 0
+              ? (Math.max(0, Number(member.effectiveBalance || 0)) / total) * 100
+              : 0,
+        }))
+        const rebuildPool = prev.pool
+          ? { ...prev.pool, pooled: reweighted, totalEffectiveBalance: total }
+          : prev.pool
+        return {
+          ...prev,
+          accounts: mergedAccounts,
+          accountSummary: summary || prev.accountSummary,
+          pool: rebuildPool,
+        }
+      })
+    },
+    []
+  )
+
+  const handleRefreshAccountBalance = useCallback(
+    async (accountId: string) => {
+      const updated = await refreshAccountBalance(accountId)
+      mergeAccountSummary(updated)
+    },
+    [mergeAccountSummary]
+  )
+
   const loadSettings = useCallback(async () => {
     try {
       const res = await apiRequest<{ data: SettingsPayload }>("/api/settings")
@@ -115,9 +212,20 @@ export function App() {
     }
     const timer = window.setInterval(() => {
       void loadOverview()
+      // The focused account's task list also changes while a job runs; this stays scoped
+      // to the one account the operator opened.
+      void loadDetail(selectedAccountId)
     }, 3000)
     return () => window.clearInterval(timer)
-  }, [authState, activeTab, overview?.scheduler?.running, overview?.activeJobs, loadOverview])
+  }, [
+    authState,
+    activeTab,
+    overview?.scheduler?.running,
+    overview?.activeJobs,
+    loadOverview,
+    loadDetail,
+    selectedAccountId,
+  ])
 
   useEffect(() => {
     ;(async () => {
@@ -141,7 +249,9 @@ export function App() {
 
   async function handleSelectAccount(id: string) {
     setSelectedAccountId(id)
-    await loadOverview(id)
+    // Selecting an account reads its snapshot and, on demand, queries that one account's
+    // tasks/assets upstream. No other account is touched.
+    await Promise.all([loadOverview(id), loadDetail(id)])
   }
 
   async function handleAdminLogout() {
@@ -175,6 +285,7 @@ export function App() {
             }}
             summary={overview?.accountSummary}
             accountCount={overview?.accounts?.length || 0}
+            accountsLoaded={overview !== null}
             theme={theme}
             onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
             onOpenLogin={() => setLoginDialogOpen(true)}
@@ -184,7 +295,7 @@ export function App() {
           <div className="flex min-w-0 flex-1 flex-col">
             <WorkspaceHeader
               activeTab={activeTab}
-              taskDate={overview?.tasks?.taskDate}
+              taskDate={accountDetail?.tasks?.taskDate}
               scheduler={overview?.scheduler}
               desktop={settings?.desktop ?? overview?.desktop}
               onOpenSettings={() => setActiveTab("settings")}
@@ -194,32 +305,45 @@ export function App() {
               {activeTab === "overview" && (
                 <OverviewTab
                   data={overview}
+                  accountsLoaded={overview !== null}
                   selectedAccountId={selectedAccountId}
                   onSelectAccount={handleSelectAccount}
                   onOpenLogin={() => setLoginDialogOpen(true)}
                   onRefreshAll={async () => {
                     await Promise.all([loadOverview(), loadGateway()])
                   }}
+                  detail={accountDetail}
+                  detailLoading={accountDetailLoading}
+                  onRefreshDetail={async () => {
+                    await loadDetail(selectedAccountId)
+                  }}
+                  onRefreshBalance={handleRefreshAccountBalance}
                 />
               )}
 
               {activeTab === "assets" && (
                 <AssetsTab
                   accounts={overview?.accounts || []}
+                  accountsLoaded={overview !== null}
                   selectedAccountId={selectedAccountId}
                   onSelectAccount={handleSelectAccount}
-                  assets={overview?.assets}
-                  onRefresh={() => loadOverview()}
+                  detail={accountDetail}
+                  detailLoading={accountDetailLoading}
+                  onRefresh={async () => {
+                    await loadDetail(selectedAccountId)
+                  }}
                 />
               )}
 
               {activeTab === "gateway" && (
                 <GatewayTab
                   data={gateway}
+                  accountsLoaded={gateway !== null}
                   onRefresh={loadGateway}
                   onRefreshAll={async () => {
                     await Promise.all([loadOverview(), loadGateway()])
                   }}
+                  onRefreshBalance={handleRefreshAccountBalance}
                 />
               )}
 
@@ -267,6 +391,7 @@ export function App() {
             onSuccess={async (accId) => {
               if (accId) setSelectedAccountId(accId)
               await Promise.all([loadOverview(accId), loadGateway()])
+              if (accId) await loadDetail(accId)
             }}
           />
         </div>

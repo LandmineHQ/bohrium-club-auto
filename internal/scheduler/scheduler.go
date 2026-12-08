@@ -15,8 +15,7 @@ import (
 )
 
 const (
-	poolBalanceRefreshInterval = 15 * time.Minute
-	bindingPurgeInterval       = 1 * time.Hour
+	bindingPurgeInterval = 1 * time.Hour
 	// desktopUpdateCheckInterval is the cadence of the read-only upstream version
 	// probe. A desktop release is a rare event, so six hours keeps the console
 	// informative without polling a release feed continuously.
@@ -96,7 +95,6 @@ type Scheduler struct {
 
 	maintMu              sync.Mutex
 	lastPurgeAt          time.Time
-	lastBalanceSyncAt    time.Time
 	lastDesktopCheckAt   time.Time
 	nextAllowedCheckinAt time.Time
 
@@ -161,10 +159,6 @@ func (s *Scheduler) tick() {
 	if doPurge {
 		s.lastPurgeAt = nowUTC
 	}
-	doBalSync := s.lastBalanceSyncAt.IsZero() || nowUTC.Sub(s.lastBalanceSyncAt) >= poolBalanceRefreshInterval
-	if doBalSync {
-		s.lastBalanceSyncAt = nowUTC
-	}
 	s.maintMu.Unlock()
 
 	// 1b. Periodic read-only probe of the upstream desktop version. A newer build
@@ -222,16 +216,7 @@ func (s *Scheduler) tick() {
 		}
 	}
 
-	// 3. Background balance refresh for pooled accounts (drives weighted-balance OpenAI routing).
-	if doBalSync {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-			defer cancel()
-			s.mgr.RefreshStaleBalances(ctx, poolBalanceRefreshInterval)
-		}()
-	}
-
-	// 4. Per-account randomized daily check-in scheduling (staggered serial execution).
+	// 3. Per-account randomized daily check-in scheduling (staggered serial execution).
 	if !cfg.Schedule.Enabled {
 		return
 	}

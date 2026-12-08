@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"bohrium-club-auto/internal/bohrium"
+	"bohrium-club-auto/internal/deviceprofile"
 	"bohrium-club-auto/internal/store"
 )
 
@@ -98,10 +99,26 @@ func (s *Server) handleBohriumSession(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleWeChatQR(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	qr, err := s.mgr.Ephemeral().StartWeChatQR(ctx)
+	// Reserve the device before asking upstream for a QR code, so the code is
+	// issued from the same device that will poll and complete the login. A draw
+	// failure is not worth failing the login for: fall back to the shared default
+	// and let the scene table stay empty, which makes every later step fall back
+	// the same way.
+	candidate, drawErr := deviceprofile.Random()
+	cli := s.mgr.Ephemeral()
+	if drawErr == nil {
+		cli = s.mgr.EphemeralWithProfile(candidate)
+	}
+	qr, err := cli.StartWeChatQR(ctx)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 		return
+	}
+	if drawErr == nil {
+		if err := s.weChatScenes.remember(qr.SceneID, candidate, time.Now().UTC()); err != nil {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": qr})
 }
@@ -112,6 +129,9 @@ func (s *Server) handleWeChatPoll(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	cli, scope := s.mgr.ForLogin(label)
+	if candidate, ok := s.weChatScenes.lookup(sceneID, time.Now().UTC()); ok {
+		cli, scope = s.mgr.ForLoginWithProfile(label, candidate)
+	}
 	res, err := cli.PollWeChatQR(ctx, sceneID)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
@@ -129,6 +149,7 @@ func (s *Server) handleWeChatPoll(w http.ResponseWriter, r *http.Request) {
 	var addedAcc *store.Account
 	var isNew bool
 	if res.LoggedIn {
+		s.weChatScenes.forget(sceneID)
 		if acc, created := scope.Result(); acc != nil {
 			balCtx, bCancel := context.WithTimeout(ctx, 8*time.Second)
 			_, _ = s.mgr.RefreshAccountBalance(balCtx, acc.ID)

@@ -51,9 +51,9 @@ type DailyTasksResponse struct {
 
 // ClaimResult summarizes a claim-all or claim-one API call.
 type ClaimResult struct {
-	Success    bool               `json:"success"`
-	ClaimedKey string             `json:"claimedKey,omitempty"`
-	Message    string             `json:"message"`
+	Success    bool                `json:"success"`
+	ClaimedKey string              `json:"claimedKey,omitempty"`
+	Message    string              `json:"message"`
 	Tasks      *DailyTasksResponse `json:"tasks,omitempty"`
 }
 
@@ -140,8 +140,25 @@ func (c *Client) ClaimAllTasks(ctx context.Context, trigger string) (*ClaimResul
 }
 
 // ClaimTask invokes POST /api/plaza/tasks/claim for a single taskKey.
+//
+// A single-task claim is gated on the same identity check as execution: claiming is what
+// turns an unclaimed plaza entry into a pending task, and the console only offers it for a
+// task this service can actually run. ClaimAllTasks deliberately keeps claiming whatever
+// the platform lists, because that call has no task identity to verify.
 func (c *Client) ClaimTask(ctx context.Context, taskKey, trigger string) (*ClaimResult, error) {
-	return c.claimTasks(ctx, strings.TrimSpace(taskKey), trigger)
+	key := strings.TrimSpace(taskKey)
+	list, err := c.ListDailyTasks(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("领取前校验任务身份失败: %w", err)
+	}
+	task, ok := findDailyTask(list, key)
+	if !ok {
+		return nil, fmt.Errorf("当前每日任务列表中未找到任务 %s，拒绝领取", nonEmpty(key, "(空)"))
+	}
+	if !taskActionMatches(task) {
+		return nil, fmt.Errorf("任务 %s 没有已验证的执行协议，拒绝领取（不会使用其他任务的请求结构或遥测 task_key）", nonEmpty(task.TaskKey, "(空)"))
+	}
+	return c.claimTasks(ctx, task.TaskKey, trigger)
 }
 
 func (c *Client) claimTasks(ctx context.Context, taskKey, trigger string) (*ClaimResult, error) {
@@ -172,7 +189,17 @@ func (c *Client) claimTasks(ctx context.Context, taskKey, trigger string) (*Clai
 	}
 
 	var parsed map[string]any
-	_ = json.Unmarshal(resp.Body, &parsed)
+	if err := json.Unmarshal(resp.Body, &parsed); err != nil {
+		_ = c.store.AppendLog(store.RunLog{
+			Trigger:    trigger,
+			Action:     action,
+			TaskKey:    taskKey,
+			Success:    false,
+			DurationMs: time.Since(start).Milliseconds(),
+			Message:    "领取任务响应无法解析: " + err.Error(),
+		})
+		return nil, fmt.Errorf("领取任务响应无法解析: %w", err)
+	}
 	if code := int(asInt64(parsed["code"])); code != 0 {
 		msg := asString(parsed["msg"])
 		if msg == "" {
@@ -189,7 +216,44 @@ func (c *Client) claimTasks(ctx context.Context, taskKey, trigger string) (*Clai
 		return nil, fmt.Errorf("领取任务失败 (code=%d): %s", code, msg)
 	}
 
-	refreshed, _ := c.ListDailyTasks(ctx)
+	// A 2xx code=0 only says the claim request was accepted. The task is confirmed as
+	// claimed only when the refreshed list reports it as executable, so a claim that the
+	// platform did not apply cannot be logged as success.
+	refreshed, refreshErr := c.ListDailyTasks(ctx)
+	if refreshErr != nil {
+		msg := fmt.Sprintf("领取请求已受理，但刷新任务状态失败，无法确认领取结果: %v", refreshErr)
+		_ = c.store.AppendLog(store.RunLog{
+			Trigger:    trigger,
+			Action:     action,
+			TaskKey:    taskKey,
+			Success:    false,
+			DurationMs: time.Since(start).Milliseconds(),
+			Message:    msg,
+		})
+		return nil, fmt.Errorf("%s", msg)
+	}
+	// A single claim is confirmed by its own key; a bulk claim claims whatever the platform
+	// lists, so it is confirmed only when no listed entry is still unclaimed.
+	unconfirmed := unclaimedTaskKeys(refreshed)
+	if taskKey != "" {
+		unconfirmed = nil
+		if !taskClaimed(refreshed, taskKey) {
+			unconfirmed = []string{taskKey}
+		}
+	}
+	if len(unconfirmed) > 0 {
+		msg := fmt.Sprintf("领取请求已受理，但任务 %s 未进入已领取状态，未确认领取", strings.Join(unconfirmed, "、"))
+		_ = c.store.AppendLog(store.RunLog{
+			Trigger:    trigger,
+			Action:     action,
+			TaskKey:    taskKey,
+			Success:    false,
+			DurationMs: time.Since(start).Milliseconds(),
+			Message:    msg,
+		})
+		return nil, fmt.Errorf("%s", msg)
+	}
+
 	msg := "已一键领取全部每日任务"
 	if taskKey != "" {
 		msg = fmt.Sprintf("已领取任务 %s", taskKey)
@@ -210,8 +274,62 @@ func (c *Client) claimTasks(ctx context.Context, taskKey, trigger string) (*Clai
 	}, nil
 }
 
-// classifyTask maps an upstream plaza daily task to its automation handler
-// (including Task #2 Desktop Client via authentic Bohrium SciX /scix/llm protocol).
+// taskClaimed reports whether the refreshed list shows taskKey as claimed (status 0)
+// or already completed (status 1). Status -1 means the platform still considers it
+// unclaimed, whatever the claim call returned.
+func taskClaimed(list *DailyTasksResponse, taskKey string) bool {
+	task, ok := findDailyTask(list, taskKey)
+	if !ok {
+		return false
+	}
+	return task.Status == 0 || task.Status == 1
+}
+
+// unclaimedTaskKeys lists every entry the refreshed list still reports as unclaimed,
+// including entries this service cannot run: ClaimAllTasks claims whatever the platform
+// lists, so filtering that confirmation to the four known handlers would report success
+// while an entry it claimed stayed unclaimed. An empty refresh is not evidence of a
+// successful bulk claim.
+func unclaimedTaskKeys(list *DailyTasksResponse) []string {
+	if list == nil || len(list.Tasks) == 0 {
+		return []string{"(刷新后的任务列表为空)"}
+	}
+	keys := make([]string, 0)
+	for _, task := range list.Tasks {
+		if task.Status == -1 {
+			keys = append(keys, nonEmpty(task.TaskKey, "(空 taskKey)"))
+		}
+	}
+	return keys
+}
+
+// knownTaskActions maps the exact upstream plaza task keys this service has a verified
+// handler for to the action that executes it. Matching is exact on purpose: a key that
+// merely resembles one of these (bohrium_science_space_app, a renamed variant, a future
+// task) has no proven chat body, host or telemetry task_key, and executing it under a
+// neighbouring task's protocol spends photons on a request the platform may not credit.
+// Adding a key here requires a captured, accepted request for that exact task.
+var knownTaskActions = map[string]string{
+	TaskKeyScienceSpaceClient: TaskKeyScienceSpaceClient,
+	TaskKeyLiteratureReading:  TaskKeyLiteratureReading,
+	TaskKeyAcademicWriting:    TaskKeyAcademicWriting,
+	TaskKeyScienceSpaceWeb:    TaskKeyScienceSpaceWeb,
+}
+
+// taskActionMatches is the one identity rule shared by classification, the executor gate
+// and the single-task claim: the task must be marked executable and its exact upstream key
+// must map to the action it carries. Anything a caller assembles by hand is rejected here.
+func taskActionMatches(t DailyTask) bool {
+	if !t.Executable || t.Skipped {
+		return false
+	}
+	want, ok := knownTaskActions[strings.ToLower(strings.TrimSpace(t.TaskKey))]
+	return ok && want == t.ActionKey
+}
+
+// classifyTask maps an upstream plaza daily task to its automation handler. Only the
+// four verified task keys are executable; everything else is surfaced as skipped with a
+// reason so the console never offers a button that would run the wrong protocol.
 func classifyTask(t DailyTask) DailyTask {
 	switch t.Status {
 	case -1:
@@ -224,66 +342,36 @@ func classifyTask(t DailyTask) DailyTask {
 		t.StatusLabel = fmt.Sprintf("状态(%d)", t.Status)
 	}
 
-	keyLower := strings.ToLower(t.TaskKey)
-	titleLower := strings.ToLower(t.TitleZh + " " + t.TitleEn)
+	key := strings.ToLower(strings.TrimSpace(t.TaskKey))
+	action, known := knownTaskActions[key]
+	if !known {
+		t.ActionKey = t.TaskKey
+		t.Executable = false
+		t.Skipped = true
+		t.SkipReason = fmt.Sprintf("未识别的每日任务类型「%s」：没有已验证的执行协议，已跳过（不会使用其他任务的请求结构）", t.TaskKey)
+		return t
+	}
 
-	// Rule 1: Desktop Client task (Task #2: 体验玻尔科学空间「客户端」) — executed via native SciX desktop protocol.
-	if strings.Contains(keyLower, "client") ||
-		strings.Contains(keyLower, "desktop") ||
-		strings.Contains(t.TitleZh, "客户端") ||
-		strings.Contains(titleLower, "desktop") ||
-		strings.Contains(titleLower, "client") {
-		t.ActionKey = TaskKeyScienceSpaceClient
-		t.Skipped = false
-		t.Executable = true
+	t.ActionKey = action
+	t.Executable = true
+	t.Skipped = false
+	switch action {
+	case TaskKeyScienceSpaceClient:
+		// Task #2: authentic Bohrium Desktop Client transport (scix://).
 		t.TargetURL = "scix://"
-		return t
-	}
-
-	// Rule 2: Literature Reading Web task (Task #3: 体验玻尔「文献阅读」).
-	if strings.Contains(keyLower, "literature") ||
-		strings.Contains(keyLower, "reading") ||
-		strings.Contains(keyLower, "paper") ||
-		strings.Contains(t.TitleZh, "文献阅读") ||
-		strings.Contains(titleLower, "literature") ||
-		strings.Contains(titleLower, "reading") {
-		t.ActionKey = TaskKeyLiteratureReading
-		t.Executable = true
+	case TaskKeyLiteratureReading:
 		t.TargetURL = "https://www.bohrium.com/agent/chat-with-paper"
-		return t
-	}
-
-	// Rule 3: Academic Writing Web task (Task #4: 体验玻尔「学术写作」).
-	if strings.Contains(keyLower, "writing") ||
-		strings.Contains(t.TitleZh, "学术写作") ||
-		strings.Contains(titleLower, "writing") {
-		t.ActionKey = TaskKeyAcademicWriting
-		t.Executable = true
+	case TaskKeyAcademicWriting:
 		t.TargetURL = "https://www.bohrium.com/academic-writing"
-		return t
-	}
-
-	// Rule 4: Science Space Web task (Task #1: 体验玻尔科学空间「Web端」).
-	if strings.Contains(keyLower, "science_space") ||
-		strings.Contains(keyLower, "web") ||
-		strings.Contains(t.TitleZh, "Web") ||
-		strings.Contains(t.TitleZh, "科学空间") ||
-		strings.Contains(titleLower, "science space") {
-		t.ActionKey = TaskKeyScienceSpaceWeb
-		t.Executable = true
+	case TaskKeyScienceSpaceWeb:
 		t.TargetURL = "https://www.bohrium.com/"
-		return t
 	}
-
-	// Unknown task fallback: mark non-executable so we never blindly trigger unintended tasks.
-	t.ActionKey = t.TaskKey
-	t.Executable = false
-	t.SkipReason = "未知任务类型，请检查前端 Recon 变更"
 	return t
 }
 
-// IsClientTask reports whether a taskKey or actionKey corresponds to Task #2 (Desktop Client).
+// IsClientTask reports whether a taskKey or actionKey is exactly Task #2 (Desktop Client).
+// It is an identity check, not a fuzzy hint: a key merely containing "client" or
+// "desktop" is a different task with an unproven protocol.
 func IsClientTask(key string) bool {
-	k := strings.ToLower(strings.TrimSpace(key))
-	return k == TaskKeyScienceSpaceClient || strings.Contains(k, "client") || strings.Contains(k, "desktop")
+	return strings.ToLower(strings.TrimSpace(key)) == TaskKeyScienceSpaceClient
 }

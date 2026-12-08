@@ -40,7 +40,18 @@ func (s *Store) GatewayKeyDailyPhotonUsageForAdmission(apiKeyID string, now time
 // UpdateGatewayUsagePhoton records the strongest observation of a billed round.
 // The stored request determines ownership; apiKeyID is kept for caller compatibility
 // and must never move an existing request's costs to another key.
+//
+// accountID is the account that actually spent the photons. It is persisted with
+// the request identity so a settlement arriving after the analytics row was
+// cleared still lands on the right account's balance estimate. An empty value
+// falls back to the recorded owner.
 func (s *Store) UpdateGatewayUsagePhoton(requestID, apiKeyID, state string, cost float64) error {
+	return s.UpdateGatewayUsagePhotonForAccount(requestID, apiKeyID, "", state, cost)
+}
+
+// UpdateGatewayUsagePhotonForAccount is UpdateGatewayUsagePhoton with the routing
+// owner supplied by the caller that observed the round.
+func (s *Store) UpdateGatewayUsagePhotonForAccount(requestID, apiKeyID, accountID, state string, cost float64) error {
 	if s == nil || s.db == nil || strings.TrimSpace(requestID) == "" {
 		return nil
 	}
@@ -57,7 +68,7 @@ func (s *Store) UpdateGatewayUsagePhoton(requestID, apiKeyID, state string, cost
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := updateGatewayUsagePhoton(tx, requestID, state, cost); err != nil {
+	if err := updateGatewayUsagePhoton(tx, requestID, accountID, state, cost); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -88,19 +99,38 @@ func photonStateRank(state string) int {
 	}
 }
 
-func updateGatewayUsagePhoton(tx *sql.Tx, requestID, state string, cost float64) error {
-	var keyID, runID, previousState string
+func updateGatewayUsagePhoton(tx *sql.Tx, requestID, accountID, state string, cost float64) error {
+	return updateGatewayUsagePhotonTx(tx, requestID, accountID, state, cost, true)
+}
+
+// updateGatewayUsagePhotonTx is updateGatewayUsagePhoton with the account-balance
+// side effect made optional. The one-time migration replay refreshes the key
+// ledger exactly as before but must never retroactively subtract a historical
+// charge from an account's current snapshot.
+func updateGatewayUsagePhotonTx(tx *sql.Tx, requestID, accountID, state string, cost float64, creditAccount bool) error {
+	var keyID, runID, previousState, ownerAccount string
 	var previous float64
 	var createdAt int64
-	err := tx.QueryRow(`SELECT api_key_id, run_id, COALESCE(photon_cost, 0), photon_state, created_at FROM gateway_usage_logs WHERE id = ?`, requestID).
-		Scan(&keyID, &runID, &previous, &previousState, &createdAt)
+	err := tx.QueryRow(`SELECT api_key_id, run_id, COALESCE(photon_cost, 0), photon_state, created_at, COALESCE(account_id, '') FROM gateway_usage_logs WHERE id = ?`, requestID).
+		Scan(&keyID, &runID, &previous, &previousState, &createdAt, &ownerAccount)
 	if isErrNoRows(err) {
 		// Analytics may be cleared while the asynchronous bill is still pending.
-		err = tx.QueryRow(`SELECT api_key_id, run_id, created_at FROM gateway_photon_requests WHERE request_id = ?`, requestID).
-			Scan(&keyID, &runID, &createdAt)
+		err = tx.QueryRow(`SELECT api_key_id, run_id, created_at, COALESCE(account_id, '') FROM gateway_photon_requests WHERE request_id = ?`, requestID).
+			Scan(&keyID, &runID, &createdAt, &ownerAccount)
 	}
 	if err != nil {
 		return fmt.Errorf("find gateway billing request %q: %w", requestID, err)
+	}
+	if accountID = strings.TrimSpace(accountID); accountID == "" {
+		accountID = strings.TrimSpace(ownerAccount)
+	}
+	if accountID != "" {
+		// Lock the request to the account that first observed it. A replay from a
+		// different account must not move the charge onto another balance.
+		if _, err := tx.Exec(`UPDATE gateway_photon_requests SET account_id = ? WHERE request_id = ? AND COALESCE(account_id, '') = ''`,
+			accountID, requestID); err != nil {
+			return err
+		}
 	}
 	keyID = strings.TrimSpace(keyID)
 	if keyID == "" {
@@ -115,7 +145,7 @@ func updateGatewayUsagePhoton(tx *sql.Tx, requestID, state string, cost float64)
 	}
 	if runID != "" {
 		if photonStateRank(state) > 0 {
-			return creditPhotonRun(tx, runID, keyID, requestID, state, cost, createdAt)
+			return creditPhotonRun(tx, runID, keyID, requestID, accountID, state, cost, createdAt, creditAccount)
 		}
 		var owner string
 		err := tx.QueryRow(`SELECT request_id FROM gateway_photon_runs WHERE api_key_id = ? AND run_id = ?`, keyID, runID).Scan(&owner)
@@ -394,8 +424,8 @@ func (s *Store) migrateGatewayPhotonAccounting() error {
 	}
 	if _, err := tx.Exec(`UPDATE gateway_usage_logs SET api_key_id = CASE WHEN TRIM(api_key_id) = '' THEN 'default' ELSE TRIM(api_key_id) END,
 		run_id = TRIM(run_id);
-		INSERT OR IGNORE INTO gateway_photon_requests (request_id, api_key_id, run_id, created_at)
-		SELECT id, api_key_id, run_id, created_at FROM gateway_usage_logs WHERE run_id != '';`); err != nil {
+		INSERT OR IGNORE INTO gateway_photon_requests (request_id, api_key_id, run_id, account_id, created_at)
+		SELECT id, api_key_id, run_id, account_id, created_at FROM gateway_usage_logs WHERE run_id != '';`); err != nil {
 		return err
 	}
 	readTotals := func(query string) (map[string]float64, error) {
@@ -453,7 +483,10 @@ func (s *Store) migrateGatewayPhotonAccounting() error {
 	}
 	_ = observations.Close()
 	for _, rec := range records {
-		if err := updateGatewayUsagePhoton(tx, rec.id, rec.state, rec.cost); err != nil {
+		// Replaying retained history refreshes the key ledger exactly as before. It
+		// deliberately does not move any account balance: a historical row must never
+		// retroactively subtract from an account's snapshot at boot.
+		if err := updateGatewayUsagePhotonTx(tx, rec.id, "", rec.state, rec.cost, false); err != nil {
 			return err
 		}
 	}
@@ -482,7 +515,7 @@ func (s *Store) migrateGatewayPhotonAccounting() error {
 
 // creditPhotonRun owns both the durable delta and the single request carrying it.
 // Any request may observe settlement, including one whose owner log was purged.
-func creditPhotonRun(tx *sql.Tx, runID, keyID, requestID, state string, cost float64, createdAt int64) error {
+func creditPhotonRun(tx *sql.Tx, runID, keyID, requestID, accountID, state string, cost float64, createdAt int64, creditAccount bool) error {
 	var owner, previousState string
 	var previous float64
 	err := tx.QueryRow(`SELECT request_id, cost, photon_state FROM gateway_photon_runs WHERE api_key_id = ? AND run_id = ?`, keyID, runID).
@@ -516,5 +549,11 @@ func creditPhotonRun(tx *sql.Tx, runID, keyID, requestID, state string, cost flo
 		WHERE api_key_id = ? AND run_id = ? AND id != ?`, PhotonStateShared, keyID, runID, owner); err != nil {
 		return err
 	}
-	return addKeyPhotonDelta(tx, keyID, cost-previous)
+	if err := addKeyPhotonDelta(tx, keyID, cost-previous); err != nil {
+		return err
+	}
+	if !creditAccount {
+		return nil
+	}
+	return creditAccountPhotonRun(tx, runID, accountID, owner, state, cost)
 }

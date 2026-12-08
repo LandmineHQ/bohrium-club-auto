@@ -105,7 +105,7 @@ func runServer() {
 	}
 	cfg := cfgMgr.Get()
 
-	st, err := store.Open(cfg.DataDir)
+	st, err := store.OpenWithOptions(cfg.DataDir, cfg.UserAgent)
 	if err != nil {
 		log.Fatalf("[boot] failed to open store: %v", err)
 	}

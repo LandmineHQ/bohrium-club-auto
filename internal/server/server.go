@@ -12,6 +12,7 @@ import (
 	"bohrium-club-auto/internal/bohrium"
 	"bohrium-club-auto/internal/chromehttp"
 	"bohrium-club-auto/internal/config"
+	"bohrium-club-auto/internal/deviceprofile"
 	"bohrium-club-auto/internal/openai"
 	"bohrium-club-auto/internal/scheduler"
 	"bohrium-club-auto/internal/store"
@@ -31,6 +32,13 @@ type Server struct {
 	router         chi.Router
 	startedAt      time.Time
 	weChatBindings weChatBindingSessions
+	weChatScenes   weChatScenes
+
+	// chromeCatalogURL is the Chrome for Testing index the console's UA picker is
+	// built from. Production uses the official URL; tests point it at a local
+	// stub so no unit test reaches the public internet.
+	chromeCatalogURL string
+	catalogCache     chromeCatalogCache
 }
 
 // New builds the HTTP server and registers all routes.
@@ -46,6 +54,8 @@ func New(version string, cfg *config.Manager, st *store.Store, httpCli *chromeht
 		limiter:   newLoginRateLimiter(),
 		router:    chi.NewRouter(),
 		startedAt: time.Now().UTC(),
+
+		chromeCatalogURL: deviceprofile.OfficialCatalogURL,
 	}
 	s.routes()
 	return s
@@ -82,10 +92,10 @@ func (s *Server) routes() {
 		routeGet(r, "/settings", s.handleGetSettings)
 		r.Put("/settings", s.handleUpdateSettings)
 		routeGet(r, "/prompts/catalog", s.handlePromptCatalog)
+		routeGet(r, "/device-profile/chrome-versions", s.handleChromeVersionCatalog)
 
 		r.Route("/accounts", func(r chi.Router) {
 			routeGet(r, "/", s.handleListAccounts)
-			r.Post("/refresh-balances", s.handleRefreshAllBalances)
 			r.Post("/run-all", s.handleRunAllAccounts)
 			// Static batch/transfer paths are registered before /{id} so chi never treats them as IDs.
 			r.Post("/export", s.handleExportAccounts)
@@ -98,6 +108,8 @@ func (s *Server) routes() {
 				routeGet(r, "/detail", s.handleAccountDetail)
 				r.Patch("/", s.handleUpdateAccount)
 				r.Delete("/", s.handleDeleteAccount)
+				r.Put("/device-profile", s.handleAccountUpdateDeviceProfile)
+				r.Post("/device-profile/randomize", s.handleAccountRandomizeDeviceProfile)
 				r.Post("/refresh-token", s.handleAccountRefreshToken)
 				r.Post("/refresh-balance", s.handleAccountRefreshBalance)
 				r.Post("/tasks/claim-all", s.handleAccountClaimAll)

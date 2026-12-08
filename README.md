@@ -78,6 +78,8 @@ Windows 直接运行 `bohrium-club-auto.exe`。默认监听 `http://127.0.0.1:87
   - 支持轮次级光子结算与用量追踪（工具续跑同轮计费、同 Key 同轮仅累计一次），以及可选的会话镜像、首轮标题与 OTLP 轨迹上报（可通过环境变量分别开关）。
 - **资产与前端检测**：聚合展示光子余额、即将过期批次、流水、配额与知识库存储容量；提供 `recon pull` / `recon diff` 检测上游前端资源变化。
 - **桌面兼容版本档案**：上游客户端版本标识集中于内置档案注册表，系统设置中只能在已核验版本之间热切换；后台每 6 小时只读检测上游版本，发现新版本仅作提示、不自动启用，`desktop list` / `desktop diff` / `desktop check` 提供同等的命令行能力。
+- **双通道 TLS 指纹**：Web 通道（登录、社区签到、计费查询、文献上传）使用 uTLS 的 `HelloChrome_133` 预设搭配 `Chrome/136` UA；桌面原生通道（`scix/llm/*`、托管检索、镜像与 OTLP）使用手工构造的 reqwest-rustls ClientHello，且不发送 Chrome UA / `Sec-CH-UA*` / `Accept-Language`。两个通道各自维护连接池，证书校验、HTTP/2 协商、代理与流式取消语义均保持不变。
+- **按账号持久化设备档案**：每个账号在创建时从已核验预设中随机抽取一套设备标识（桌面 Chrome UA、屏幕宽高、内存）并写入 SQLite；升级前已存在的账号回填为升级前实际一直在发送的 UA 与 `1920×1080`/`8GB`，不会因升级而突变。控制台账号行的「设备」按钮可逐项编辑分辨率与内存，并从 Chrome for Testing 官方版本目录生成的 Windows/macOS 规范 UA 中选择 User-Agent；「重新随机」只把候选写入弹窗草稿，只有点击「保存」才会落库、刷新该账号缓存客户端并作用于后续请求，关闭弹窗即丢弃草稿。保存仅写入设备档案与更新时间，不动入池状态、`storeId`、余额与 7 天会话绑定。
 
 ---
 
@@ -102,8 +104,9 @@ flowchart LR
 
 ```text
 cmd/bohrium-club-auto/   CLI 入口（serve / recon pull / recon diff / desktop list|diff|check / version）
-internal/chromehttp/     HTTP 客户端与流式传输封装
+internal/chromehttp/     HTTP 客户端、uTLS 双通道指纹与流式传输封装
 internal/config/         config.json 持久化与环境变量覆盖
+internal/deviceprofile/  按账号持久化的设备档案（预设、规范 UA 校验、Chrome for Testing 版本目录与随机抽取）
 internal/store/          纯 Go SQLite（多账号、7 天会话绑定、Responses 记录、日志）
 internal/desktopcompat/  桌面客户端兼容版本档案注册表与请求装配管线（go:embed）
 internal/prompts/        内置题库、文献目录与桌面端工具定义（go:embed）
@@ -159,10 +162,12 @@ docs-site/               VitePress 文档工程
 | --- | --- | --- |
 | `GET` | `/healthz` | 健康检查（免鉴权） |
 | `POST` | `/api/auth/login` / `logout` | 管理员登录与登出 |
-| `GET` | `/api/overview` | 控制台总览（账号列表、聚焦账号任务/资产、调度状态、日志） |
+| `GET` | `/api/overview` | 控制台总览（账号列表、调度状态、日志）；只读 SQLite 快照与结算估算，不触发上游请求 |
 | `GET` | `/api/accounts` | 多账号列表与汇总 |
 | `PATCH` / `DELETE` | `/api/accounts/{id}` | 修改备注/签到开关/路由池状态，或删除账号 |
-| `POST` | `/api/accounts/refresh-balances` | 批量刷新所有账号余额 |
+| `POST` | `/api/accounts/{id}/refresh-balance` | 手动查询单个账号的光子/组织余额并落库 |
+
+余额实查除手动点击、账号详情与签到完成之外，仅有一条由结算驱动的例外：当一条真实的 `billing/sessions` 数值（`priced` 或 `settled`）落账后，为该账号开启一个随机 3～10 分钟窗口；窗口内后续结算只合并不重置计时，到点后窗口只被消费一次，并以 25% 的概率对该账号发起一次异步余额查询，未抽中即丢弃。其余时间控制台以「实查快照 − 已结算消耗」估算有效余额合计，并标注「估算」；个人光子与组织余额两列始终是最后一次实查快照，`balanceUpdatedAt` 也只表示实查时间，估算另记 `balanceEstimatedAt`。每日桌面任务（Task #2）只发起流并立即取消，不调用 `rounds/finish`，因此不产生可结算金额，也不在该机制内。
 | `POST` | `/api/accounts/run-all` | 立即触发全部启用签到的账号执行每日任务 |
 | `POST` | `/api/accounts/batch/checkin` | 异步顺序执行选中账号的每日任务；暂停或缺少凭据的账号按「已跳过」返回 |
 | `POST` | `/api/accounts/batch/refresh-token` | 批量续期选中账号 Token 并同步资料 |
@@ -173,7 +178,10 @@ docs-site/               VitePress 文档工程
 | `POST` | `/api/accounts/{id}/refresh-token` | 手动续期指定账号 Token 并同步资料 |
 | `POST` | `/api/accounts/{id}/tasks/{claim-all,claim,run,run-all}` | 领取或执行指定账号的每日任务 |
 | `GET` | `/api/accounts/{id}/benefits/client-login` | 查询一次性客户端首登礼包状态（活动期 / 首登 / 是否已发放），附当前会员等级与光子额度（上游标记不展示时省略）；只读展示，不做领取 |
-| `POST` | `/api/bohrium/wechat/qr` & `GET /api/bohrium/wechat/poll` | 微信二维码登录与轮询；需绑定时返回临时 `bindingId` 与到期时间 |
+| `PUT` | `/api/accounts/{id}/device-profile` | 覆盖指定账号的设备档案（UA、屏幕宽高、内存），返回 `{ok, account}`；校验失败或含未知字段返回 `400`，账号不存在返回 `404`；成功后使该账号的缓存客户端失效。User-Agent 只接受 `Chrome/<主版本>.0.0.0` 的 Windows/macOS 规范简化形式（主版本 133–136），且与已存值不同时必须属于当前 Chrome 版本目录 |
+| `POST` | `/api/accounts/{id}/device-profile/randomize` | 生成一套随机设备档案候选并返回 `{ok, profile, persisted:false, requiresSave:true}`；不写库、不改 `updated_at`、不刷新缓存客户端，只有随后的 `PUT` 才应用 |
+| `GET` | `/api/device-profile/chrome-versions` | 返回可选桌面 Chrome 身份：`{ok, timestamp, source, stale, warning?, options[{version, revision, platform, major, userAgent}]}`。数据取自 Chrome for Testing `known-good-versions.json`，缓存 1 小时；刷新失败时返回上次成功目录（`stale:true`）或内置预设（`source:"fallback"`）。`version`/`revision` 是 CfT 构建元数据，`userAgent` 是真实的 `Chrome/<主版本>.0.0.0` 形式 |
+| `POST` | `/api/bohrium/wechat/qr` & `GET /api/bohrium/wechat/poll` | 微信二维码登录与轮询；需绑定时返回临时 `bindingId` 与到期时间。申请二维码时抽取的设备档案以 `sceneId` 为键暂存 15 分钟，后续轮询与手机号绑定均复用同一套值 |
 | `POST` | `/api/bohrium/wechat/binding/code` | 为本次扫码的绑定会话发送手机号验证码（需人工图形验证票据） |
 | `POST` | `/api/bohrium/wechat/binding/complete` | 提交短信验证码完成微信手机号绑定并保存登录态 |
 | `POST` | `/api/bohrium/oauth/url` & `oauth/verify` | 第三方 OAuth 登录 |

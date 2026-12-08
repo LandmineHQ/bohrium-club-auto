@@ -138,6 +138,19 @@ type photonTracker struct {
 	cancel              context.CancelFunc
 	workers             sync.WaitGroup
 
+	// Balance refresh window tuning. Production leaves these zero so the
+	// documented defaults apply; tests set them to keep clock and sampling
+	// deterministic instead of waiting minutes or depending on a probabilistic draw.
+	balanceRefreshMin time.Duration
+	balanceRefreshMax time.Duration
+	balanceSample     float64
+	balanceTimeout    time.Duration
+	now               func() time.Time
+	randFloat         func() float64
+	// refreshLiveBalance overrides the live balance call in tests, so window and
+	// sampling behaviour is verified without an upstream request.
+	refreshLiveBalance func(context.Context, string) (*bohrium.PointsAndCapacity, error)
+
 	startOnce sync.Once
 	stopOnce  sync.Once
 	stop      chan struct{}
@@ -193,6 +206,9 @@ func (p *photonTracker) ResumePending() {
 	case p.wake <- struct{}{}:
 	default:
 	}
+	// A restart must resume windows that were already pending, not only pending
+	// bills, so the loop is woken once after they have been re-queued.
+	p.wakeLoop()
 	managedServiceRuns, err := p.store.ListServiceRunIDs()
 	if err != nil {
 		log.Printf("[billing] service run scan failed: %v", err)
@@ -429,6 +445,7 @@ func (p *photonTracker) run() {
 	var (
 		lastSweep        time.Time
 		nextServiceCheck time.Time
+		nextBalanceCheck time.Time
 		fastTimer        *time.Timer
 		fastCh           <-chan time.Time
 	)
@@ -464,6 +481,7 @@ func (p *photonTracker) run() {
 	bootNow := time.Now().UTC()
 	p.flushDueServiceRuns(bootNow)
 	nextServiceCheck = p.computeNextServiceCheck(bootNow)
+	nextBalanceCheck = p.computeNextBalanceCheck(bootNow)
 	armFast(bootNow)
 
 	for {
@@ -481,6 +499,10 @@ func (p *photonTracker) run() {
 		if woke || nextServiceCheck.IsZero() || !now.Before(nextServiceCheck) {
 			p.flushDueServiceRuns(now)
 			nextServiceCheck = p.computeNextServiceCheck(now)
+		}
+		if woke || nextBalanceCheck.IsZero() || !now.Before(nextBalanceCheck) {
+			p.flushDueBalanceRefreshWindows(now)
+			nextBalanceCheck = p.computeNextBalanceCheck(now)
 		}
 		p.pollDue()
 		if now.Sub(lastSweep) >= openRunSweepInterval {

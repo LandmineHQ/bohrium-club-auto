@@ -403,39 +403,18 @@ func TestRunAllTasksIncludingDesktopClientAndImmediateCancel(t *testing.T) {
 			addSchemaErr(checkExactKeys("POST /api/v1/chat query", queryKeys(r.URL.Query()), []string{"historyCapabilities"}))
 			var b map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&b)
-			if _, isReader := b["knowledge"]; isReader {
+			if _, isReader := b["readerEntryId"]; isReader {
 				addSchemaErr(checkExactKeys("POST /api/v1/chat(reader) body", mapKeys(b), []string{
-					"agentId", "clientTimeZone", "invocationRequestId", "knowledge", "queryId", "text",
+					"clientTimeZone", "invocationRequestId", "queryId", "readerEntryId", "text",
 				}))
-				if _, hasTarget := b["target"]; hasTarget {
-					addSchemaErr("POST /api/v1/chat(reader) must not send target")
+				if got := asString(b["readerEntryId"]); got != "entry-777" {
+					addSchemaErr("POST /api/v1/chat(reader) readerEntryId=" + got + ", want entry-777")
 				}
-				if _, hasEntry := b["readerEntryId"]; hasEntry {
-					addSchemaErr("POST /api/v1/chat(reader) must not send readerEntryId")
-				}
-				if got := asString(b["agentId"]); got != ReaderChatAgentID {
-					addSchemaErr("POST /api/v1/chat(reader) agentId=" + got + ", want " + ReaderChatAgentID)
-				}
-				knowledge := asMap(b["knowledge"])
-				addSchemaErr(checkExactKeys("POST /api/v1/chat(reader) knowledge", mapKeys(knowledge), []string{"entry", "knowledge_scopes"}))
-				if got := asString(knowledge["entry"]); got != ReaderKnowledgeEntry {
-					addSchemaErr("POST /api/v1/chat(reader) knowledge.entry=" + got + ", want " + ReaderKnowledgeEntry)
-				}
-				scopes, _ := knowledge["knowledge_scopes"].([]any)
-				if len(scopes) != 1 {
-					addSchemaErr(fmt.Sprintf("POST /api/v1/chat(reader) knowledge_scopes=%d, want 1", len(scopes)))
-				} else {
-					scope := asMap(scopes[0])
-					addSchemaErr(checkExactKeys("POST /api/v1/chat(reader) knowledge_scopes[0]", mapKeys(scope), []string{"knowledge_base_id", "scope_mode", "selected_file_ids"}))
-					if got := asString(scope["knowledge_base_id"]); got != "301" {
-						addSchemaErr("POST /api/v1/chat(reader) knowledge_base_id=" + got + ", want 301")
-					}
-					if got := asString(scope["scope_mode"]); got != ReaderKnowledgeScopeMode {
-						addSchemaErr("POST /api/v1/chat(reader) scope_mode=" + got + ", want " + ReaderKnowledgeScopeMode)
-					}
-					ids, _ := scope["selected_file_ids"].([]any)
-					if len(ids) != 1 || asString(ids[0]) != "888001" {
-						addSchemaErr(fmt.Sprintf("POST /api/v1/chat(reader) selected_file_ids=%v, want [888001]", scope["selected_file_ids"]))
+				// An agent identity in a reader turn is the shape upstream rejects with
+				// HTTP 400 unknown agentId: multi_turn, so it must never come back.
+				for _, forbidden := range []string{"agentId", "knowledge", "target"} {
+					if _, has := b[forbidden]; has {
+						addSchemaErr("POST /api/v1/chat(reader) must not send " + forbidden)
 					}
 				}
 			} else {
@@ -624,19 +603,27 @@ func TestChatWorkflowCancelAndStreamOutcomes(t *testing.T) {
 		}
 	})
 
-	t.Run("stream 404 aborts before cancel", func(t *testing.T) {
+	t.Run("stream 404 is reported by the stream call itself", func(t *testing.T) {
+		// This subtest covers openChatStream only: on its own it never cancels. The
+		// cancellation obligation for an accepted workflow belongs to
+		// submitChatAndCancel, and the subtest below it proves that path still cancels
+		// when the stream cannot be opened.
 		var cancels int
-		cli := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasSuffix(r.URL.Path, "/cancel") {
 				cancels++
 			}
 			w.WriteHeader(http.StatusNotFound)
-		})
-		if err := cli.openChatStream(context.Background(), cli.endpoints.SBCloudBase, "wf-1", map[string]string{}); err == nil {
+		}))
+		defer srv.Close()
+		httpCli, _ := chromehttp.New(chromehttp.Options{Timeout: 5 * time.Second})
+		cli := NewClient(httpCli, nil, &protocolAccountStore{auth: store.AuthState{Token: "offline-token"}})
+		cli.SetEndpoints(Endpoints{SBCloudBase: srv.URL, AgentBase: srv.URL})
+		if err := cli.openChatStream(context.Background(), srv.URL, "wf-1", map[string]string{}); err == nil {
 			t.Fatal("stream 404 must be reported")
 		}
 		if cancels != 0 {
-			t.Fatalf("cancel must not run after an unobserved workflow, got %d", cancels)
+			t.Fatalf("openChatStream must not cancel by itself, got %d", cancels)
 		}
 	})
 
@@ -730,7 +717,10 @@ func TestChatWorkflowCancelAndStreamOutcomes(t *testing.T) {
 	})
 }
 
-func TestLiteratureTaskRejectsUnresolvableKnowledgeScope(t *testing.T) {
+// A reader turn is only valid once its entry's document is ready: preparation must
+// reach "ready" before the chat body is posted, and the body must bind that same entry.
+// A task that submits without a prepared entry cannot be counted upstream.
+func TestLiteratureTaskBindsPreparedReaderEntry(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("BOHRIUM_DATA_DIR", tmp)
 	t.Setenv("BOHRIUM_ADMIN_PASSWORD", "test-pw-1234")
@@ -745,8 +735,9 @@ func TestLiteratureTaskRejectsUnresolvableKnowledgeScope(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 	_ = st.SetAuth(store.AuthState{Token: makeTestJWT(4242, 99, time.Now().Add(72*time.Hour)), UserID: 4242, OrgID: 99})
 
-	var chatCalls int
-	var detailCalls int
+	var mu sync.Mutex
+	var chatCalls, readyPolls int
+	var postedEntry string
 	var srvURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -762,16 +753,31 @@ func TestLiteratureTaskRejectsUnresolvableKnowledgeScope(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/file/submit"):
 			_, _ = w.Write([]byte(`{"code":0,"data":{"userResourceId":"888001"}}`))
 		case strings.HasSuffix(r.URL.Path, "/file/detail"):
-			detailCalls++
-			// A non-numeric knowledge-base id is not a scope the channel accepts.
-			_, _ = w.Write([]byte(`{"code":0,"data":{"list":[{"id":"888001","rootFolderId":"kb-alpha"}]}}`))
+			_, _ = w.Write([]byte(`{"code":0,"data":{"list":[{"id":"888001","rootFolderId":"301"}]}}`))
 		case r.URL.Path == "/api/v1/scix/reader/entries":
-			_, _ = w.Write([]byte(`{"code":0,"data":{"results":[{"index":0,"code":0,"entry":{"id":"entry-777","preparation":{"status":"ready"}}}]}}`))
+			_, _ = w.Write([]byte(`{"code":0,"data":{"results":[{"index":0,"code":0,"entry":{"id":"entry-777","preparation":{"status":"preparing"}}}]}}`))
 		case strings.HasSuffix(r.URL.Path, "/document"):
+			if r.Method == http.MethodPost {
+				_, _ = w.Write([]byte(`{"code":0,"data":{"kind":"preparing"}}`))
+				return
+			}
+			mu.Lock()
+			readyPolls++
+			mu.Unlock()
 			_, _ = w.Write([]byte(`{"code":0,"data":{"kind":"ready"}}`))
 		case r.URL.Path == "/api/v1/chat":
+			var b map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			mu.Lock()
 			chatCalls++
+			postedEntry = asString(b["readerEntryId"])
+			mu.Unlock()
 			_, _ = w.Write([]byte(`{"workflowId":"wf-1","sessionId":"sess-1","queryId":"q-1"}`))
+		case r.URL.Path == "/api/v1/chat/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: connected\ndata: {}\n\n"))
+		case strings.HasSuffix(r.URL.Path, "/cancel"):
+			_, _ = w.Write([]byte(`{"durationMs":120}`))
 		default:
 			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
 		}
@@ -779,19 +785,44 @@ func TestLiteratureTaskRejectsUnresolvableKnowledgeScope(t *testing.T) {
 	defer srv.Close()
 	srvURL = srv.URL
 
+	// Task 03 speaks to brain-cloud only. The agent family is pointed at its own server
+	// so any request that lands there is visible and fails the assertion below.
+	var agentHits int32
+	agentSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&agentHits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"reader turn must not reach the agent family"}`))
+	}))
+	defer agentSrv.Close()
+
 	httpCli, _ := chromehttp.New(chromehttp.Options{Timeout: 5 * time.Second})
 	cli := NewClient(httpCli, cfgMgr, st)
-	cli.SetEndpoints(Endpoints{ClubBase: srv.URL, PlatformBase: srv.URL, WWWBase: srv.URL, SBCloudBase: srv.URL, AgentBase: srv.URL, SigmaLLMBase: srv.URL})
+	cli.SetEndpoints(Endpoints{ClubBase: srv.URL, PlatformBase: srv.URL, WWWBase: srv.URL, SBCloudBase: srv.URL, AgentBase: agentSrv.URL, SigmaLLMBase: srv.URL})
 
 	res := cli.runLiteratureReadingTask(context.Background(), DailyTask{TaskKey: TaskKeyLiteratureReading, ActionKey: TaskKeyLiteratureReading, TitleZh: "文献阅读"})
-	if res.Success {
-		t.Fatalf("task must fail when the knowledge scope cannot be resolved: %+v", res)
+
+	mu.Lock()
+	gotChat, gotPolls, gotEntry := chatCalls, readyPolls, postedEntry
+	mu.Unlock()
+	if gotPolls == 0 {
+		t.Fatal("document readiness was never polled before the chat submit")
 	}
-	if detailCalls == 0 {
-		t.Fatal("file/detail was never queried")
+	if gotChat != 1 {
+		t.Fatalf("chat calls = %d, want exactly 1", gotChat)
 	}
-	if chatCalls != 0 {
-		t.Fatalf("chat must not be submitted without a valid knowledge scope, got %d calls", chatCalls)
+	if gotEntry != "entry-777" {
+		t.Fatalf("posted readerEntryId = %q, want the prepared entry", gotEntry)
+	}
+	if got := atomic.LoadInt32(&agentHits); got != 0 {
+		t.Fatalf("task 03 reached the agent family %d time(s); it must post to brain-cloud only", got)
+	}
+	if !res.Success {
+		t.Fatalf("a prepared entry with an accepted submit must succeed: %+v", res)
+	}
+	if !res.QueryReported || !res.StreamObserved || !res.Cancelled {
+		t.Fatalf("success requires reported/observed/cancelled, got reported=%v observed=%v cancelled=%v",
+			res.QueryReported, res.StreamObserved, res.Cancelled)
 	}
 }
 
@@ -2428,6 +2459,10 @@ func TestTaskPreExecutionStatusGateStrictSchema(t *testing.T) {
 	resOK, err := cli.ExecuteSingleTask(ctx, TaskKeyScienceSpaceWeb, "manual")
 	if err != nil || !resOK.Success || resOK.Skipped || chatCalls != 1 {
 		t.Fatalf("expected claimed & confirmed status=0 task to execute cleanly, got res=%+v err=%v chat=%d", resOK, err, chatCalls)
+	}
+	if !resOK.QueryReported || !resOK.StreamObserved || !resOK.Cancelled {
+		t.Fatalf("success requires reported/observed/cancelled, got reported=%v observed=%v cancelled=%v",
+			resOK.QueryReported, resOK.StreamObserved, resOK.Cancelled)
 	}
 	mu.Lock()
 	assertExactQueryKeys(t, "ListDailyTasks", lastTaskQuery, nil)

@@ -175,66 +175,6 @@ func (c *Client) uploadReaderPDF(ctx context.Context, fileName string, data []by
 	return userResourceID, nil
 }
 
-// resolveReaderKnowledgeScope resolves the knowledge-base root ("rootFolderId") of an
-// uploaded reader file. The reader chat turn references the PDF through the top-level
-// knowledge channel, which needs the resource's knowledge-base id rather than the
-// per-entry reader id, so the web client looks it up from the file metadata before
-// submitting the question.
-func (c *Client) resolveReaderKnowledgeScope(ctx context.Context, userResourceID string) (string, error) {
-	userResourceID = strings.TrimSpace(userResourceID)
-	if userResourceID == "" {
-		return "", fmt.Errorf("userResourceId is required")
-	}
-	auth := c.store.GetAuth()
-	u := fmt.Sprintf("%s/bohrapi/v1/literature-sage/api/v1/file/detail?resourceId=%s",
-		c.endpoints.WWWBase, url.QueryEscape(userResourceID))
-	data, err := c.fetchBohriumData(ctx, http.MethodGet, u, nil, c.wwwHeaders(auth.Token, "agent/chat-with-paper"))
-	if err != nil {
-		return "", fmt.Errorf("file/detail 查询失败: %w", err)
-	}
-	// The response is a list; prefer the entry whose id matches the resource, and
-	// fall back to the only entry when the server omits the id.
-	items, _ := data["list"].([]any)
-	if len(items) == 0 {
-		items, _ = data["items"].([]any)
-	}
-	var rootFolderID string
-	for _, item := range items {
-		entry := asMap(item)
-		if entry == nil {
-			continue
-		}
-		if id := firstStringField(entry, "id", "userResourceId", "resourceId"); id != "" && id != userResourceID {
-			continue
-		}
-		if rootFolderID = firstStringField(entry, "rootFolderId", "knowledgeBaseId", "knowledge_base_id"); rootFolderID != "" {
-			break
-		}
-	}
-	if rootFolderID == "" && len(items) == 1 {
-		rootFolderID = firstStringField(asMap(items[0]), "rootFolderId", "knowledgeBaseId", "knowledge_base_id")
-	}
-	if !isPositiveDecimal(rootFolderID) {
-		return "", fmt.Errorf("file/detail 未返回可用的 rootFolderId (resource=%s)", userResourceID)
-	}
-	return rootFolderID, nil
-}
-
-// isPositiveDecimal reports whether s is a plain base-10 integer without a sign,
-// leading zero, or fraction — the shape the knowledge channel accepts.
-func isPositiveDecimal(s string) bool {
-	s = strings.TrimSpace(s)
-	if s == "" || s[0] == '0' || s[0] == '-' || s[0] == '+' {
-		return false
-	}
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
-}
-
 func isNonRetryableUploadErr(err error) bool {
 	if err == nil {
 		return false
@@ -356,6 +296,36 @@ func (c *Client) registerReaderEntry(ctx context.Context, userResourceID string)
 	return "", "", lastErr
 }
 
+// readerDocumentEnvelope reads the business status code of a 200 response. The upstream
+// reader API answers 200 with {code, msg, data}, and code 0 is the only success value: a
+// policy rejection such as a pending upgrade still arrives as HTTP 200. hasCode is false when
+// the body carries no numeric code at all, which several payload shapes legitimately omit.
+func readerDocumentEnvelope(raw []byte) (code int, hasCode bool, message string) {
+	var parsed map[string]any
+	if json.Unmarshal(raw, &parsed) != nil {
+		return 0, false, ""
+	}
+	for _, k := range []string{"msg", "message", "error"} {
+		if s := strings.TrimSpace(asString(parsed[k])); s != "" {
+			message = s
+			break
+		}
+	}
+	v, ok := parsed["code"]
+	if !ok {
+		return 0, false, message
+	}
+	switch x := v.(type) {
+	case float64:
+		return int(x), true, message
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil {
+			return n, true, message
+		}
+	}
+	return 0, false, message
+}
+
 func parseReaderDocumentStatus(raw []byte) (kind string, detail string) {
 	var parsed map[string]any
 	if json.Unmarshal(raw, &parsed) != nil {
@@ -391,10 +361,28 @@ func parseReaderDocumentStatus(raw []byte) (kind string, detail string) {
 	return kind, detail
 }
 
+// readerDocumentRequestTimeout bounds one status request. The upstream reader answers a single
+// call well inside 30s, so a longer silence is a transport fault rather than slow preparation.
+// readerDocumentReadyTimeout bounds the whole preparation: the upstream upload flow waits up to
+// 15 minutes for a knowledge-base document to become ready, and an unbounded poll would keep a
+// scheduled task running (and a job slot occupied) until the process restarts.
+const (
+	readerDocumentRequestTimeout = 30 * time.Second
+	readerDocumentReadyTimeout   = 15 * time.Minute
+)
+
 // waitForReaderDocumentReady polls Bohrium's Reader document state machine until the document
 // reports "ready" (proceeding immediately to the chat step) or a terminal failure state.
-// Because document state is actively queried from upstream, there is no arbitrary wall-clock timeout:
-// polling continues as long as upstream reports an in-progress status and ctx remains active.
+//
+// Preparation is triggered once by POST .../document and every later poll is a GET
+// .../document?status=1. A second POST is allowed only when upstream explicitly answers
+// upgrade_required or not_started, and the total is capped at maxReaderPreparePosts, so an
+// unparsable body or a status that never advances cannot re-submit preparation on every tick.
+//
+// Requests use DoJSONNoTimeout because the 45s whole-request Client.Timeout of the synchronous
+// RPC client would abort a legitimately long preparation. Cancellation is layered: each request
+// carries readerDocumentRequestTimeout, the loop carries readerDocumentReadyTimeout, and the
+// caller's ctx can cancel either one.
 func (c *Client) waitForReaderDocumentReady(ctx context.Context, entryID, sourceRev string) error {
 	auth := c.store.GetAuth()
 	headers := c.sbCloudHeaders(auth.Token, "agent/chat-with-paper")
@@ -405,37 +393,67 @@ func (c *Client) waitForReaderDocumentReady(ctx context.Context, entryID, source
 		prepareBody["sourceRevision"] = sourceRev
 	}
 
-	const maxConsecutivePollErrors = 5
+	const (
+		maxConsecutivePollErrors = 5
+		// One initial preparation plus one retry: the web client prepares a document once, and a
+		// document that keeps reporting upgrade_required is a policy state, not a signal to
+		// resubmit indefinitely.
+		maxReaderPreparePosts = 2
+	)
+
+	readyCtx, cancelReady := context.WithTimeout(ctx, readerDocumentReadyTimeout)
+	defer cancelReady()
+
+	// lastState describes the most recent observed state, so a timeout explains where the
+	// document was stuck instead of only reporting that time ran out.
+	lastState := "unknown"
+	timeoutErr := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf("等待文献解析就绪超过 %s 仍未完成（最后状态 %s）", readerDocumentReadyTimeout, lastState)
+	}
+
 	consecutiveErrs := 0
+	preparePosts := 0
 	kind := ""
 
 	for attempt := 0; ; attempt++ {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if readyCtx.Err() != nil {
+			return timeoutErr()
 		}
 
-		// First attempt (or upgrade_required / not_started / empty status) triggers POST .../document;
-		// once preparation is running, poll GET .../document?status=1 until ready or failed.
+		prepare := preparePosts == 0
+		if !prepare && preparePosts < maxReaderPreparePosts {
+			prepare = kind == "upgrade_required" || kind == "not_started"
+		}
+
 		var (
 			method  string
 			reqURL  string
 			reqBody any
 		)
-		if attempt == 0 || kind == "" || kind == "upgrade_required" || kind == "not_started" {
+		if prepare {
 			method = http.MethodPost
 			reqURL = docURL
 			reqBody = prepareBody
+			// A POST consumes the budget before it is sent: a failed submit must not be retried
+			// without limit either.
+			preparePosts++
 		} else {
 			method = http.MethodGet
 			reqURL = docURL + "?status=1"
 			reqBody = nil
 		}
 
-		resp, err := c.http.DoJSON(ctx, method, reqURL, reqBody, headers)
+		reqCtx, cancelReq := context.WithTimeout(readyCtx, readerDocumentRequestTimeout)
+		resp, err := c.http.DoJSONNoTimeout(reqCtx, method, reqURL, reqBody, headers)
+		cancelReq()
 		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if readyCtx.Err() != nil {
+				return timeoutErr()
 			}
+			lastState = "transport_error"
 			consecutiveErrs++
 			if consecutiveErrs >= maxConsecutivePollErrors {
 				return fmt.Errorf("连续 %d 次轮询文献状态失败: %w", consecutiveErrs, err)
@@ -445,14 +463,35 @@ func (c *Client) waitForReaderDocumentReady(ctx context.Context, entryID, source
 		} else if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnprocessableEntity {
 			return fmt.Errorf("查询文献状态失败 (HTTP %d): %s", resp.StatusCode, truncateText(string(resp.Body), 180))
 		} else if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			lastState = fmt.Sprintf("http_%d", resp.StatusCode)
 			consecutiveErrs++
 			if consecutiveErrs >= maxConsecutivePollErrors {
 				return fmt.Errorf("连续 %d 次轮询文献状态返回异常 HTTP %d: %s", consecutiveErrs, resp.StatusCode, truncateText(string(resp.Body), 180))
+			}
+		} else if code, hasCode, message := readerDocumentEnvelope(resp.Body); hasCode && code != 0 {
+			// HTTP 200 with a non-zero business code is a rejection, not an empty state. Treating
+			// it as "no status yet" would keep polling a request upstream already refused, and
+			// treating it as success would submit the chat turn against an unprepared document.
+			lastState = fmt.Sprintf("business_code_%d", code)
+			consecutiveErrs++
+			if consecutiveErrs >= maxConsecutivePollErrors {
+				return fmt.Errorf("连续 %d 次轮询文献状态返回业务错误 code=%d: %s", consecutiveErrs, code, truncateText(message, 180))
 			}
 		} else {
 			consecutiveErrs = 0
 			var detail string
 			kind, detail = parseReaderDocumentStatus(resp.Body)
+			if kind == "" {
+				lastState = "empty_status"
+				if detail != "" {
+					lastState = "empty_status: " + truncateText(detail, 120)
+				}
+			} else {
+				lastState = kind
+				if detail != "" {
+					lastState = kind + ": " + truncateText(detail, 120)
+				}
+			}
 			switch kind {
 			case "ready":
 				return nil
@@ -472,8 +511,8 @@ func (c *Client) waitForReaderDocumentReady(ctx context.Context, entryID, source
 			wait = c.readerPollInterval
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-readyCtx.Done():
+			return timeoutErr()
 		case <-time.After(wait):
 		}
 	}

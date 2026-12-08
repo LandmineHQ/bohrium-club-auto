@@ -10,25 +10,26 @@ import (
 
 // TaskExecutionResult captures detailed telemetry for one Web task execution.
 type TaskExecutionResult struct {
-	TaskKey       string         `json:"taskKey"`
-	ActionKey     string         `json:"actionKey"`
-	TaskTitle     string         `json:"taskTitle,omitempty"`
-	Success       bool           `json:"success"`
-	Skipped       bool           `json:"skipped"`
-	Message       string         `json:"message"`
-	PromptPreview string         `json:"promptPreview,omitempty"`
-	PaperID       string         `json:"paperId,omitempty"`
-	PaperTitle    string         `json:"paperTitle,omitempty"`
-	PaperSource   string         `json:"paperSource,omitempty"`
-	QueryID       string         `json:"queryId,omitempty"`
-	WorkflowID    string         `json:"workflowId,omitempty"`
-	SessionID     string         `json:"sessionId,omitempty"`
-	QueryReported bool           `json:"queryReported"`
-	Cancelled     bool           `json:"cancelled"`
-	CancelStatus  int            `json:"cancelStatus,omitempty"`
-	CancelNote    string         `json:"cancelNote,omitempty"`
-	DurationMs    int64          `json:"durationMs"`
-	Meta          map[string]any `json:"meta,omitempty"`
+	TaskKey        string         `json:"taskKey"`
+	ActionKey      string         `json:"actionKey"`
+	TaskTitle      string         `json:"taskTitle,omitempty"`
+	Success        bool           `json:"success"`
+	Skipped        bool           `json:"skipped"`
+	Message        string         `json:"message"`
+	PromptPreview  string         `json:"promptPreview,omitempty"`
+	PaperID        string         `json:"paperId,omitempty"`
+	PaperTitle     string         `json:"paperTitle,omitempty"`
+	PaperSource    string         `json:"paperSource,omitempty"`
+	QueryID        string         `json:"queryId,omitempty"`
+	WorkflowID     string         `json:"workflowId,omitempty"`
+	SessionID      string         `json:"sessionId,omitempty"`
+	QueryReported  bool           `json:"queryReported"`
+	StreamObserved bool           `json:"streamObserved"`
+	Cancelled      bool           `json:"cancelled"`
+	CancelStatus   int            `json:"cancelStatus,omitempty"`
+	CancelNote     string         `json:"cancelNote,omitempty"`
+	DurationMs     int64          `json:"durationMs"`
+	Meta           map[string]any `json:"meta,omitempty"`
 }
 
 // RunAllResult summarizes executing claim + all 3 Web tasks (while skipping Task #2 desktop client).
@@ -83,6 +84,10 @@ func (c *Client) RunAllWebTasks(ctx context.Context, trigger string, autoClaim b
 	executedAny := false
 	for _, task := range tasksResp.Tasks {
 		if task.Skipped {
+			// Unchanged aggregate semantics: a task this service has no protocol for is
+			// neither attempted nor retried, so it is reported as skipped rather than as
+			// a failed attempt. The executor gate and the single-task entry point still
+			// refuse it, and neither claims nor reports it.
 			out.Results = append(out.Results, TaskExecutionResult{
 				TaskKey:   task.TaskKey,
 				ActionKey: task.ActionKey,
@@ -217,7 +222,7 @@ func (c *Client) ExecuteSingleTask(ctx context.Context, taskKey, trigger string)
 			TaskKey:   target.TaskKey,
 			ActionKey: target.ActionKey,
 			TaskTitle: target.TitleZh,
-			Success:   true,
+			Success:   false,
 			Skipped:   true,
 			Message:   target.SkipReason,
 		}, nil

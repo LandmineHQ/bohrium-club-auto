@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"bohrium-club-auto/internal/deviceprofile"
 )
 
 // DefaultChromeUA mimics a current stable Desktop Chrome browser on Windows 10/11.
@@ -35,6 +38,9 @@ type Options struct {
 	UserAgent string
 	ProxyURL  string
 	Timeout   time.Duration
+	// RootCAs overrides the trust store. It is nil in production, where the
+	// system pool must be used; tests inject a private CA here.
+	RootCAs *x509.CertPool
 }
 
 // Client wraps net/http.Client and automatically injects realistic Chrome browser headers
@@ -47,7 +53,13 @@ type Client struct {
 	nativeStreamClient *http.Client
 	userAgent          string
 	secCHUA            string
-	proxyURL           string
+	// secCHUAPlatform is the quoted Sec-CH-UA-Platform value. It is kept beside
+	// the UA so a macOS profile cannot keep announcing "Windows" in Client Hints.
+	secCHUAPlatform string
+	proxyURL        string
+	// transports keeps the four channel transports so idle connections can be
+	// released and so a profile-specific clone can share them.
+	transports [4]*profileTransport
 }
 
 // nativeTransport forwards requests without browser Sec-CH-UA / Accept-Language / Chrome UA headers,
@@ -67,20 +79,24 @@ func (t *nativeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 // chromeTransport wraps an http.RoundTripper to enforce Chrome headers.
 type chromeTransport struct {
-	base      http.RoundTripper
-	userAgent string
-	secCHUA   string
+	base            http.RoundTripper
+	userAgent       string
+	secCHUA         string
+	secCHUAPlatform string
 }
 
 func (t *chromeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	clone := req.Clone(req.Context())
-	applyChromeHeaders(clone, t.userAgent, t.secCHUA)
+	applyChromeHeaders(clone, t.userAgent, t.secCHUA, t.secCHUAPlatform)
 	return t.base.RoundTrip(clone)
 }
 
-func applyChromeHeaders(req *http.Request, userAgent, secCHUA string) {
+func applyChromeHeaders(req *http.Request, userAgent, secCHUA, secCHUAPlatform string) {
 	if req.Header == nil {
 		req.Header = make(http.Header)
+	}
+	if secCHUAPlatform == "" {
+		secCHUAPlatform = DefaultSecCHUAPlatform
 	}
 	ua := req.Header.Get("User-Agent")
 	if ua == "" || strings.HasPrefix(ua, "Go-http-client") {
@@ -96,7 +112,7 @@ func applyChromeHeaders(req *http.Request, userAgent, secCHUA string) {
 		req.Header.Set("Sec-CH-UA-Mobile", DefaultSecCHUAMobile)
 	}
 	if req.Header.Get("Sec-CH-UA-Platform") == "" {
-		req.Header.Set("Sec-CH-UA-Platform", DefaultSecCHUAPlatform)
+		req.Header.Set("Sec-CH-UA-Platform", secCHUAPlatform)
 	}
 }
 
@@ -111,60 +127,49 @@ func New(opts Options) (*Client, error) {
 		timeout = 30 * time.Second
 	}
 
-	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
-	baseTransport.MaxIdleConns = 64
-	baseTransport.IdleConnTimeout = 90 * time.Second
-	baseTransport.TLSHandshakeTimeout = 15 * time.Second
-	if p := strings.TrimSpace(opts.ProxyURL); p != "" {
-		parsed, err := url.Parse(p)
-		if err != nil {
-			return nil, fmt.Errorf("invalid proxy URL %q: %w", p, err)
-		}
-		baseTransport.Proxy = http.ProxyURL(parsed)
-	}
-
+	proxy := strings.TrimSpace(opts.ProxyURL)
 	secCH := deriveSecCHUA(ua)
-	tr := &chromeTransport{
-		base:      baseTransport,
-		userAgent: ua,
-		secCHUA:   secCH,
-	}
+	platform := deriveSecCHUAPlatform(ua)
 
-	streamTransport := baseTransport.Clone()
-	streamTransport.ResponseHeaderTimeout = 3 * time.Minute
-	streamTr := &chromeTransport{
-		base:      streamTransport,
-		userAgent: ua,
-		secCHUA:   secCH,
+	webTr, err := newProfileTransport(false, proxy, opts.RootCAs)
+	if err != nil {
+		return nil, err
 	}
-
-	nativeTr := &nativeTransport{
-		base: baseTransport,
+	webStreamTr, err := newProfileTransport(false, proxy, opts.RootCAs)
+	if err != nil {
+		return nil, err
 	}
-	nativeStreamTr := &nativeTransport{
-		base: streamTransport,
+	nativeTr, err := newProfileTransport(true, proxy, opts.RootCAs)
+	if err != nil {
+		return nil, err
+	}
+	nativeStreamTr, err := newProfileTransport(true, proxy, opts.RootCAs)
+	if err != nil {
+		return nil, err
 	}
 
 	return &Client{
 		httpClient: &http.Client{
-			Transport: tr,
+			Transport: &chromeTransport{base: webTr, userAgent: ua, secCHUA: secCH, secCHUAPlatform: platform},
 			Timeout:   timeout,
 		},
 		streamClient: &http.Client{
-			Transport: streamTr,
-			Timeout:   0, // Streaming requests rely on request context and ResponseHeaderTimeout
+			Transport: &chromeTransport{base: webStreamTr, userAgent: ua, secCHUA: secCH, secCHUAPlatform: platform},
+			Timeout:   0, // Streaming requests rely on request context
 		},
 		nativeClient: &http.Client{
-			Transport: nativeTr,
+			Transport: &nativeTransport{base: nativeTr},
 			Timeout:   timeout,
 		},
 		nativeStreamClient: &http.Client{
-			Transport: nativeStreamTr,
+			Transport: &nativeTransport{base: nativeStreamTr},
 			Timeout:   0,
 		},
-		userAgent: ua,
-		secCHUA:   secCH,
-		proxyURL:  strings.TrimSpace(opts.ProxyURL),
+		userAgent:       ua,
+		secCHUA:         secCH,
+		secCHUAPlatform: platform,
+		proxyURL:        proxy,
+		transports:      [4]*profileTransport{webTr, webStreamTr, nativeTr, nativeStreamTr},
 	}, nil
 }
 
@@ -192,6 +197,89 @@ func deriveSecCHUA(ua string) string {
 // UserAgent returns the active Chrome User-Agent string.
 func (c *Client) UserAgent() string {
 	return c.userAgent
+}
+
+// SecCHUA returns the Sec-CH-UA value derived from the active User-Agent.
+func (c *Client) SecCHUA() string {
+	return c.secCHUA
+}
+
+// SecCHUAPlatform returns the quoted Sec-CH-UA-Platform value the Web channel
+// sends, which follows the profile's platform rather than a fixed constant.
+func (c *Client) SecCHUAPlatform() string {
+	return c.secCHUAPlatform
+}
+
+// deriveSecCHUAPlatform infers the quoted platform from a UA string. An unknown UA
+// falls back to Windows, matching the default desktop profile.
+func deriveSecCHUAPlatform(ua string) string {
+	platform := deviceprofile.Platform(ua)
+	if platform == "" {
+		return DefaultSecCHUAPlatform
+	}
+	return `"` + platform + `"`
+}
+
+// WithProfile returns a copy of this client whose Web channel presents the given
+// device profile. The underlying transports — and therefore the connection pools
+// — are shared, so switching profiles costs no new sockets and never mutates the
+// receiver. Per-account callers use this instead of changing a shared client,
+// which would let two accounts overwrite each other's User-Agent.
+func (c *Client) WithProfile(p deviceprofile.Profile) *Client {
+	if c == nil {
+		return nil
+	}
+	ua := strings.TrimSpace(p.UserAgent)
+	if ua == "" {
+		ua = c.userAgent
+	}
+	secCH := p.SecCHUA()
+	platform := p.SecCHUAPlatform()
+	clone := &Client{
+		httpClient: &http.Client{
+			Transport: &chromeTransport{base: c.transports[0], userAgent: ua, secCHUA: secCH, secCHUAPlatform: platform},
+			Timeout:   c.httpClient.Timeout,
+			// Redirect policy and cookie jar belong to the caller's client shape;
+			// copy them so a profile clone behaves identically.
+			CheckRedirect: c.httpClient.CheckRedirect,
+			Jar:           c.httpClient.Jar,
+		},
+		streamClient: &http.Client{
+			Transport:     &chromeTransport{base: c.transports[1], userAgent: ua, secCHUA: secCH, secCHUAPlatform: platform},
+			Timeout:       c.streamClient.Timeout,
+			CheckRedirect: c.streamClient.CheckRedirect,
+			Jar:           c.streamClient.Jar,
+		},
+		userAgent:       ua,
+		secCHUA:         secCH,
+		secCHUAPlatform: platform,
+		proxyURL:        c.proxyURL,
+		transports:      c.transports,
+	}
+	// The desktop channel keeps its shared transports; only the browser-facing
+	// headers change with a device profile.
+	clone.nativeClient = &http.Client{
+		Transport:     &nativeTransport{base: c.transports[2]},
+		Timeout:       c.nativeClient.Timeout,
+		CheckRedirect: c.nativeClient.CheckRedirect,
+	}
+	clone.nativeStreamClient = &http.Client{
+		Transport:     &nativeTransport{base: c.transports[3]},
+		Timeout:       c.nativeStreamClient.Timeout,
+		CheckRedirect: c.nativeStreamClient.CheckRedirect,
+	}
+	return clone
+}
+
+// DeviceProfile reports the Web User-Agent this client presents. Screen and
+// memory are not part of an HTTP client; they live on the account's persisted
+// deviceprofile.Profile and are read from the store. This accessor exists so a
+// caller that only holds a Client can still confirm which UA is in effect.
+func (c *Client) DeviceProfile() deviceprofile.Profile {
+	if c == nil {
+		return deviceprofile.Default()
+	}
+	return deviceprofile.Profile{UserAgent: c.userAgent}
 }
 
 // ProxyURL returns the configured proxy URL, if any.
@@ -236,16 +324,23 @@ func (c *Client) DoPublicURL(req *http.Request) (*http.Response, error) {
 	if !ok {
 		return nil, fmt.Errorf("Chrome HTTP transport is unavailable")
 	}
-	transport, ok := base.base.(*http.Transport)
+	profile, ok := base.base.(*profileTransport)
 	if !ok {
 		return nil, fmt.Errorf("Chrome HTTP transport cannot pin the target address")
 	}
-	return doPublicURLWith(req, transport, net.DefaultResolver.LookupIPAddr, c.userAgent, c.secCHUA)
+	if req != nil && req.URL != nil && req.URL.Scheme == "https" {
+		// HTTPS needs a pinned uTLS handshake, which the plain transport cannot
+		// express: its TLS stack would send Go's ClientHello instead.
+		return doPublicURLPinned(req, profile, net.DefaultResolver.LookupIPAddr, c.userAgent, c.secCHUA, c.secCHUAPlatform)
+	}
+	// Cleartext HTTP has no TLS handshake to shape, so the plain pinning path is
+	// both correct and simpler.
+	return doPublicURLWith(req, profile.h1, net.DefaultResolver.LookupIPAddr, c.userAgent, c.secCHUA, c.secCHUAPlatform)
 }
 
 // doPublicURLWith is DoPublicURL with an injectable resolver so tests can prove
 // address pinning deterministically.
-func doPublicURLWith(req *http.Request, transport *http.Transport, lookup func(context.Context, string) ([]net.IPAddr, error), userAgent, secCHUA string) (*http.Response, error) {
+func doPublicURLWith(req *http.Request, transport *http.Transport, lookup func(context.Context, string) ([]net.IPAddr, error), userAgent, secCHUA, secCHUAPlatform string) (*http.Response, error) {
 	if req == nil || req.URL == nil || (req.Method != http.MethodGet && req.Method != http.MethodHead) {
 		return nil, fmt.Errorf("public fetch requires an HTTP GET or HEAD request")
 	}
@@ -316,7 +411,7 @@ func doPublicURLWith(req *http.Request, transport *http.Transport, lookup func(c
 		// already-validated IP instead, which keeps DNS pinning intact for both
 		// schemes and still lets the origin see its original Host and TLS SNI.
 		proxyCopy := *proxyURL
-		applyChromeHeaders(clone, userAgent, secCHUA)
+		applyChromeHeaders(clone, userAgent, secCHUA, secCHUAPlatform)
 		return doPinnedProxyRequest(clone, &proxyCopy, net.JoinHostPort(pinnedIP, port), targetTLSConfig)
 	}
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
@@ -341,7 +436,7 @@ func doPublicURLWith(req *http.Request, transport *http.Transport, lookup func(c
 	if targetTLSConfig != nil {
 		pinnedTransport.TLSClientConfig = targetTLSConfig
 	}
-	chrome := &chromeTransport{base: pinnedTransport, userAgent: userAgent, secCHUA: secCHUA}
+	chrome := &chromeTransport{base: pinnedTransport, userAgent: userAgent, secCHUA: secCHUA, secCHUAPlatform: secCHUAPlatform}
 	client := &http.Client{
 		Transport: chrome,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
@@ -658,6 +753,35 @@ func (c *Client) DoJSON(ctx context.Context, method, rawURL string, payload any,
 		req.Header.Set(k, v)
 	}
 	return c.execAndRead(c.httpClient, req, 16*1024*1024)
+}
+
+// DoJSONNoTimeout sends an optional JSON payload and reads the response bytes through the
+// no-deadline transport. It is identical to DoJSON in headers, Accept, Content-Type, and the
+// 16 MiB response cap; only the http.Client.Timeout is absent, so a status-polling loop that
+// legitimately outlives Options.Timeout keeps running. Every caller therefore owns its own
+// bounds: pass a context carrying the per-request deadline, and bound the loop as well, because
+// this method will not stop an endless sequence of short requests.
+func (c *Client) DoJSONNoTimeout(ctx context.Context, method, rawURL string, payload any, headers map[string]string) (*Response, error) {
+	var bodyReader io.Reader
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("marshal request payload: %w", err)
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	return c.execAndRead(c.streamClient, req, 16*1024*1024)
 }
 
 // DoRaw sends a raw byte body and reads the response using the standard RPC timeout client.

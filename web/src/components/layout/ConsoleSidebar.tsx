@@ -2,6 +2,10 @@ import { Moon, Plus, LogOut, Sun } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { cn } from "@/lib/utils"
+import {
+  sidebarAccountDetail,
+  sidebarAccountHeadline,
+} from "@/lib/accountLoadState"
 import type { AccountOverviewSummary, ConsoleTab } from "@/types/console"
 
 interface ConsoleSidebarProps {
@@ -10,6 +14,8 @@ interface ConsoleSidebarProps {
   onSelectTab: (tab: ConsoleTab) => void
   summary?: AccountOverviewSummary
   accountCount: number
+  /** False until the first /api/overview response arrives; a null snapshot is not an empty one. */
+  accountsLoaded: boolean
   theme: "light" | "dark"
   onToggleTheme: () => void
   onOpenLogin: () => void
@@ -49,6 +55,7 @@ export function ConsoleSidebar({
   onSelectTab,
   summary,
   accountCount,
+  accountsLoaded,
   theme,
   onToggleTheme,
   onOpenLogin,
@@ -57,7 +64,12 @@ export function ConsoleSidebar({
   const totalAcc = summary?.totalAccounts ?? accountCount
   const onlineAcc = summary?.onlineAccounts ?? 0
   const poolAcc = summary?.poolAccounts ?? 0
-  const isOnline = totalAcc > 0 && onlineAcc > 0
+  // Until the local snapshot resolves, the sidebar must not announce a count it has
+  // not read yet: "0 账号" reads as a fact about the account store, not as loading.
+  const effectiveTotal = accountsLoaded ? totalAcc : 0
+  const isOnline = accountsLoaded && effectiveTotal > 0 && onlineAcc > 0
+  const headline = sidebarAccountHeadline(effectiveTotal, onlineAcc, accountsLoaded)
+  const detail = sidebarAccountDetail(effectiveTotal, onlineAcc, poolAcc, accountsLoaded)
 
   return (
     <aside className="flex w-full flex-col border-b bg-card md:w-60 md:shrink-0 md:border-b-0 md:border-r md:sticky md:top-0 md:h-screen">
@@ -124,19 +136,11 @@ export function ConsoleSidebar({
               )}
             />
             <span>
-              {totalAcc > 0
-                ? isOnline
-                  ? `已托管 ${totalAcc} 个账号`
-                  : `${totalAcc} 个账号需续登`
-                : "尚未绑定账号"}
+              {headline}
             </span>
           </div>
           <div className="mt-1 text-[11px] text-muted-foreground">
-            {totalAcc > 0
-              ? isOnline
-                ? `在线 ${onlineAcc} · OpenAI 池 ${poolAcc} 个`
-                : "请刷新 Token 或重新登录"
-              : "支持多账号管理与混合路由"}
+            {detail}
           </div>
         </div>
 

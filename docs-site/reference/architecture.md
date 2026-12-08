@@ -11,7 +11,7 @@ cmd/bohrium-club-auto/main.go   CLI 入口（serve / recon pull / recon diff / d
 ├── internal/prompts/           go:embed 内嵌题库、100 篇文献目录、SciMaster 提示词与 16 项桌面 tools
 ├── internal/bohrium/           多账号 Client Manager、认证、每日任务（含桌面端任务）、资产、SciX LLM 与生图/搜索客户端
 ├── internal/openai/            OpenAI /v1/* 网关、余额加权路由池、Chat/Responses 双向桥接与生图/搜索接口
-├── internal/scheduler/         多账号错峰随机签到、自动续期、余额刷新与过期绑定清理
+├── internal/scheduler/         多账号错峰随机签到、自动续期、签到后余额刷新与过期绑定清理
 ├── internal/recon/             线上前端静态资源抓取与 SHA-256 / 契约标记比对
 ├── internal/server/            管理员鉴权门禁、限流、REST API 与 SPA 托管
 └── web/                        React + Vite + TypeScript + Tailwind CSS + shadcn/ui 前端工程（产物 web/dist 由 go:embed 嵌入）
@@ -24,8 +24,9 @@ cmd/bohrium-club-auto/main.go   CLI 入口（serve / recon pull / recon diff / d
    - 仅 `pool_enabled = 1` 且处于健康状态的账号参与 `/v1/*` 流量分配；
    - 新会话根据 `max(0, photon_balance + org_balance)` 线性比例加权抽签，并写入 `session_bindings`（硬上限 7 天，过期自动删除）；
    - 首包返回前遇到 401/402/账号移出池时自动重选其他健康账号并更新绑定。
-3. **前后端构建**：前端开发期在 `web/` 内使用 Vite 热更新并代理后端接口；构建期先生成 `web/dist`，再由 `web/embed.go` 打包为单文件 Go 二进制。
-4. **桌面兼容版本档案**：`internal/desktopcompat/data/profiles.json` 以 `go:embed` 内嵌，`base` 存放全部版本共享的协议、遥测与更新器基线，`profiles[]` 只覆盖有差异的字段。运行期所有桌面端请求（模型目录 tag、`x-scix-runtime`、`x-scix-execution`、检索前缀、计费与镜像路径、OTLP 资源属性）都从当前生效档案读取。版本只能在已核验档案之间切换：`PUT /api/settings` 对未核验值返回 HTTP `400`，环境变量与手改配置只告警并回退默认版本，控制台下拉框只列出可选档案。切换后立即清空模型目录缓存，下一次请求即按新档案装配。后台每 6 小时以只读方式探测上游更新清单，新版本仅作提示，必须本地核验并登记档案后才可选择。
+3. **余额快照与结算估算**：`accounts.photon_balance` / `org_balance` / `balance_updated_at` 只由真实余额查询写入，`effective_balance` / `balance_estimated_at` 则由结算事件维护。`gateway_account_photon_runs` 以 `(account_id, run_id)` 为键记录每个上游轮次已计入的成本，因此按 key 的 `gateway_photon_runs` 不会把同一轮次跨 Key 重复计入余额。一次数值结算（`priced` 或 `settled`）后，`account_balance_refresh` 为该账号开启随机 3～10 分钟窗口，后续结算只合并不重置；到期时窗口原子消费一次，以 25% 概率异步实查该账号，剩下时间用「快照 − 已结算消耗」估算有效余额。`gateway_photon_requests.account_id` 在首次写入时锁定归属，使分析日志清理后的迟到结算仍能落到正确账号。没有实查基线的账号不做任何扣减，也不因此进入路由权重。
+4. **前后端构建**：前端开发期在 `web/` 内使用 Vite 热更新并代理后端接口；构建期先生成 `web/dist`，再由 `web/embed.go` 打包为单文件 Go 二进制。
+5. **桌面兼容版本档案**：`internal/desktopcompat/data/profiles.json` 以 `go:embed` 内嵌，`base` 存放全部版本共享的协议、遥测与更新器基线，`profiles[]` 只覆盖有差异的字段。运行期所有桌面端请求（模型目录 tag、`x-scix-runtime`、`x-scix-execution`、检索前缀、计费与镜像路径、OTLP 资源属性）都从当前生效档案读取。版本只能在已核验档案之间切换：`PUT /api/settings` 对未核验值返回 HTTP `400`，环境变量与手改配置只告警并回退默认版本，控制台下拉框只列出可选档案。切换后立即清空模型目录缓存，下一次请求即按新档案装配。后台每 6 小时以只读方式探测上游更新清单，新版本仅作提示，必须本地核验并登记档案后才可选择。
 
 ## 上游接口契约
 

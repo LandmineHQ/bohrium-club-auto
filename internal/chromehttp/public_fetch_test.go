@@ -49,7 +49,7 @@ func TestDoPublicURLWithProxyRejectsOversizedResponseHeaders(t *testing.T) {
 	}
 	_, err = doPublicURLWith(req, transport, func(context.Context, string) ([]net.IPAddr, error) {
 		return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
-	}, DefaultChromeUA, DefaultSecCHUA)
+	}, DefaultChromeUA, DefaultSecCHUA, DefaultSecCHUAPlatform)
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "header") {
 		t.Fatalf("oversized response header was not rejected: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestDoPublicURLWithProxyPinsTargetAndPreservesHost(t *testing.T) {
 		}
 		return []net.IPAddr{{IP: net.ParseIP(pinned)}}, nil
 	}
-	resp, err := doPublicURLWith(req, transport, lookup, DefaultChromeUA, DefaultSecCHUA)
+	resp, err := doPublicURLWith(req, transport, lookup, DefaultChromeUA, DefaultSecCHUA, DefaultSecCHUAPlatform)
 	if err != nil {
 		t.Fatalf("doPublicURLWith: %v", err)
 	}
@@ -224,7 +224,7 @@ func TestDoPublicURLWithHTTPSUsesTLSInsideProxyTunnel(t *testing.T) {
 	}
 	_, _ = doPublicURLWith(req, transport, func(context.Context, string) ([]net.IPAddr, error) {
 		return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
-	}, DefaultChromeUA, DefaultSecCHUA)
+	}, DefaultChromeUA, DefaultSecCHUA, DefaultSecCHUAPlatform)
 	select {
 	case first := <-firstTunnelByte:
 		if first != 0x16 { // TLS handshake record; a plaintext GET starts with 'G'.
@@ -242,7 +242,7 @@ func TestDoPublicURLWithRejectsUnroutableDNSResult(t *testing.T) {
 	}
 	_, err = doPublicURLWith(req, &http.Transport{}, func(context.Context, string) ([]net.IPAddr, error) {
 		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
-	}, DefaultChromeUA, DefaultSecCHUA)
+	}, DefaultChromeUA, DefaultSecCHUA, DefaultSecCHUAPlatform)
 	if !errors.Is(err, ErrPublicFetchBlocked) {
 		t.Fatalf("error = %v, want ErrPublicFetchBlocked", err)
 	}

@@ -17,47 +17,18 @@ import (
 	"bohrium-club-auto/internal/store"
 )
 
+// handleOverview answers from SQLite snapshots only. Every upstream call the console
+// used to make here (session check, daily tasks, photon balance, client benefit) waited
+// serially on the network before the page could render, so the account list is served
+// from persisted state and the per-account detail endpoint does the on-demand queries.
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
-	defer cancel()
-
 	views, summary := s.buildAccountViews()
 	selectedID := strings.TrimSpace(r.URL.Query().Get("accountId"))
-	if selectedID == "" && len(views) > 0 {
-		selectedID = views[0].ID
-	}
-
-	var (
-		session          bohrium.SessionStatus
-		tasksResp        *bohrium.DailyTasksResponse
-		tasksErr         string
-		assetsResp       *bohrium.PointsAndCapacity
-		assetsErr        string
-		clientBenefit    *bohrium.ClientLoginBenefitStatus
-		clientBenefitErr string
-	)
-	if selectedID != "" {
-		cli := s.mgr.ForAccount(selectedID)
-		session = cli.CheckSession(ctx)
-		if session.HasToken {
-			if t, err := cli.ListDailyTasks(ctx); err != nil {
-				tasksErr = err.Error()
-			} else {
-				tasksResp = t
-			}
-			if a, err := s.mgr.RefreshAccountBalance(ctx, selectedID); err != nil {
-				assetsErr = err.Error()
-			} else {
-				assetsResp = a
-			}
-			if cb, err := cli.PeekClientLoginBenefitStatus(ctx); err != nil {
-				clientBenefitErr = err.Error()
-			} else {
-				clientBenefit = cb
-			}
+	if selectedID == "" || !viewHasAccount(views, selectedID) {
+		selectedID = ""
+		if len(views) > 0 {
+			selectedID = views[0].ID
 		}
-		// Always recompute account views so any nickname/profile/balance sync from CheckSession or RefreshAccountBalance is reflected immediately.
-		views, summary = s.buildAccountViews()
 	}
 
 	cachedPDFs, customPDFs := s.mgr.Ephemeral().CountCachedPDFs()
@@ -69,13 +40,13 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"selectedAccountId":  selectedID,
 		"accounts":           views,
 		"accountSummary":     summary,
-		"session":            session,
-		"tasks":              tasksResp,
-		"tasksError":         tasksErr,
-		"assets":             assetsResp,
-		"assetsError":        assetsErr,
-		"clientBenefit":      clientBenefit,
-		"clientBenefitError": clientBenefitErr,
+		"session":            bohrium.SessionStatus{},
+		"tasks":              nil,
+		"tasksError":         "",
+		"assets":             nil,
+		"assetsError":        "",
+		"clientBenefit":      nil,
+		"clientBenefitError": "",
 		"scheduler":          s.scheduler.Status(),
 		"activeJobs":         s.scheduler.ActiveTaskJobs(),
 		"promptStats":        prompts.GetStats(),
@@ -87,6 +58,17 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"desktop":  s.buildDesktopSettingsView(),
 		"logs":     s.store.GetLogs(40),
 	})
+}
+
+// viewHasAccount reports whether accountID is one of the listed accounts, so an
+// arbitrary query parameter can never echo back as the selected account.
+func viewHasAccount(views []AccountSummaryView, accountID string) bool {
+	for _, v := range views {
+		if v.ID == accountID {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleGetTasks(w http.ResponseWriter, r *http.Request) {
