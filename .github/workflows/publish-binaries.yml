@@ -1,251 +1,260 @@
 name: publish-binaries
 
-# 手动构建前端 SPA + 多平台静态单文件二进制并发布到 GitHub Release。
+# Publishes the binaries already built and smoke-tested by the ci run for a tag.
+# This workflow never compiles: it resolves the tag's ci run, downloads its
+# artifacts and creates a non-draft GitHub Release.
 on:
+  push:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag/version（如 v0.1.0）"
+        description: "Release tag/version（如 v0.1.0）；必须是已存在的 git tag"
         required: true
+        type: string
+      ci_run_id:
+        description: "可选：指定 ci run id（其 head_sha 必须等于 tag commit）"
+        required: false
+        default: ""
         type: string
       prerelease:
         description: "标记为 pre-release"
         required: false
         default: false
         type: boolean
-      draft:
-        description: "创建为 draft（发布前可人工检查）"
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
-  group: publish-binaries-${{ github.ref }}
+  group: publish-binaries-${{ inputs.version || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  web-build:
-    name: Build web SPA
+  publish:
+    name: Publish release from CI artifacts
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 75
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            VERSION="${REF_NAME}"
+            if [[ "${VERSION}" == *-* ]]; then PRERELEASE=true; else PRERELEASE=false; fi
+          else
+            VERSION="${INPUT_VERSION}"
+            PRERELEASE="${INPUT_PRERELEASE}"
+          fi
+          if [[ ! "${VERSION}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::invalid version '${VERSION}' (tags start alphanumeric/_, then letters/digits/._-)" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: web/package-lock.json
 
-      - name: Build frontend assets
-        run: |
-          npm ci --prefix web
-          npm run build --prefix web
-
-      - name: Upload web dist
-        uses: actions/upload-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
-          if-no-files-found: error
-          retention-days: 1
-
-  build:
-    name: build-${{ matrix.name }}
-    needs: web-build
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: windows-x64
-            goos: windows
-            goarch: amd64
-            dir: windows-x64
-            asset: bohrium-club-auto-windows-x64.zip
-          - name: linux-x64
-            goos: linux
-            goarch: amd64
-            dir: linux-x64
-            asset: bohrium-club-auto-linux-x64.tar.gz
-          - name: linux-arm64
-            goos: linux
-            goarch: arm64
-            dir: linux-arm64
-            asset: bohrium-club-auto-linux-arm64.tar.gz
-          - name: darwin-x64
-            goos: darwin
-            goarch: amd64
-            dir: darwin-x64
-            asset: bohrium-club-auto-darwin-x64.tar.gz
-          - name: darwin-arm64
-            goos: darwin
-            goarch: arm64
-            dir: darwin-arm64
-            asset: bohrium-club-auto-darwin-arm64.tar.gz
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download compiled web SPA
-        uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-
-      - name: Compile static binary (${{ matrix.name }})
+      - name: Refuse to overwrite an existing release
         shell: bash
         env:
-          CGO_ENABLED: "0"
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p "dist/${{ matrix.dir }}"
-          EXT=""
-          if [ "${{ matrix.goos }}" = "windows" ]; then EXT=".exe"; fi
-          OUT="dist/${{ matrix.dir }}/bohrium-club-auto${EXT}"
-          go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" \
-            -o "${OUT}" ./cmd/bohrium-club-auto
-          file "${OUT}"
-          go version -m "${OUT}" | head -n 5
-          cat > "dist/${{ matrix.dir }}/RUN-README.txt" <<'EOF'
-          Bohrium Club Auto — Quick Start
-          1. Run ./bohrium-club-auto (or bohrium-club-auto.exe on Windows).
-          2. Check the printed first-boot admin password (or set BOHRIUM_ADMIN_PASSWORD).
-          3. Open http://127.0.0.1:8788/ in your browser.
-          EOF
+          STATUS=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${VERSION}")
+          case "${STATUS}" in
+            404) echo "no release for ${VERSION} yet" ;;
+            200) echo "::error::release ${VERSION} already exists; refusing to overwrite" >&2; exit 1 ;;
+            *) echo "::error::release lookup returned HTTP ${STATUS}" >&2; exit 1 ;;
+          esac
 
-      - name: Package (Windows)
-        if: matrix.goos == 'windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          (cd "dist/${{ matrix.dir }}" && zip -9 "../../${{ matrix.asset }}" bohrium-club-auto.exe RUN-README.txt)
-          unzip -l "${{ matrix.asset }}"
+      - name: Resolve the ci run for this tag
+        id: ci
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+          REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CI_WAIT_TIMEOUT_MINUTES: "60"
+          CI_POLL_INTERVAL_SECONDS: "15"
+        run: node .github/scripts/resolve-ci-run.mjs
 
-      - name: Package (Linux / macOS)
-        if: matrix.goos != 'windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          chmod +x "dist/${{ matrix.dir }}/bohrium-club-auto"
-          tar -C "dist/${{ matrix.dir }}" -czf "${{ matrix.asset }}" bohrium-club-auto RUN-README.txt
-          tar -tzf "${{ matrix.asset }}"
-
-      - name: Upload package
-        uses: actions/upload-artifact@v4
-        with:
-          name: binary-${{ matrix.name }}
-          path: ${{ matrix.asset }}
-          if-no-files-found: error
-          retention-days: 7
-
-  release:
-    name: Create / update GitHub Release
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download all packages
+      - name: Download CI binaries
         uses: actions/download-artifact@v4
         with:
-          pattern: binary-*
-          merge-multiple: true
-          path: assets
+          name: bohrium-club-auto-windows-x64
+          path: dist/bohrium-club-auto-windows-x64
+          run-id: ${{ steps.ci.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Validate inputs and compute SHA256SUMS
+      - name: Download CI binaries (linux x64)
+        uses: actions/download-artifact@v4
+        with:
+          name: bohrium-club-auto-linux-x64
+          path: dist/bohrium-club-auto-linux-x64
+          run-id: ${{ steps.ci.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download CI binaries (linux arm64)
+        uses: actions/download-artifact@v4
+        with:
+          name: bohrium-club-auto-linux-arm64
+          path: dist/bohrium-club-auto-linux-arm64
+          run-id: ${{ steps.ci.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download CI binaries (darwin x64)
+        uses: actions/download-artifact@v4
+        with:
+          name: bohrium-club-auto-darwin-x64
+          path: dist/bohrium-club-auto-darwin-x64
+          run-id: ${{ steps.ci.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download CI binaries (darwin arm64)
+        uses: actions/download-artifact@v4
+        with:
+          name: bohrium-club-auto-darwin-arm64
+          path: dist/bohrium-club-auto-darwin-arm64
+          run-id: ${{ steps.ci.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify artifacts match this run and tag
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
+          HEAD_SHA: ${{ steps.ci.outputs.head_sha }}
+          RUN_ID: ${{ steps.ci.outputs.run_id }}
         run: |
-          if [[ ! "$VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
-            echo "::error::invalid version '$VERSION'"
-            exit 1
-          fi
-          test -n "$(ls -A assets)" || { echo "::error::no assets built"; exit 1; }
+          set -euo pipefail
+          PLATFORMS=(windows-x64 linux-x64 linux-arm64 darwin-x64 darwin-arm64)
+          BINARIES=(bohrium-club-auto.exe bohrium-club-auto bohrium-club-auto bohrium-club-auto bohrium-club-auto)
+          for i in "${!PLATFORMS[@]}"; do
+            platform="${PLATFORMS[$i]}"
+            binary="${BINARIES[$i]}"
+            dir="dist/bohrium-club-auto-${platform}"
+            test -f "${dir}/${binary}"
+            test -f "${dir}/build-metadata.json"
+            test -f "${dir}/RUN-README.txt"
+            jq -e \
+              --arg commit "${HEAD_SHA}" \
+              --arg run_id "${RUN_ID}" \
+              --arg platform "${platform}" \
+              --arg version "ci-${HEAD_SHA}" \
+              '.commit == $commit
+               and .run_id == $run_id
+               and .platform == $platform
+               and .version == $version
+               and (.web_dist_sha256 | test("^[0-9a-f]{64}$"))' \
+              "${dir}/build-metadata.json" >/dev/null
+            EXPECTED_SHA=$(jq -r .binary_sha256 "${dir}/build-metadata.json")
+            ACTUAL_SHA=$(sha256sum "${dir}/${binary}" | cut -d' ' -f1)
+            test "${EXPECTED_SHA}" = "${ACTUAL_SHA}"
+          done
+
+      - name: Package release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          cd dist/bohrium-club-auto-windows-x64
+          zip -9 ../../assets/bohrium-club-auto-windows-x64.zip bohrium-club-auto.exe RUN-README.txt
+          cd ../..
+          for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+            chmod +x "dist/bohrium-club-auto-${platform}/bohrium-club-auto"
+            tar -C "dist/bohrium-club-auto-${platform}" -czf "assets/bohrium-club-auto-${platform}.tar.gz" \
+              bohrium-club-auto RUN-README.txt
+          done
           (cd assets && sha256sum bohrium-club-auto-* > SHA256SUMS.txt)
-          cat assets/SHA256SUMS.txt
           ls -lh assets
 
       - name: Generate release body
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
           BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${VERSION}"
-          cat > release-body.md <<EOF
-          ## Downloads
+          {
+            echo "## Downloads"
+            echo ""
+            echo "Static single-file binaries (\`CGO_ENABLED=0\`, embedded web console),"
+            echo "built and smoke-tested by ci run ${{ steps.ci.outputs.run_id }} at commit"
+            echo "\`${{ steps.ci.outputs.head_sha }}\`."
+            echo ""
+            echo "| Platform | Download |"
+            echo "| --- | --- |"
+            echo "| Windows x64 | [bohrium-club-auto-windows-x64.zip](${BASE}/bohrium-club-auto-windows-x64.zip) |"
+            echo "| Linux x64 (static) | [bohrium-club-auto-linux-x64.tar.gz](${BASE}/bohrium-club-auto-linux-x64.tar.gz) |"
+            echo "| Linux arm64 (static) | [bohrium-club-auto-linux-arm64.tar.gz](${BASE}/bohrium-club-auto-linux-arm64.tar.gz) |"
+            echo "| macOS Intel | [bohrium-club-auto-darwin-x64.tar.gz](${BASE}/bohrium-club-auto-darwin-x64.tar.gz) |"
+            echo "| macOS Apple Silicon | [bohrium-club-auto-darwin-arm64.tar.gz](${BASE}/bohrium-club-auto-darwin-arm64.tar.gz) |"
+            echo "| Checksums | [SHA256SUMS.txt](${BASE}/SHA256SUMS.txt) |"
+          } > release-body.md
 
-          Static single-file binaries (\`CGO_ENABLED=0\`, includes embedded web console).
-
-          | Platform | Download |
-          | --- | --- |
-          | Windows x64 | [bohrium-club-auto-windows-x64.zip](${BASE}/bohrium-club-auto-windows-x64.zip) |
-          | Linux x64 (static) | [bohrium-club-auto-linux-x64.tar.gz](${BASE}/bohrium-club-auto-linux-x64.tar.gz) |
-          | Linux arm64 (static) | [bohrium-club-auto-linux-arm64.tar.gz](${BASE}/bohrium-club-auto-linux-arm64.tar.gz) |
-          | macOS Intel | [bohrium-club-auto-darwin-x64.tar.gz](${BASE}/bohrium-club-auto-darwin-x64.tar.gz) |
-          | macOS Apple Silicon | [bohrium-club-auto-darwin-arm64.tar.gz](${BASE}/bohrium-club-auto-darwin-arm64.tar.gz) |
-          | Checksums | [SHA256SUMS.txt](${BASE}/SHA256SUMS.txt) |
-          EOF
-
-      - name: Create or update release
+      - name: Re-check release does not exist
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ inputs.version }}
-          PRERELEASE: ${{ inputs.prerelease }}
-          DRAFT: ${{ inputs.draft }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          set -euxo pipefail
-          release_exists=0
-          if gh api "repos/${GH_REPO}/releases/tags/${VERSION}" >/dev/null 2>&1; then
-            release_exists=1
-          fi
+          set -euo pipefail
+          STATUS=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${VERSION}")
+          case "${STATUS}" in
+            404) ;;
+            *) echo "::error::release ${VERSION} appeared while waiting (HTTP ${STATUS}); refusing to overwrite" >&2; exit 1 ;;
+          esac
 
-          if [[ "$release_exists" == "1" ]]; then
-            gh release upload "$VERSION" assets/* --clobber --repo "$GH_REPO"
-            gh release edit "$VERSION" --notes-file release-body.md --repo "$GH_REPO"
-          else
-            args=(--repo "$GH_REPO" --title "$VERSION" --notes-file release-body.md)
-            if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null 2>&1; then
-              args+=(--verify-tag)
-            else
-              args+=(--target "$GITHUB_SHA")
-            fi
-            if [[ "$PRERELEASE" == "true" ]]; then args+=(--prerelease); fi
-            if [[ "$DRAFT" == "true" ]]; then args+=(--draft); fi
-            gh release create "$VERSION" "${args[@]}" assets/*
-          fi
+      - name: Create published release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          HEAD_SHA: ${{ steps.ci.outputs.head_sha }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          args=(--repo "${GITHUB_REPOSITORY}" --verify-tag --target "${HEAD_SHA}"
+                --title "${VERSION}" --notes-file release-body.md)
+          if [[ "${PRERELEASE}" == "true" ]]; then args+=(--prerelease); fi
+          gh release create "${VERSION}" "${args[@]}" assets/*
 
       - name: Summary
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          RUN_ID: ${{ steps.ci.outputs.run_id }}
+          HEAD_SHA: ${{ steps.ci.outputs.head_sha }}
         run: |
           {
-            echo "### Binaries published"
+            echo "### Binary release published"
             echo ""
-            echo "- release: \`$VERSION\`"
-            echo "- page: https://github.com/${{ github.repository }}/releases/tag/$VERSION"
+            echo "- version: \`${VERSION}\`"
+            echo "- prerelease: \`${PRERELEASE}\`"
+            echo "- ci run: [${RUN_ID}](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID})"
+            echo "- commit: \`${HEAD_SHA}\`"
+            echo "- assets: $(find assets -maxdepth 1 -type f ! -name SHA256SUMS.txt | wc -l) packages + SHA256SUMS.txt"
+            echo "- page: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${VERSION}"
           } >> "$GITHUB_STEP_SUMMARY"

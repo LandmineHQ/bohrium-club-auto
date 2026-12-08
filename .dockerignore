@@ -6,8 +6,8 @@
 /recon
 /bohrium
 /data
-/dist
 /bin
+/dist/docker
 *.exe
 *.tar.gz
 *.zip

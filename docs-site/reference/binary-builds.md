@@ -10,8 +10,14 @@ npm ci --prefix web
 npm run build --prefix web
 
 # 2. 编译静态单文件 Go 二进制（CGO_ENABLED=0）
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=dev" \
-  -o dist/bohrium-club-auto ./cmd/bohrium-club-auto
+mkdir -p dist/linux-x64 dist/linux-arm64
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.Version=dev" \
+  -o dist/linux-x64/bohrium-club-auto ./cmd/bohrium-club-auto
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.Version=dev" \
+  -o dist/linux-arm64/bohrium-club-auto ./cmd/bohrium-club-auto
+
+# 运行时镜像（只打包上述成品，不编译源码）
+docker build --build-arg APP_VERSION=dev -t bohrium-club-auto:local .
 ```
 
 开发调试时可开启后端 `serve` 后启动 Vite 开发服务器（默认代理 `/api`、`/v1`、`/healthz` 至 `http://127.0.0.1:8788`）：
@@ -22,21 +28,36 @@ npm run dev --prefix web
 
 ## 2. CI 与发布工作流
 
+`ci.yml` 是唯一构建入口；两个发布工作流只下载并发布该次 CI 的产物，不再编译。
+
 | Workflow | 触发方式 | 流程说明 |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | Push / PR | 构建 `web/`（TypeScript 校验 + Vite 构建）→ `go vet` → `go test -race` → 静态编译 |
-| `.github/workflows/build-binaries.yml` | 手动 (`workflow_dispatch`) | 单次构建 `web/dist` Artifact → 5 平台矩阵编译静态二进制并执行 HTTP `/healthz` + SPA + 鉴权冒烟 |
-| `.github/workflows/publish-binaries.yml` | 手动 (`workflow_dispatch`) | 构建 `web/dist` → 在 `ubuntu-latest` 交叉编译 5 平台静态二进制、打包 `.zip`/`.tar.gz` + `SHA256SUMS.txt` 并发布 Release |
-| `.github/workflows/build-docker-image.yml` | 手动 (`workflow_dispatch`) | 执行三阶段 `Dockerfile` 构建并运行容器级 HTTP 冒烟 |
-| `.github/workflows/publish-docker-image.yml` | 手动 (`workflow_dispatch`) | Buildx 构建 `linux/amd64,linux/arm64` 多架构镜像并推送至 GHCR |
+| `.github/workflows/ci.yml` | Push `main` / PR / Push `v*` tag / 手动 (`workflow_dispatch`) | Typecheck、前端测试+Vite 构建、Go `vet` + `test -race` 并行 → 5 平台原生二进制与 HTTP 冒烟 → 双架构 OCI 镜像 → 汇总 |
+| `.github/workflows/publish-binaries.yml` | Push `v*` tag / 手动 | 解析 tag 对应的 CI run → 下载 5 平台 artifact（90 天）→ 校验 commit/run/hash → 打包 `.zip`/`.tar.gz` + `SHA256SUMS.txt` → 直接创建公开 Release |
+| `.github/workflows/publish-docker-image.yml` | Push `v*` tag / 手动 | 解析同一 CI run → 下载 `bohrium-club-auto-image-oci` → 校验双架构 index → `skopeo copy --all` 推送 GHCR |
 | `.github/workflows/deploy-docs.yml` | Push (`docs-site/**`) / 手动 | 构建 VitePress 文档并部署至 GitHub Pages |
+
+### CI 产物
+
+- 五平台 artifact：`bohrium-club-auto-windows-x64`、`bohrium-club-auto-linux-x64`、`bohrium-club-auto-linux-arm64`、`bohrium-club-auto-darwin-x64`、`bohrium-club-auto-darwin-arm64`，各含二进制、`RUN-README.txt`、`build-metadata.json`，保留 90 天。
+- 镜像 artifact：`bohrium-club-auto-image-oci`，含 `linux/amd64`、`linux/arm64` 的 OCI archive 与构建元数据，保留 90 天。
+- 所有二进制版本为 `ci-<完整 commit SHA>`；镜像只消费 `linux-x64`、`linux-arm64` 成品，并由 Buildx 在目标架构执行 `version` 校验。
+- `build-metadata.json` 记录完整 commit、`run_id`、平台、二进制 SHA256 与前端 `index.html` SHA256，发布流程据此与 CI run 的 `head_sha` 互相验证。
+
+### 发布等待与防错
+
+- 发布只接受已存在的 tag；手动输入版本时也必须是 git tag。tag（包括 annotated tag）解析为最终 commit。
+- 自动模式等待该 tag 对应的 `ci` run：按 workflow id、`push` 事件、tag 名与完整 `head_sha` 匹配，每 15 秒轮询，最多 60 分钟；CI 失败、取消、身份变化或超时都会终止发布。
+- 手动可填 `ci_run_id`；其 `head_sha` 必须等于 tag commit，且必须属于同一个 `ci` tag push，否则直接失败。
+- GitHub Release 直接发布，不经过 draft；手动可标记 pre-release，自动触发按 tag 是否含 `-` 判断。
+- GHCR 的版本 tag 不可覆盖，已存在则失败；`latest` 默认勾选，允许滚动覆盖。版本 tag 的存在性通过 GHCR Registry manifest 的 `200`/`404` 区分，其他状态 fail closed。
 
 ## 3. 支持平台
 
-| 平台 | 原生冒烟 Runner（`build-binaries`） | 发布交叉编译（`publish-binaries`） | 产物 |
+| 平台 | 原生构建 / 冒烟 Runner | CI artifact | Release 资产 |
 | --- | --- | --- | --- |
-| Windows x64 | `windows-latest` | `ubuntu-latest` (`GOOS=windows GOARCH=amd64`) | `bohrium-club-auto-windows-x64.zip` |
-| Linux x64 (static) | `ubuntu-latest` | `ubuntu-latest` (`GOOS=linux GOARCH=amd64`) | `bohrium-club-auto-linux-x64.tar.gz` |
-| Linux arm64 (static) | `ubuntu-24.04-arm` | `ubuntu-latest` (`GOOS=linux GOARCH=arm64`) | `bohrium-club-auto-linux-arm64.tar.gz` |
-| macOS Intel | `macos-15-intel` | `ubuntu-latest` (`GOOS=darwin GOARCH=amd64`) | `bohrium-club-auto-darwin-x64.tar.gz` |
-| macOS Apple Silicon | `macos-15` | `ubuntu-latest` (`GOOS=darwin GOARCH=arm64`) | `bohrium-club-auto-darwin-arm64.tar.gz` |
+| Windows x64 | `windows-latest` | `bohrium-club-auto-windows-x64` | `bohrium-club-auto-windows-x64.zip` |
+| Linux x64 (static) | `ubuntu-latest` | `bohrium-club-auto-linux-x64` | `bohrium-club-auto-linux-x64.tar.gz` |
+| Linux arm64 (static) | `ubuntu-24.04-arm` | `bohrium-club-auto-linux-arm64` | `bohrium-club-auto-linux-arm64.tar.gz` |
+| macOS Intel | `macos-15-intel` | `bohrium-club-auto-darwin-x64` | `bohrium-club-auto-darwin-x64.tar.gz` |
+| macOS Apple Silicon | `macos-15` | `bohrium-club-auto-darwin-arm64` | `bohrium-club-auto-darwin-arm64.tar.gz` |

@@ -1,9 +1,14 @@
 name: ci
 
+# 一次构建产出全部可发布成品：
+#   typecheck / web-build / go-check / binaries 并行；
+#   image 只消费已验证的 Linux 二进制，不再在 Docker 内编译源码。
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,11 +17,14 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  APP_VERSION: ci-${{ github.sha }}
+
 jobs:
-  test-and-build:
-    name: Web build, Go vet, test (-race) & binary build
+  typecheck:
+    name: Web typecheck
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
@@ -32,7 +40,74 @@ jobs:
       - name: Install web dependencies
         run: npm ci --prefix web
 
-      - name: Typecheck & build web console
+      - name: TypeScript typecheck
+        run: npm run typecheck --prefix web
+
+  web-build:
+    name: Web tests + SPA build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      web_dist_sha256: ${{ steps.web-dist.outputs.sha256 }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        run: npm ci --prefix web
+
+      - name: Web unit tests
+        run: npm test --prefix web
+
+      - name: Build web console
+        run: npm run build --prefix web
+
+      - name: Fingerprint web bundle
+        id: web-dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f web/dist/index.html
+          SHA256=$(sha256sum web/dist/index.html | cut -d' ' -f1)
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "web/dist/index.html sha256=${SHA256}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload web dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  go-check:
+    name: Go vet + test (-race)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        run: npm ci --prefix web
+
+      - name: Build embedded web assets
         run: npm run build --prefix web
 
       - name: Setup Go
@@ -46,5 +121,363 @@ jobs:
       - name: Go test (-race)
         run: go test -race -v ./...
 
-      - name: Build static binary
-        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=ci-${GITHUB_SHA::7}" -o dist/bohrium-club-auto ./cmd/bohrium-club-auto
+  binaries:
+    name: build-${{ matrix.name }}
+    needs: web-build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            goos: windows
+            goarch: amd64
+            artifact: bohrium-club-auto-windows-x64
+            binary: dist/windows-x64/bohrium-club-auto.exe
+          - name: linux-x64
+            os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            artifact: bohrium-club-auto-linux-x64
+            binary: dist/linux-x64/bohrium-club-auto
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            artifact: bohrium-club-auto-linux-arm64
+            binary: dist/linux-arm64/bohrium-club-auto
+          - name: darwin-x64
+            os: macos-15-intel
+            goos: darwin
+            goarch: amd64
+            artifact: bohrium-club-auto-darwin-x64
+            binary: dist/darwin-x64/bohrium-club-auto
+          - name: darwin-arm64
+            os: macos-15
+            goos: darwin
+            goarch: arm64
+            artifact: bohrium-club-auto-darwin-arm64
+            binary: dist/darwin-arm64/bohrium-club-auto
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download compiled web SPA
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Compile static binary (${{ matrix.name }})
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          mkdir -p "dist/${{ matrix.name }}"
+          go build -trimpath -ldflags="-s -w -X main.Version=${APP_VERSION}" \
+            -o "${{ matrix.binary }}" ./cmd/bohrium-club-auto
+          cat > "dist/${{ matrix.name }}/RUN-README.txt" <<'EOF'
+          Bohrium Club Auto — Quick Start
+          1. Run ./bohrium-club-auto (or bohrium-club-auto.exe on Windows).
+          2. Set BOHRIUM_ADMIN_PASSWORD env or check first-boot generated password in console / data/config.json.
+          3. Open http://127.0.0.1:8788/ in your browser.
+          EOF
+
+      - name: Check binary (size + version)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh "${{ matrix.binary }}"
+          "${{ matrix.binary }}" version | grep -Fq "bohrium-club-auto ${APP_VERSION}"
+
+      - name: Smoke test binary (HTTP /healthz, SPA & auth)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMPDATA=$(mktemp -d)
+          BOHRIUM_HOST=127.0.0.1 BOHRIUM_PORT=18788 BOHRIUM_DATA_DIR="$TMPDATA" BOHRIUM_ADMIN_PASSWORD="ci-smoke-password" \
+            "${{ matrix.binary }}" serve &
+          PID=$!
+          trap 'kill $PID 2>/dev/null || true; rm -rf "$TMPDATA"' EXIT
+
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS -m 2 http://127.0.0.1:18788/healthz >/dev/null 2>&1; then ok=1; break; fi
+            sleep 1
+          done
+          test "$ok" = 1
+
+          curl -fsS http://127.0.0.1:18788/healthz | grep -q '"ok":true'
+          curl -fsS http://127.0.0.1:18788/healthz | grep -q 'Chrome/'
+          curl -fsS http://127.0.0.1:18788/ | grep -q '<div id="root">'
+          curl -fsS http://127.0.0.1:18788/ | grep -q '/assets/'
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18788/api/settings)
+          test "$CODE" = "401"
+          curl -fsS -H "X-Admin-Password: ci-smoke-password" http://127.0.0.1:18788/api/settings | grep -q '"ok":true'
+          echo "Native binary smoke PASS"
+
+      - name: Write build metadata
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.name }}
+          GOOS_VALUE: ${{ matrix.goos }}
+          GOARCH_VALUE: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          if command -v sha256sum >/dev/null 2>&1; then
+            BINARY_SHA256=$(sha256sum "${{ matrix.binary }}" | cut -d' ' -f1)
+          else
+            BINARY_SHA256=$(shasum -a 256 "${{ matrix.binary }}" | cut -d' ' -f1)
+          fi
+          cat > "dist/${{ matrix.name }}/build-metadata.json" <<EOF
+          {
+            "artifact": "${{ matrix.artifact }}",
+            "binary": "${{ matrix.binary }}",
+            "binary_sha256": "${BINARY_SHA256}",
+            "commit": "${GITHUB_SHA}",
+            "goarch": "${GOARCH_VALUE}",
+            "goos": "${GOOS_VALUE}",
+            "platform": "${PLATFORM}",
+            "run_id": "${GITHUB_RUN_ID}",
+            "run_attempt": "${GITHUB_RUN_ATTEMPT}",
+            "version": "${APP_VERSION}",
+            "web_dist_sha256": "${{ needs.web-build.outputs.web_dist_sha256 }}",
+            "workflow": "${GITHUB_WORKFLOW_REF}"
+          }
+          EOF
+          cat "dist/${{ matrix.name }}/build-metadata.json"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            ${{ matrix.binary }}
+            dist/${{ matrix.name }}/RUN-README.txt
+            dist/${{ matrix.name }}/build-metadata.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Build summary
+        shell: bash
+        run: |
+          {
+            echo "### Binary: ${{ matrix.name }}"
+            echo ""
+            echo "- version: \`${APP_VERSION}\`"
+            echo "- commit: \`${GITHUB_SHA}\`"
+            echo "- artifact: \`${{ matrix.artifact }}\`"
+            echo "- size: $(du -h "${{ matrix.binary }}" | cut -f1)"
+            echo "- native smoke: PASS"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  image:
+    name: Multi-arch image from binaries
+    needs: [typecheck, web-build, go-check, binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download linux x64 binary
+        uses: actions/download-artifact@v4
+        with:
+          name: bohrium-club-auto-linux-x64
+          path: dist/linux-x64
+
+      - name: Download linux arm64 binary
+        uses: actions/download-artifact@v4
+        with:
+          name: bohrium-club-auto-linux-arm64
+          path: dist/linux-arm64
+
+      - name: Verify Linux binaries and metadata
+        shell: bash
+        env:
+          WEB_DIST_SHA256: ${{ needs.web-build.outputs.web_dist_sha256 }}
+        run: |
+          set -euo pipefail
+          for platform in linux-x64 linux-arm64; do
+            binary="dist/${platform}/bohrium-club-auto"
+            metadata="dist/${platform}/build-metadata.json"
+            test -x "${binary}"
+            test -f "${metadata}"
+            if [[ "${platform}" == "linux-x64" ]]; then
+              "${binary}" version | grep -Fq "bohrium-club-auto ${APP_VERSION}"
+            fi
+            EXPECTED_SHA=$(jq -r .binary_sha256 "${metadata}")
+            ACTUAL_SHA=$(sha256sum "${binary}" | cut -d' ' -f1)
+            test "${EXPECTED_SHA}" = "${ACTUAL_SHA}"
+            jq -e \
+              --arg commit "${GITHUB_SHA}" \
+              --arg run_id "${GITHUB_RUN_ID}" \
+              --arg web_dist_sha256 "${WEB_DIST_SHA256}" \
+              --arg platform "${platform}" \
+              '.commit == $commit
+               and .run_id == $run_id
+               and .web_dist_sha256 == $web_dist_sha256
+               and .platform == $platform' "${metadata}" >/dev/null
+          done
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Prepare OCI output directory
+        shell: bash
+        run: mkdir -p dist/docker
+
+      - name: Build OCI image index
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          outputs: type=oci,dest=dist/docker/bohrium-club-auto.oci.tar
+          provenance: false
+          build-args: |
+            APP_VERSION=${{ env.APP_VERSION }}
+
+      - name: Check OCI index platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHES=$(skopeo inspect --raw oci-archive:dist/docker/bohrium-club-auto.oci.tar \
+            | jq -r '(.manifests | length) as $n | (.manifests | map(select(.platform.os == "linux") | .platform.architecture) | sort) as $a | "\($n) \($a | join(" "))"')
+          test "${ARCHES}" = "2 amd64 arm64"
+          echo "OCI index platforms: ${ARCHES}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Load amd64 image
+        shell: bash
+        run: |
+          skopeo copy --override-os linux --override-arch amd64 \
+            oci-archive:dist/docker/bohrium-club-auto.oci.tar \
+            docker-daemon:bohrium-club-auto:ci
+
+      - name: Run container + HTTP smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name bohrium-club-auto-ci -p 8788:8788 bohrium-club-auto:ci
+          cleanup() { docker logs bohrium-club-auto-ci || true; docker rm -f bohrium-club-auto-ci || true; }
+          trap cleanup EXIT
+
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS -m 3 http://127.0.0.1:8788/healthz >/dev/null 2>&1; then ok=1; break; fi
+            sleep 1
+          done
+          test "$ok" = 1
+
+          curl -fsS http://127.0.0.1:8788/healthz | grep -q '"ok":true'
+          curl -fsS http://127.0.0.1:8788/healthz | grep -q 'Chrome/'
+          curl -fsS http://127.0.0.1:8788/ | grep -q '<div id="root">'
+          curl -fsS http://127.0.0.1:8788/ | grep -q '/assets/'
+
+          PW=$(docker exec bohrium-club-auto-ci cat /data/config.json | python3 -c 'import json,sys;print(json.load(sys.stdin)["adminPassword"])')
+          curl -fsS -H "X-Admin-Password: $PW" http://127.0.0.1:8788/api/overview | grep -q '"ok":true'
+          curl -fsS -H "X-Admin-Password: $PW" http://127.0.0.1:8788/api/prompts/catalog | grep -q '"paperCatalogCount":100'
+
+          echo "container smoke PASS"
+
+      - name: Write image metadata
+        shell: bash
+        env:
+          WEB_DIST_SHA256: ${{ needs.web-build.outputs.web_dist_sha256 }}
+        run: |
+          set -euo pipefail
+          SIZE=$(docker image inspect bohrium-club-auto:ci -f '{{.Size}}')
+          DIGEST=$(sha256sum dist/docker/bohrium-club-auto.oci.tar | cut -d' ' -f1)
+          cat > dist/docker/build-metadata.json <<EOF
+          {
+            "commit": "${GITHUB_SHA}",
+            "image_archive": "dist/docker/bohrium-club-auto.oci.tar",
+            "image_archive_sha256": "${DIGEST}",
+            "image_size": ${SIZE},
+            "platforms": ["linux/amd64", "linux/arm64"],
+            "run_attempt": "${GITHUB_RUN_ATTEMPT}",
+            "run_id": "${GITHUB_RUN_ID}",
+            "version": "${APP_VERSION}",
+            "web_dist_sha256": "${WEB_DIST_SHA256}"
+          }
+          EOF
+
+      - name: Upload OCI image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bohrium-club-auto-image-oci
+          path: |
+            dist/docker/bohrium-club-auto.oci.tar
+            dist/docker/build-metadata.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Build summary
+        shell: bash
+        run: |
+          {
+            echo "### Multi-arch image"
+            echo ""
+            echo "- artifact: \`bohrium-club-auto-image-oci\` (OCI archive, 90 days)"
+            echo "- platforms: \`linux/amd64, linux/arm64\`"
+            echo "- container smoke: PASS"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  summary:
+    name: Build summary
+    needs: [typecheck, web-build, go-check, binaries, image]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Summarize CI result
+        shell: bash
+        env:
+          TYPECHECK_RESULT: ${{ needs.typecheck.result }}
+          WEB_RESULT: ${{ needs.web-build.result }}
+          GO_RESULT: ${{ needs.go-check.result }}
+          BINARIES_RESULT: ${{ needs.binaries.result }}
+          IMAGE_RESULT: ${{ needs.image.result }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## CI build summary"
+            echo ""
+            echo "| Stage | Result |"
+            echo "| --- | --- |"
+            echo "| Web typecheck | \`${TYPECHECK_RESULT}\` |"
+            echo "| Web tests + SPA build | \`${WEB_RESULT}\` |"
+            echo "| Go vet + test (-race) | \`${GO_RESULT}\` |"
+            echo "| 5-platform binaries | \`${BINARIES_RESULT}\` |"
+            echo "| Multi-arch image | \`${IMAGE_RESULT}\` |"
+            echo ""
+            echo "- version: \`${APP_VERSION}\`"
+            echo "- commit: \`${GITHUB_SHA}\`"
+            echo "- run: \`${GITHUB_RUN_ID}\`"
+            echo "- artifacts: \`bohrium-club-auto-*\`, \`bohrium-club-auto-image-oci\` (90 days)"
+            echo ""
+            echo "> Release and GHCR publication consume these artifacts by this run id; they never rebuild."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for result in "${TYPECHECK_RESULT}" "${WEB_RESULT}" "${GO_RESULT}" "${BINARIES_RESULT}" "${IMAGE_RESULT}"; do
+            if [[ "${result}" != "success" ]]; then
+              echo "::error::a required CI stage did not succeed"
+              exit 1
+            fi
+          done

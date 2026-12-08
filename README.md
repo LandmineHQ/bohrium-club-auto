@@ -38,9 +38,16 @@ docker compose up -d
 docker compose logs -f bohrium-club-auto
 ```
 
-本地源码构建镜像：
+本地源码构建镜像（`Dockerfile` 只打包已编译的 Linux 成品，需先生成 `web/dist` 与两个 Linux 二进制）：
 
 ```bash
+npm ci --prefix web
+npm run build --prefix web
+mkdir -p dist/linux-x64 dist/linux-arm64
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.Version=dev" \
+  -o dist/linux-x64/bohrium-club-auto ./cmd/bohrium-club-auto
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.Version=dev" \
+  -o dist/linux-arm64/bohrium-club-auto ./cmd/bohrium-club-auto
 docker compose up -d --build
 ```
 
@@ -233,9 +240,13 @@ npm run dev --prefix web
 # 2. Go 检查、测试与静态编译
 go vet ./...
 go test ./...
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=dev" -o dist/bohrium-club-auto ./cmd/bohrium-club-auto
+mkdir -p dist/linux-x64
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=dev" -o dist/linux-x64/bohrium-club-auto ./cmd/bohrium-club-auto
 
-# 3. 文档站本地预览与构建
+# 3. 本地镜像（需 dist/linux-x64 与 dist/linux-arm64 成品，Dockerfile 不再编译源码）
+docker build -t bohrium-club-auto:local .
+
+# 4. 文档站本地预览与构建
 npm ci --prefix docs-site
 npm run dev --prefix docs-site
 npm run build --prefix docs-site

@@ -138,24 +138,27 @@ go vet ./...
 # Unit and integration tests (use -race on platforms with CGO/race detector support)
 go test -v ./...
 
-# Static single-binary build
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=dev" -o dist/bohrium-club-auto ./cmd/bohrium-club-auto
+# Static single-binary build (writes dist/linux-x64 for the image build)
+mkdir -p dist/linux-x64 dist/linux-arm64
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.Version=dev" -o dist/linux-x64/bohrium-club-auto ./cmd/bohrium-club-auto
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.Version=dev" -o dist/linux-arm64/bohrium-club-auto ./cmd/bohrium-club-auto
 
 # Recon snapshot & drift verification (writes only to gitignored /recon/)
-./dist/bohrium-club-auto recon pull
-./dist/bohrium-club-auto recon diff
+./dist/linux-x64/bohrium-club-auto recon pull
+./dist/linux-x64/bohrium-club-auto recon diff
 
-# Container build & local compose
+# Runtime-image build & local compose (web/dist + both Linux binaries required)
 docker build -t bohrium-club-auto:local .
 docker compose up -d --build
 ```
 
 ## 6. Repository Maintenance Gotchas
 
-- **Keep root-anchored ignore patterns**: In both `.gitignore` and `.dockerignore`, `/data/`, `/recon/`, `/bohrium/`, `/dist/`, and `/bin/` MUST retain their leading slash so `internal/prompts/data/`, `internal/desktopcompat/data/`, `internal/bohrium/`, and `internal/recon/` stay tracked in Git and included in Docker build contexts.
-- **GitHub Actions macOS runners**: Keep `macos-15-intel` and `macos-15` in `build-binaries.yml` for native smoke testing (`macos-13` and `macos-14` are retired), while `publish-binaries.yml` cross-compiles all 5 pure-Go `CGO_ENABLED=0` targets on `ubuntu-latest` to avoid hosted macOS arm64 runner capacity timeouts.
+- **Keep root-anchored ignore patterns**: In both `.gitignore` and `.dockerignore`, `/data/`, `/recon/`, `/bohrium/`, and `/bin/` MUST retain their leading slash so `internal/prompts/data/`, `internal/desktopcompat/data/`, `internal/bohrium/`, and `internal/recon/` stay tracked in Git and included in Docker build contexts. `/dist/` is excluded only at the repository root through `/dist/docker`, because the runtime image copies `dist/linux-x64` and `dist/linux-arm64` from the build context.
+- **GitHub Actions macOS runners**: `ci.yml` keeps `macos-15-intel` and `macos-15` for native binary smoke testing (`macos-13` and `macos-14` are retired). `publish-binaries.yml` and `publish-docker-image.yml` never compile; they download the tested `ci` artifacts for the tag's commit and publish them.
 - **Timezone data**: `cmd/bohrium-club-auto/main.go` imports `_ "time/tzdata"` so `Asia/Shanghai` works reliably across minimal containers and Windows without host tzdata.
 - **UI Safety**: React JSX automatically escapes rendered values; never use `dangerouslySetInnerHTML` with upstream strings in `web/src/`.
+- **Explicit CI artifact contract**: `ci.yml` is the only builder. It publishes 90-day `bohrium-club-auto-<platform>` binary artifacts and one `bohrium-club-auto-image-oci` OCI archive, each carrying `build-metadata.json` with the full commit, run id and binary/frontend hashes. Release and GHCR workflows must resolve a tag's successful `ci` run and download those artifacts; they must never compile, cross-compile, or rebuild the image. Keep the binary version as `ci-<full SHA>` so a published artifact stays traceable to its run.
 - **Documentation Sync**: Whenever environment variables, API endpoints, workflows, or recon markers change, update `README.md`, `config/config.example.json`, `docs-site/`, `docs/RECON-SNAPSHOT.md` (only for actual recon CLI/marker changes), and `AGENTS.md` in the same commit, following Section 7.
 
 ## 7. Documentation Structure, Style & Desensitization Guidelines
