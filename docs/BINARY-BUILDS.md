@@ -56,7 +56,7 @@ go-check ──┘
 
 | Workflow | 触发方式 | 流程说明 |
 | --- | --- | --- |
-| `.github/workflows/publish-binaries.yml` | `v*` tag push / 手动 | 一次性定位 tag commit 已成功的 `ci` main push run → 下载五平台 90 天 artifact → 校验 commit/run/hash → 打包 `.zip`/`.tar.gz` + `SHA256SUMS.txt` → 直接创建公开 GitHub Release |
+| `.github/workflows/publish-binaries.yml` | `v*` tag push / 手动 | 一次性定位 tag commit 已成功的 `ci` main push run → 下载五平台 90 天 artifact → 校验 commit/run/hash → 打包 `.zip`/`.tar.gz` → 直接创建公开 GitHub Release（资产 SHA256 由 GitHub 提供） |
 | `.github/workflows/publish-docker-image.yml` | `v*` tag push / 手动 | 一次性定位同一 `ci` run → 下载 OCI archive → 校验双架构 index → `skopeo copy --all` 推送 GHCR |
 | `.github/workflows/deploy-docs.yml` | Push (`docs-site/**`) / 手动 | 构建 VitePress 文档并部署至 GitHub Pages |
 
@@ -65,6 +65,7 @@ go-check ──┘
 发布规则：
 
 - **手动版本**：任意合法 Docker tag（以字母/数字/`_` 开头，仅含字母、数字、`.`、`_`、`-`，最长 128）；自动触发仅 `v*`，也仅这类 tag 自动发布。手动发布必须同时填写已成功 `ci` run 的 `ci_run_id`。
+- **Release 资产校验**：Release 只上传五个平台压缩包，不再生成汇总的 `SHA256SUMS.txt`；每个资产的 SHA256 由 GitHub 在 API 的 `digest` 字段提供。发布前的完整性由 CI artifact 内的 `build-metadata.json`（二进制 SHA256、run id、完整 commit）约束。
 - **GitHub Release**：默认直接发布，不经过 draft；自动与手动默认都是正式 Release，tag 含 `-`（如 `v0.0.1-beta31`）也不会自动标记 pre-release，只有手动勾选 `prerelease` 才标记。已存在 Release 时直接失败，不覆盖或改附件。
 - **GHCR**：`also_latest` 默认勾选。版本 tag 不可覆盖（已存在则失败）；`latest` 是滚动标签，显式勾选时允许覆盖。版本 tag 的查询通过 GHCR Registry manifest 状态区分 `200`/`404`，其他状态一律失败。
 - **并发防错**：在下载与创建 Release/推送镜像前重新检查已存在状态，避免同时启动的另一发布抢先创建。
