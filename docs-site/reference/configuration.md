@@ -17,7 +17,7 @@
 | `BOHRIUM_USER_AGENT` | Chrome 136 Windows UA | 自定义出站 Chrome User-Agent |
 | `BOHRIUM_PROXY` | 空 | 可选 HTTP/HTTPS 出站代理（自动回退读取 `HTTPS_PROXY`/`HTTP_PROXY`） |
 | `BOHRIUM_RECON_DIR` | `recon/bohrium-web` | 本地 Recon 基线保存目录（容器内为 `/data/recon/bohrium-web`） |
-| `BOHRIUM_DESKTOP_VERSION` | `0.11.0` | 桌面兼容版本；仅接受内置注册表中已核验的档案，未核验值打印告警并回退默认版本 |
+| `BOHRIUM_DESKTOP_VERSION` | `0.11.7` | 桌面兼容版本；仅接受内置注册表中已核验的档案，未核验值打印告警并回退默认版本 |
 | `BOHRIUM_GATEWAY_ENABLED` | `true` | 是否开启 OpenAI 兼容 `/v1/*` API 网关 |
 | `BOHRIUM_API_KEYS` | 首次启动自动生成 `sk-brm-...` | 逗号分隔的 OpenAI 网关 API Key 列表 |
 | `BOHRIUM_GATEWAY_DEFAULT_MODEL` | `dspro-high` | 请求未指定 `model` 时的默认模型 |
@@ -78,7 +78,7 @@
   "adminPassword": "change-me-strong-password",
   "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
   "proxyUrl": "",
-  "desktopVersion": "0.11.0",
+  "desktopVersion": "0.11.7",
   "schedule": {
     "enabled": true,
     "timeHHMM": "08:15",
@@ -95,7 +95,7 @@
 
 ## 桌面客户端兼容版本（`desktopVersion`）
 
-`desktopVersion` 决定本服务复现哪一个桌面客户端版本的请求面；模型目录 tag、`x-scix-runtime`、`x-scix-execution`、检索与计费路径、镜像写入路径与 OTLP 资源属性均由该档案推导。可选集合来自内置注册表 `internal/desktopcompat/data/profiles.json`，只有 `status` 为 `verified` 的档案可以选中，默认版本为 `0.11.0`。
+`desktopVersion` 决定本服务复现哪一个桌面客户端版本的请求面；模型目录 tag、`x-scix-runtime`、`x-scix-execution`、检索与计费路径、镜像写入路径与 OTLP 资源属性均由该档案推导。可选集合来自内置注册表 `internal/desktopcompat/data/profiles.json`，只有 `status` 为 `verified` 的档案可以选中，默认版本为 `0.11.7`。
 
 切换方式：在控制台「定时与设置 → 桌面客户端兼容版本」选择后点击「保存并热生效」，或调用：
 

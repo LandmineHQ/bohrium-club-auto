@@ -51,7 +51,7 @@ type SciXExecOptions struct {
 	ModelID          string
 }
 
-// SciXExecutionPayload mirrors the exact JSON schema sent in the x-scix-execution header by scix.exe v0.10.25–v0.11.0.
+// SciXExecutionPayload mirrors the exact JSON schema sent in the x-scix-execution header by scix.exe v0.10.25–v0.11.7.
 type SciXExecutionPayload struct {
 	Version            int    `json:"version"`
 	Scenario           string `json:"scenario"`

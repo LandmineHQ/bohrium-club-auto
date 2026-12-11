@@ -125,7 +125,7 @@ func SciMasterSystemPrompt() string {
 }
 
 // DesktopClientTools returns a deep-cloned slice of all 16 Bohrium desktop client built-in OpenAI function tools
-// matching scix v0.10.25 (cordis.yml / brain.mjs).
+// matching the verified Bohrium desktop client.
 func DesktopClientTools() ([]map[string]any, error) {
 	if err := ensureLoaded(); err != nil {
 		return nil, err

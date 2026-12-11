@@ -40,6 +40,13 @@ func TestEmbeddedCorpusAndPapers(t *testing.T) {
 	if !strings.HasPrefix(sciPrompt, "You are SciMaster,") || len(sciPrompt) < 500 {
 		t.Fatalf("expected authentic SciMaster system prompt, got len=%d prefix=%q", len(sciPrompt), sciPrompt[:min(40, len(sciPrompt))])
 	}
+	// The persona's academic-tone section is the verified desktop client's Chinese
+	// wording; an English rewrite means the prompt set drifted from the client.
+	for _, want := range []string{"资深课题负责人（PI）水准的学术语体", "# Academic tone", "# Claim strength"} {
+		if !strings.Contains(sciPrompt, want) {
+			t.Fatalf("SciMaster system prompt missing %q", want)
+		}
+	}
 	desktopTools, err := DesktopClientTools()
 	if err != nil || len(desktopTools) != 16 {
 		t.Fatalf("DesktopClientTools(): err=%v len=%d (expected 16)", err, len(desktopTools))
@@ -62,6 +69,13 @@ func TestEmbeddedCorpusAndPapers(t *testing.T) {
 		delete(wantTools, name)
 		if fn["strict"] != false {
 			t.Fatalf("desktop tool %s expected strict=false, got %v", name, fn["strict"])
+		}
+		// Skipping a question is an answer of its own: the description must not
+		// let a model read it as consent to proceed.
+		if name == "ask_user_question" {
+			if desc, _ := fn["description"].(string); !strings.Contains(desc, "do not treat the skip as permission") {
+				t.Fatalf("ask_user_question description lost the skip wording: %q", desc)
+			}
 		}
 		params, _ := fn["parameters"].(map[string]any)
 		if params["type"] != "object" {

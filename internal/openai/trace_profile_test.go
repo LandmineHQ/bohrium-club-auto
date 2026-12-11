@@ -11,7 +11,7 @@ import (
 // TestToolSpanKeepsRunProfileIdentity pins the run-level identity decision: a tool
 // span must use the profile captured for the run, even when the selected desktop
 // version changes between the LLM span and the tool span. Without this, one run
-// could report service.version 0.11.0 and scix.app.build 0.10.26.
+// could report service.version 0.11.7 and scix.app.build 0.10.26.
 func TestToolSpanKeepsRunProfileIdentity(t *testing.T) {
 	t.Setenv("BOHRIUM_DATA_DIR", t.TempDir())
 	cfgMgr, err := config.Load()
@@ -22,12 +22,12 @@ func TestToolSpanKeepsRunProfileIdentity(t *testing.T) {
 
 	// A later switch must not affect spans already attributed to the run.
 	if _, err := cfgMgr.Update(func(c *config.Config) error {
-		c.DesktopVersion = "0.11.0"
+		c.DesktopVersion = "0.11.7"
 		return nil
 	}); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if got := (&photonTracker{cfg: cfgMgr}).activeDesktopProfile().Version; got != "0.11.0" {
+	if got := (&photonTracker{cfg: cfgMgr}).activeDesktopProfile().Version; got != "0.11.7" {
 		t.Fatalf("tracker profile = %q, want the switched version", got)
 	}
 
@@ -72,7 +72,7 @@ func TestTraceResourceAttrsFollowDesktopProfile(t *testing.T) {
 		}
 	}
 
-	assertIdentity("0.11.0")
+	assertIdentity("0.11.7")
 
 	if _, err := cfgMgr.Update(func(c *config.Config) error {
 		c.DesktopVersion = "0.10.26"
@@ -83,10 +83,10 @@ func TestTraceResourceAttrsFollowDesktopProfile(t *testing.T) {
 	assertIdentity("0.10.26")
 
 	if _, err := cfgMgr.Update(func(c *config.Config) error {
-		c.DesktopVersion = "0.11.0"
+		c.DesktopVersion = "0.11.7"
 		return nil
 	}); err != nil {
 		t.Fatalf("Update back: %v", err)
 	}
-	assertIdentity("0.11.0")
+	assertIdentity("0.11.7")
 }

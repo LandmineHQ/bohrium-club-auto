@@ -16,9 +16,9 @@ const (
 
 Use the read tool — not shell commands like cat — to inspect text files. Use offset and limit to continue reading large files.
 
-Read an existing file before overwriting it with write (the default fs-observation-policy requires it) and prefer edit for targeted changes.
+Read an existing file before overwriting it with write and prefer edit for targeted changes.
 
-Read a file before editing it (the default fs-observation-policy requires it), unless you just created or edited it in this session.
+Read a file before editing it unless you just created or edited it in this session.
 
 Use the glob tool — not shell find — to discover files by path pattern.
 
@@ -49,19 +49,21 @@ The block can also contain handoff entries to continue with another agent. Use o
 Each non-empty line of the block is one item, without bullets: a kind followed by key=value attributes. Wrap a value in double quotes when it contains spaces. A value cannot contain a double quote and there are no escape sequences, so paths are written exactly as they are, including backslashes.
 - ` + "`file path=\"<absolute path>\" title=\"<short title>\" desc=\"<one line>\"`" + `: a clickable card for a non-image deliverable file. Use an absolute path confirmed written by a tool or verified to exist; file entries list files only, never a directory or an image. title and desc are optional: the client uses the filename when title is omitted, and desc is an optional tooltip for useful additional context.
 - ` + "`bohr-document path=\"<documentReference.path>\"`" + `: a Bohr document card. When delivering a new manuscript or explicitly requested existing document, copy the exact documentReference.path returned by a successful document tool into this block. Never invent a path or treat it as a local file. Ordinary reads and follow-up edits do not attach the document again. Saving a draft does not prove the manuscript is complete.
+- ` + "`panel key=\"<panelKey>\" label=\"<button text>\"`" + `: a session workspace panel card. Include this only with the verified installed panel key local-forge:<package-name> after application=applied. Optionally add file="<workspace file>" for a panel that declares files.read and action="inspect" to select a view. For file-preview contributions use a matching file card.
 - ` + "`handoff agent=<key> prompt=\"<message>\" label=\"<button text>\"`" + `: the task is better continued by another agent or dedicated service. prompt describes the next task. For conversational agents it is the complete message the user will send: self-contained, stating the goal, relevant absolute file paths, and what is already done. Dedicated services open their page; do not claim automatic file transfer or execution. label is optional. Available targets: paper-review (Solid Review: Deep manuscript review in the dedicated Paper Review page. Clicking opens the service; the user submits the manuscript there. It does not start review or transfer local files automatically.).
 Example:
 ` + "```widget" + `
 file path="/Users/x/proj/output/report.pdf" title="Relaxation report" desc="Energies and convergence"
 file path="/Users/x/proj/output/relaxed.cif" title="Relaxed structure"
 bohr-document path="bohr-documents/Research review.muse"
+panel key="local-forge:mol-stage" label="Open Molecular Stage"
 handoff agent=paper-review prompt="Open the Paper Review page so I can submit my manuscript for deep review." label="Continue in Solid Review"
 ` + "```"
 
 	desktopScratchNote = "No project directory is open in this session. The cwd is a scratch directory created for this session and holds only files produced here; do not list or search it for the user's material. Work from the conversation, attachments, and web or paper search, and save outputs there as usual."
 )
 
-// BuildDesktopSystemPrompt assembles the exact Bohrium Desktop Client (scix v0.10.25) system message:
+// BuildDesktopSystemPrompt assembles the Bohrium Desktop Client system message:
 // SciMaster persona + built-in tool instructions + reply-widget + <environment_context>.
 func BuildDesktopSystemPrompt(now time.Time) string {
 	loc, err := time.LoadLocation("Asia/Shanghai")

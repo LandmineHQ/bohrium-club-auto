@@ -194,6 +194,7 @@ jobs:
           1. Run ./bohrium-club-auto (or bohrium-club-auto.exe on Windows).
           2. Set BOHRIUM_ADMIN_PASSWORD env or check first-boot generated password in console / data/config.json.
           3. Open http://127.0.0.1:8788/ in your browser.
+          4. Keep the VERSION file beside the binary so the console reports the release tag; without it the console shows the ci build label.
           EOF
 
       - name: Check binary (size + version)
@@ -240,6 +241,14 @@ jobs:
           GOARCH_VALUE: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
+          # The release tag the published artifacts report at runtime. It must be a
+          # valid tag, because publish workflows reject an artifact whose
+          # release_version differs from the tag being released.
+          RELEASE_VERSION=$(head -n 1 VERSION | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          if [[ ! "${RELEASE_VERSION}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::invalid VERSION file value '${RELEASE_VERSION}'" >&2
+            exit 1
+          fi
           if command -v sha256sum >/dev/null 2>&1; then
             BINARY_SHA256=$(sha256sum "${{ matrix.binary }}" | cut -d' ' -f1)
           else
@@ -254,6 +263,7 @@ jobs:
             "goarch": "${GOARCH_VALUE}",
             "goos": "${GOOS_VALUE}",
             "platform": "${PLATFORM}",
+            "release_version": "${RELEASE_VERSION}",
             "run_id": "${GITHUB_RUN_ID}",
             "run_attempt": "${GITHUB_RUN_ATTEMPT}",
             "version": "${APP_VERSION}",
@@ -281,6 +291,7 @@ jobs:
             echo "### Binary: ${{ matrix.name }}"
             echo ""
             echo "- version: \`${APP_VERSION}\`"
+            echo "- release version: \`$(head -n 1 VERSION | tr -d '\r')\`"
             echo "- commit: \`${GITHUB_SHA}\`"
             echo "- artifact: \`${{ matrix.artifact }}\`"
             echo "- size: $(du -h "${{ matrix.binary }}" | cut -f1)"
@@ -296,6 +307,18 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Read release VERSION
+        id: release-meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELEASE_VERSION=$(head -n 1 VERSION | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          if [[ ! "${RELEASE_VERSION}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::invalid VERSION file value '${RELEASE_VERSION}'" >&2
+            exit 1
+          fi
+          echo "release_version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Download linux x64 binary
         uses: actions/download-artifact@v4
@@ -313,6 +336,7 @@ jobs:
         shell: bash
         env:
           WEB_DIST_SHA256: ${{ needs.web-build.outputs.web_dist_sha256 }}
+          RELEASE_VERSION: ${{ steps.release-meta.outputs.release_version }}
         run: |
           set -euo pipefail
           for platform in linux-x64 linux-arm64; do
@@ -333,10 +357,12 @@ jobs:
               --arg run_id "${GITHUB_RUN_ID}" \
               --arg web_dist_sha256 "${WEB_DIST_SHA256}" \
               --arg platform "${platform}" \
+              --arg release_version "${RELEASE_VERSION}" \
               '.commit == $commit
                and .run_id == $run_id
                and .web_dist_sha256 == $web_dist_sha256
-               and .platform == $platform' "${metadata}" >/dev/null
+               and .platform == $platform
+               and .release_version == $release_version' "${metadata}" >/dev/null
           done
 
       - name: Set up QEMU
@@ -358,7 +384,7 @@ jobs:
           outputs: type=oci,dest=dist/docker/bohrium-club-auto.oci.tar
           provenance: false
           build-args: |
-            APP_VERSION=${{ env.APP_VERSION }}
+            APP_VERSION=${{ steps.release-meta.outputs.release_version }}
 
       - name: Check OCI index platforms
         shell: bash
@@ -377,6 +403,8 @@ jobs:
 
       - name: Run container + HTTP smoke
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.release-meta.outputs.release_version }}
         run: |
           set -euo pipefail
           docker run -d --name bohrium-club-auto-ci -p 8788:8788 bohrium-club-auto:ci
@@ -392,6 +420,9 @@ jobs:
 
           curl -fsS http://127.0.0.1:8788/healthz | grep -q '"ok":true'
           curl -fsS http://127.0.0.1:8788/healthz | grep -q 'Chrome/'
+          # The image ships VERSION beside the binary, so the console and /healthz
+          # report the release tag instead of the ci build label.
+          curl -fsS http://127.0.0.1:8788/healthz | grep -Fq "\"version\":\"${RELEASE_VERSION}\""
           curl -fsS http://127.0.0.1:8788/ | grep -q '<div id="root">'
           curl -fsS http://127.0.0.1:8788/ | grep -q '/assets/'
 
@@ -405,6 +436,7 @@ jobs:
         shell: bash
         env:
           WEB_DIST_SHA256: ${{ needs.web-build.outputs.web_dist_sha256 }}
+          RELEASE_VERSION: ${{ steps.release-meta.outputs.release_version }}
         run: |
           set -euo pipefail
           SIZE=$(docker image inspect bohrium-club-auto:ci -f '{{.Size}}')
@@ -416,6 +448,7 @@ jobs:
             "image_archive_sha256": "${DIGEST}",
             "image_size": ${SIZE},
             "platforms": ["linux/amd64", "linux/arm64"],
+            "release_version": "${RELEASE_VERSION}",
             "run_attempt": "${GITHUB_RUN_ATTEMPT}",
             "run_id": "${GITHUB_RUN_ID}",
             "version": "${APP_VERSION}",

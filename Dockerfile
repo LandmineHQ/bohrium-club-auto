@@ -26,6 +26,9 @@ RUN apk add --no-cache ca-certificates tzdata \
  && mkdir -p /data \
  && chown -R bohrium:bohrium /data
 
+# The binary reports the release tag read from VERSION beside its own executable,
+# so the image shows the published version rather than the ci build label.
+COPY VERSION /usr/local/bin/VERSION
 COPY dist/linux-x64/bohrium-club-auto /tmp/bohrium-club-auto-amd64
 COPY dist/linux-arm64/bohrium-club-auto /tmp/bohrium-club-auto-arm64
 
@@ -36,6 +39,7 @@ RUN case "${TARGETARCH}" in \
     esac \
  && rm -f /tmp/bohrium-club-auto-amd64 /tmp/bohrium-club-auto-arm64 \
  && chmod 0755 /usr/local/bin/bohrium-club-auto \
+ && chmod 0644 /usr/local/bin/VERSION \
  && /usr/local/bin/bohrium-club-auto version
 
 USER bohrium

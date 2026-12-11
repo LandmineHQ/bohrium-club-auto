@@ -3,7 +3,7 @@
   "port": 8788,
   "dataDir": "data",
   "reconDir": "recon/bohrium-web",
-  "desktopVersion": "0.11.0",
+  "desktopVersion": "0.11.7",
   "adminPassword": "change-me-strong-password",
   "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
   "proxyUrl": "",

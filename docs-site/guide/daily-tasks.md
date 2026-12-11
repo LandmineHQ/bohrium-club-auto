@@ -21,7 +21,7 @@
 ### 2. 体验玻尔科学空间「客户端」（`bohrium_science_space_client`）
 
 1. 从内嵌的 330 条科学空间题库随机抽取一条科研问题；
-2. 严格使用 Bohrium 桌面客户端（`scix` v0.10.25）原生非浏览器传输层（`x-scix-runtime: scix_local`，无 Chrome UA / `Sec-CH-UA`）：先请求 `/models?tag=shrimp-brain-v2` 与 `POST /billing/preflight`（共享同一 W3C `traceparent`）；
+2. 严格使用 Bohrium 桌面客户端原生非浏览器传输层（`x-scix-runtime: scix_local`，无 Chrome UA / `Sec-CH-UA`）：先请求 `/models?tag=shrimp-brain-v2` 与 `POST /billing/preflight`（共享同一 W3C `traceparent`）；
 3. 构造与桌面客户端完全一致的 `POST /scix/llm/chat/completions` 请求体（含完整 `SciMaster` 系统提示词、16 项内置桌面工具 `tools` 且 `strict: false`、`<environment_context>`、`stream: true` 及每账号独立 `storeId` 的 `x-scix-execution`）；
 4. 收到上游受理响应后等待极短间隔（`cancelAfterMs`）即**立即取消 HTTP SSE 流**（与桌面端 `AbortController.abort()` 一致，最小化光子消耗），随后向 `POST https://sb-cloud.dp.tech/api/v1/query-events` 上报 `task_key: "bohrium_science_space_client"`（与 `scix.exe` 内置逻辑一致）。
 

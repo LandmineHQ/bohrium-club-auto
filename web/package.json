@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --noEmit",
-    "test": "node --experimental-strip-types --test src/components/auth/wechatLoginSession.test.ts src/components/auth/officialLoginUrl.test.ts src/lib/accountLoadState.test.ts",
+    "test": "node --experimental-strip-types --test src/components/auth/wechatLoginSession.test.ts src/components/auth/officialLoginUrl.test.ts src/lib/accountLoadState.test.ts src/lib/versionDisplay.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {

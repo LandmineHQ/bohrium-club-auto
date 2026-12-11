@@ -8,21 +8,21 @@ import (
 
 func TestEmbeddedRegistryLoads(t *testing.T) {
 	profiles := AllProfiles()
-	if len(profiles) < 2 {
-		t.Fatalf("expected at least two registered profiles, got %d", len(profiles))
+	if len(profiles) < 3 {
+		t.Fatalf("expected at least three registered profiles, got %d", len(profiles))
 	}
-	if got := DefaultVersion(); got != "0.11.0" {
-		t.Fatalf("DefaultVersion() = %q, want 0.11.0", got)
+	if got := DefaultVersion(); got != "0.11.7" {
+		t.Fatalf("DefaultVersion() = %q, want 0.11.7", got)
 	}
-	if got := DefaultProfile().Version; got != "0.11.0" {
-		t.Fatalf("DefaultProfile().Version = %q, want 0.11.0", got)
+	if got := DefaultProfile().Version; got != "0.11.7" {
+		t.Fatalf("DefaultProfile().Version = %q, want 0.11.7", got)
 	}
 }
 
 func TestSelectableProfilesDescending(t *testing.T) {
 	selectable := SelectableProfiles()
-	if len(selectable) < 2 {
-		t.Fatalf("expected at least two selectable profiles, got %d", len(selectable))
+	if len(selectable) < 3 {
+		t.Fatalf("expected at least three selectable profiles, got %d", len(selectable))
 	}
 	for i := 1; i < len(selectable); i++ {
 		if CompareVersions(selectable[i-1].Version, selectable[i].Version) <= 0 {
@@ -30,8 +30,8 @@ func TestSelectableProfilesDescending(t *testing.T) {
 				selectable[i-1].Version, selectable[i].Version)
 		}
 	}
-	if selectable[0].Version != "0.11.0" || selectable[1].Version != "0.10.26" {
-		t.Fatalf("unexpected selectable order: %v, %v", selectable[0].Version, selectable[1].Version)
+	if selectable[0].Version != "0.11.7" || selectable[1].Version != "0.11.0" || selectable[2].Version != "0.10.26" {
+		t.Fatalf("unexpected selectable order: %v, %v, %v", selectable[0].Version, selectable[1].Version, selectable[2].Version)
 	}
 	for _, p := range selectable {
 		if p.Status != StatusVerified {
@@ -52,15 +52,22 @@ func TestUnverifiedVersionsAreNeverSelectable(t *testing.T) {
 			t.Fatalf("ResolveOrDefault(%q) = %q, want default %q", version, got, DefaultVersion())
 		}
 	}
-	if !IsSelectable("0.10.26") || !IsSelectable("0.11.0") {
+	if !IsSelectable("0.10.26") || !IsSelectable("0.11.0") || !IsSelectable("0.11.7") {
 		t.Fatal("verified profiles must be selectable")
 	}
 }
 
 func TestPreviousSelectable(t *testing.T) {
-	prev, ok := PreviousSelectable("0.11.0")
+	prev, ok := PreviousSelectable("0.11.7")
 	if !ok {
 		t.Fatal("expected a previous selectable profile")
+	}
+	if prev.Version != "0.11.0" {
+		t.Fatalf("PreviousSelectable(0.11.7) = %q, want 0.11.0", prev.Version)
+	}
+	prev, ok = PreviousSelectable("0.11.0")
+	if !ok {
+		t.Fatal("expected a previous selectable profile for 0.11.0")
 	}
 	if prev.Version != "0.10.26" {
 		t.Fatalf("PreviousSelectable(0.11.0) = %q, want 0.10.26", prev.Version)
@@ -122,43 +129,47 @@ func TestParseSemVer(t *testing.T) {
 // surface. If this ever fails, the new profile genuinely needs its own protocol
 // overrides and the caller should treat it as a contract change.
 func TestVerifiedProfilesShareOneProtocol(t *testing.T) {
-	from, ok := ResolveVerified("0.10.26")
-	if !ok {
-		t.Fatal("0.10.26 must be verified")
-	}
-	to, ok := ResolveVerified("0.11.0")
-	if !ok {
-		t.Fatal("0.11.0 must be verified")
-	}
-	diffs := DiffProfiles(from, to)
-	want := map[string]bool{
-		"version":                  true,
-		"telemetry.serviceVersion": true,
-		"telemetry.appVersion":     true,
-		"telemetry.appBuild":       true,
-	}
-	if len(diffs) != len(want) {
-		t.Fatalf("expected only build-identity differences, got %d: %+v", len(diffs), diffs)
-	}
-	for _, d := range diffs {
-		if !want[d.Path] {
-			t.Fatalf("unexpected protocol difference at %q: %q -> %q", d.Path, d.From, d.To)
+	for _, pair := range [][2]string{{"0.10.26", "0.11.0"}, {"0.11.0", "0.11.7"}} {
+		from, ok := ResolveVerified(pair[0])
+		if !ok {
+			t.Fatalf("%s must be verified", pair[0])
 		}
-		delete(want, d.Path)
-	}
-	if len(want) != 0 {
-		t.Fatalf("missing expected differences: %v", want)
+		to, ok := ResolveVerified(pair[1])
+		if !ok {
+			t.Fatalf("%s must be verified", pair[1])
+		}
+		diffs := DiffProfiles(from, to)
+		want := map[string]bool{
+			"version":                  true,
+			"telemetry.serviceVersion": true,
+			"telemetry.appVersion":     true,
+			"telemetry.appBuild":       true,
+		}
+		if len(diffs) != len(want) {
+			t.Fatalf("%s -> %s: expected only build-identity differences, got %d: %+v", pair[0], pair[1], len(diffs), diffs)
+		}
+		for _, d := range diffs {
+			if !want[d.Path] {
+				t.Fatalf("%s -> %s: unexpected protocol difference at %q: %q -> %q", pair[0], pair[1], d.Path, d.From, d.To)
+			}
+			delete(want, d.Path)
+		}
+		if len(want) != 0 {
+			t.Fatalf("%s -> %s: missing expected differences: %v", pair[0], pair[1], want)
+		}
 	}
 }
 
 func TestDiffProfilesVersionFieldsCarryBuildIdentity(t *testing.T) {
-	from := ResolveOrDefault("0.10.26")
-	to := ResolveOrDefault("0.11.0")
-	for _, d := range DiffProfiles(from, to) {
-		switch d.Path {
-		case "telemetry.serviceVersion", "telemetry.appVersion", "telemetry.appBuild":
-			if d.From != "0.10.26" || d.To != "0.11.0" {
-				t.Fatalf("%s = %q -> %q, want 0.10.26 -> 0.11.0", d.Path, d.From, d.To)
+	for _, pair := range [][2]string{{"0.10.26", "0.11.0"}, {"0.11.0", "0.11.7"}} {
+		from := ResolveOrDefault(pair[0])
+		to := ResolveOrDefault(pair[1])
+		for _, d := range DiffProfiles(from, to) {
+			switch d.Path {
+			case "telemetry.serviceVersion", "telemetry.appVersion", "telemetry.appBuild":
+				if d.From != pair[0] || d.To != pair[1] {
+					t.Fatalf("%s = %q -> %q, want %s -> %s", d.Path, d.From, d.To, pair[0], pair[1])
+				}
 			}
 		}
 	}
@@ -199,7 +210,7 @@ func TestPipelineUsesProfileValues(t *testing.T) {
 	updater := prof.UpdaterURL("https://www.test")
 	for _, want := range []string{
 		"https://www.test/api/scix/updater/prod/latest.json?",
-		"current_version=0.11.0",
+		"current_version=0.11.7",
 		"target=windows",
 		"arch=x86_64",
 	} {
@@ -226,8 +237,8 @@ func TestOTLPResourceAttrs(t *testing.T) {
 			t.Fatalf("attribute %d = %q, want %q", i, attrs[i].Key, want)
 		}
 	}
-	if attrs[1].Value != "0.11.0" || attrs[3].Value != "0.11.0" || attrs[4].Value != "0.11.0" {
-		t.Fatalf("version attributes = %q/%q/%q, want 0.11.0", attrs[1].Value, attrs[3].Value, attrs[4].Value)
+	if attrs[1].Value != "0.11.7" || attrs[3].Value != "0.11.7" || attrs[4].Value != "0.11.7" {
+		t.Fatalf("version attributes = %q/%q/%q, want 0.11.7", attrs[1].Value, attrs[3].Value, attrs[4].Value)
 	}
 	name, version := prof.OTLPScope()
 	if name != "scix.agent_trace" || version != "1" {

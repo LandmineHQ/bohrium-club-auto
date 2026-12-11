@@ -102,7 +102,7 @@ func TestDesktopVersionSettingsExposeSelectableProfiles(t *testing.T) {
 		flag, _ := entry["selectable"].(bool)
 		selectable[version] = flag
 	}
-	for _, want := range []string{"0.11.0", "0.10.26"} {
+	for _, want := range []string{"0.11.7", "0.11.0", "0.10.26"} {
 		if !selectable[want] {
 			t.Fatalf("%s must be selectable, got %v", want, selectable)
 		}

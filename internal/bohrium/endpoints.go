@@ -45,7 +45,7 @@ const (
 	// and are kept for callers that need a compile-time value; runtime request
 	// builders read the active profile so a selected version is honoured.
 	// TestEndpointConstantsMatchDefaultProfile enforces the mirror.
-	SciXClientVersion   = "0.11.0"
+	SciXClientVersion   = "0.11.7"
 	SciXExecutionHeader = "x-scix-execution"
 	SciXRuntimeHeader   = "x-scix-runtime"
 	SciXRuntimeValue    = "scix_local"

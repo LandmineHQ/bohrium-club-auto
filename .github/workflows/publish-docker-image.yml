@@ -122,6 +122,7 @@ jobs:
         env:
           HEAD_SHA: ${{ steps.ci.outputs.head_sha }}
           RUN_ID: ${{ steps.ci.outputs.run_id }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
           ARCHIVE=dist/docker/bohrium-club-auto.oci.tar
@@ -131,13 +132,25 @@ jobs:
           EXPECTED_SHA=$(jq -r .image_archive_sha256 "${METADATA}")
           ACTUAL_SHA=$(sha256sum "${ARCHIVE}" | cut -d' ' -f1)
           test "${EXPECTED_SHA}" = "${ACTUAL_SHA}"
+          # The image reports the release tag it was built for; a tag that does not
+          # match main's VERSION file is refused rather than published under a
+          # version the running image would never display.
+          if [[ "${VERSION}" != "latest" ]]; then
+            META_RELEASE_VERSION=$(jq -r '.release_version // ""' "${METADATA}")
+            if [[ "${META_RELEASE_VERSION}" != "${VERSION}" ]]; then
+              echo "::error::OCI archive release_version '${META_RELEASE_VERSION}' does not match tag '${VERSION}'; update the root VERSION file on main and let ci succeed before tagging" >&2
+              exit 1
+            fi
+          fi
           jq -e \
             --arg commit "${HEAD_SHA}" \
             --arg run_id "${RUN_ID}" \
+            --arg release_version "${VERSION}" \
             '.commit == $commit
              and .run_id == $run_id
              and .platforms == ["linux/amd64", "linux/arm64"]
-             and (.web_dist_sha256 | test("^[0-9a-f]{64}$"))' \
+             and (.web_dist_sha256 | test("^[0-9a-f]{64}$"))
+             and ($release_version == "latest" or .release_version == $release_version)' \
             "${METADATA}" >/dev/null
           INDEX=$(skopeo inspect --raw "oci-archive:${ARCHIVE}" \
             | jq -r '(.manifests | length) as $n | (.manifests | map(select(.platform.os == "linux") | .platform.architecture) | sort) as $a | "\($n) \($a | join(" "))"')

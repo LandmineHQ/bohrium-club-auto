@@ -146,6 +146,7 @@ jobs:
         env:
           HEAD_SHA: ${{ steps.ci.outputs.head_sha }}
           RUN_ID: ${{ steps.ci.outputs.run_id }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
           PLATFORMS=(windows-x64 linux-x64 linux-arm64 darwin-x64 darwin-arm64)
@@ -157,15 +158,25 @@ jobs:
             test -f "${dir}/${binary}"
             test -f "${dir}/build-metadata.json"
             test -f "${dir}/RUN-README.txt"
+            # The artifact reports the release tag it was built for, so a tag that
+            # does not match main's VERSION file is refused instead of published
+            # under a version the binary would never display.
+            META_RELEASE_VERSION=$(jq -r '.release_version // ""' "${dir}/build-metadata.json")
+            if [[ "${META_RELEASE_VERSION}" != "${VERSION}" ]]; then
+              echo "::error::artifact release_version '${META_RELEASE_VERSION}' does not match release tag '${VERSION}'; update the root VERSION file on main and let ci succeed before tagging" >&2
+              exit 1
+            fi
             jq -e \
               --arg commit "${HEAD_SHA}" \
               --arg run_id "${RUN_ID}" \
               --arg platform "${platform}" \
               --arg version "ci-${HEAD_SHA}" \
+              --arg release_version "${VERSION}" \
               '.commit == $commit
                and .run_id == $run_id
                and .platform == $platform
                and .version == $version
+               and .release_version == $release_version
                and (.web_dist_sha256 | test("^[0-9a-f]{64}$"))' \
               "${dir}/build-metadata.json" >/dev/null
             EXPECTED_SHA=$(jq -r .binary_sha256 "${dir}/build-metadata.json")
@@ -175,16 +186,24 @@ jobs:
 
       - name: Package release assets
         shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p assets
+          # The published tag is shipped as VERSION beside each binary: the program
+          # reads it at startup, so an extracted archive or the runtime image shows
+          # the release tag rather than the ci build label it was compiled with.
+          for platform in windows-x64 linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+            printf '%s\n' "${VERSION}" > "dist/bohrium-club-auto-${platform}/VERSION"
+          done
           cd dist/bohrium-club-auto-windows-x64
-          zip -9 ../../assets/bohrium-club-auto-windows-x64.zip bohrium-club-auto.exe RUN-README.txt
+          zip -9 ../../assets/bohrium-club-auto-windows-x64.zip bohrium-club-auto.exe VERSION RUN-README.txt
           cd ../..
           for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
             chmod +x "dist/bohrium-club-auto-${platform}/bohrium-club-auto"
             tar -C "dist/bohrium-club-auto-${platform}" -czf "assets/bohrium-club-auto-${platform}.tar.gz" \
-              bohrium-club-auto RUN-README.txt
+              bohrium-club-auto VERSION RUN-README.txt
           done
           # No aggregate checksum file: GitHub publishes a sha256 digest for every
           # release asset. The per-binary hashes in build-metadata.json still bind

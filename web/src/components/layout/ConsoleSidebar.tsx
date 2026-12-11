@@ -6,6 +6,7 @@ import {
   sidebarAccountDetail,
   sidebarAccountHeadline,
 } from "@/lib/accountLoadState"
+import { formatSidebarVersion, rawSidebarVersion } from "@/lib/versionDisplay"
 import type { AccountOverviewSummary, ConsoleTab } from "@/types/console"
 
 interface ConsoleSidebarProps {
@@ -73,12 +74,16 @@ export function ConsoleSidebar({
 
   return (
     <aside className="flex w-full flex-col border-b bg-card md:w-60 md:shrink-0 md:border-b-0 md:border-r md:sticky md:top-0 md:h-screen">
-      <div className="flex items-center justify-between border-b px-4 py-3.5">
-        <div className="flex items-center gap-2.5">
-          <span className="h-2.5 w-2.5 rounded-xs bg-foreground" aria-hidden="true" />
+      <div className="flex items-center justify-between gap-2 border-b px-4 py-3.5">
+        <div className="flex shrink-0 items-center gap-2.5">
+          <span className="h-2.5 w-2.5 shrink-0 rounded-xs bg-foreground" aria-hidden="true" />
           <span className="text-sm font-semibold tracking-tight">Bohrium Auto</span>
         </div>
-        <Badge variant="mono">{version || "dev"}</Badge>
+        {/* A release tag fits the rail; a bare ci build label is shortened and keeps
+            its full value in the tooltip, so the badge never widens the sidebar. */}
+        <Badge variant="mono" className="min-w-0 max-w-[120px]" title={rawSidebarVersion(version)}>
+          <span className="truncate">{formatSidebarVersion(version)}</span>
+        </Badge>
       </div>
 
       <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-4" aria-label="主导航">

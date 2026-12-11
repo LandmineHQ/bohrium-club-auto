@@ -144,7 +144,7 @@ docs-site/               VitePress 文档工程
 | `BOHRIUM_SCHEDULE_TIME` | `08:15` | 每日起始基准时间（`HH:MM`） |
 | `BOHRIUM_SCHEDULE_TZ` | `Asia/Shanghai` | 调度时区 |
 | `BOHRIUM_PROXY` | 空 | 可选出站代理 |
-| `BOHRIUM_DESKTOP_VERSION` | `0.11.0` | 桌面兼容版本；仅接受已核验档案，未核验值告警后回退默认版本 |
+| `BOHRIUM_DESKTOP_VERSION` | `0.11.7` | 桌面兼容版本；仅接受已核验档案，未核验值告警后回退默认版本 |
 | `BOHRIUM_GATEWAY_ENABLED` | `true` | 是否开启 `/v1/*` 网关 |
 | `BOHRIUM_API_KEYS` | 自动生成 | 逗号分隔的 `/v1/*` API Key |
 | `BOHRIUM_GATEWAY_DEFAULT_MODEL` | `dspro-high` | 默认模型 |

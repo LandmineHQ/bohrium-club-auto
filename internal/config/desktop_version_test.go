@@ -23,8 +23,8 @@ func TestDefaultDesktopVersionIsVerifiedDefault(t *testing.T) {
 	if m.DesktopVersionFromEnv() {
 		t.Fatal("DesktopVersionFromEnv() = true without BOHRIUM_DESKTOP_VERSION")
 	}
-	if got := m.Get().EffectiveDesktopVersion(); got != "0.11.0" {
-		t.Fatalf("EffectiveDesktopVersion() = %q, want 0.11.0", got)
+	if got := m.Get().EffectiveDesktopVersion(); got != "0.11.7" {
+		t.Fatalf("EffectiveDesktopVersion() = %q, want 0.11.7", got)
 	}
 }
 

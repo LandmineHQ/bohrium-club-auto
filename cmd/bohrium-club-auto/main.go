@@ -27,6 +27,9 @@ import (
 )
 
 // Version is overridden at build time via -ldflags "-X main.Version=...".
+// It keeps the `ci-<full SHA>` build label so a published artifact stays
+// traceable to the ci run that produced it; the release tag a user downloaded is
+// read at runtime from the VERSION file shipped beside the executable.
 var Version = "dev"
 
 // setupStructuredLogging installs a JSON slog handler so gateway failures are
@@ -51,7 +54,7 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "version", "--version", "-v":
-			fmt.Printf("bohrium-club-auto %s\n", Version)
+			fmt.Println(formatCLIVersion(resolveRuntimeVersion(Version), Version))
 			return
 		case "recon":
 			os.Exit(runReconCLI(os.Args[2:]))
@@ -61,14 +64,14 @@ func main() {
 			runServer()
 			return
 		case "help", "--help", "-h":
-			printUsage()
+			printUsage(resolveRuntimeVersion(Version))
 			return
 		}
 	}
 	runServer()
 }
 
-func printUsage() {
+func printUsage(displayVersion string) {
 	fmt.Printf(`bohrium-club-auto %s — Bohrium User Community Daily Automation & Dashboard
 
 Usage:
@@ -95,7 +98,7 @@ Environment Variables:
   BOHRIUM_API_KEYS             Comma-separated API keys for /v1/* (auto-generated if unset)
   BOHRIUM_GATEWAY_DEFAULT_MODEL Default model when omitted (default dspro-high)
   BOHRIUM_GATEWAY_ALLOW_NO_AUTH Allow unauthenticated /v1/* calls (default false)
-`, Version)
+`, displayVersion)
 }
 
 func runServer() {
@@ -104,6 +107,11 @@ func runServer() {
 		log.Fatalf("[boot] failed to load config: %v", err)
 	}
 	cfg := cfgMgr.Get()
+	// The console, /healthz and /api/* report the release tag shipped beside the
+	// binary, so an operator sees the version they downloaded rather than the
+	// ci build label. The build label stays available as `version` output.
+	displayVersion := resolveRuntimeVersion(Version)
+	buildVersion := normalizeBuildVersion(Version)
 
 	st, err := store.OpenWithOptions(cfg.DataDir, cfg.UserAgent)
 	if err != nil {
@@ -138,7 +146,7 @@ func runServer() {
 	sched := scheduler.New(acctMgr, cfgMgr, st)
 	sched.Start()
 
-	srv := server.New(Version, cfgMgr, st, httpCli, acctMgr, sched)
+	srv := server.New(displayVersion, cfgMgr, st, httpCli, acctMgr, sched)
 	defer srv.Gateway().Close()
 	addr := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.Port))
 	httpSrv := &http.Server{
@@ -151,7 +159,11 @@ func runServer() {
 	allAccs, _ := st.ListAccounts()
 	poolAccs, _ := st.ListPoolAccounts()
 	log.Printf("============================================================")
-	log.Printf("bohrium-club-auto %s (multi-account)", Version)
+	if displayVersion != buildVersion {
+		log.Printf("bohrium-club-auto %s (build=%s, multi-account)", displayVersion, buildVersion)
+	} else {
+		log.Printf("bohrium-club-auto %s (multi-account)", displayVersion)
+	}
 	log.Printf("Dashboard:      http://%s/", displayHost(cfg.Host, cfg.Port))
 	if cfg.Gateway.Enabled {
 		log.Printf("OpenAI API:     http://%s/v1 (Chat Completions + Responses + Weighted Pool)", displayHost(cfg.Host, cfg.Port))
